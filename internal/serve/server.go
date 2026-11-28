@@ -22,6 +22,7 @@ import (
 	"github.com/tern-agent/tern/internal/agent"
 	"github.com/tern-agent/tern/internal/checkpoint"
 	"github.com/tern-agent/tern/internal/config"
+	"github.com/tern-agent/tern/internal/ext"
 	"github.com/tern-agent/tern/internal/permission"
 	"github.com/tern-agent/tern/internal/provider"
 	"github.com/tern-agent/tern/internal/session"
@@ -50,6 +51,7 @@ type Options struct {
 	Permissions         *permission.Evaluator
 	Checkpoints         *checkpoint.Store
 	Subagents           *subagent.Manager
+	MCP                 *ext.Manager
 	Todos               *tools.TodoStore
 	OnConfigureProvider func(providerName, baseURL, apiKey, model string) error
 	Version             string
@@ -71,6 +73,7 @@ type Server struct {
 	Permissions         *permission.Evaluator
 	Checkpoints         *checkpoint.Store
 	Subagents           *subagent.Manager
+	MCP                 *ext.Manager
 	Todos               *tools.TodoStore
 	OnConfigureProvider func(providerName, baseURL, apiKey, model string) error
 	Version             string
@@ -168,6 +171,7 @@ func New(opts Options) *Server {
 		Permissions:         opts.Permissions,
 		Checkpoints:         opts.Checkpoints,
 		Subagents:           opts.Subagents,
+		MCP:                 opts.MCP,
 		Todos:               opts.Todos,
 		OnConfigureProvider: opts.OnConfigureProvider,
 		Version:             opts.Version,
@@ -271,6 +275,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/sessions/new", s.handleNewSession)
 	mux.HandleFunc("/api/sessions/clear", s.handleClearSessions)
 	mux.HandleFunc("/api/sessions/rename", s.handleRenameSession)
+	mux.HandleFunc("/api/sessions/fork", s.handleForkSession)
+	mux.HandleFunc("/api/sessions/delete", s.handleDeleteSession)
+	mux.HandleFunc("/api/checkpoints", s.handleCheckpoints)
+	mux.HandleFunc("/api/rewind", s.handleRewind)
+	mux.HandleFunc("/api/export", s.handleExport)
+	mux.HandleFunc("/api/mcp", s.handleMCP)
 	mux.HandleFunc("/api/steps", s.handleSteps)
 	mux.HandleFunc("/api/subagents/transcript", s.handleSubagentTranscript)
 	mux.HandleFunc("/api/subagents/cancel", s.handleSubagentCancel)

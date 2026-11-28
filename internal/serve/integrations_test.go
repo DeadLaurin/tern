@@ -120,3 +120,18 @@ func TestServeQueueAndSteerEndpoints(t *testing.T) {
 		t.Fatalf("POST /api/queue clear = %d, want 200", rec.Code)
 	}
 }
+
+func TestServeParityEndpoints(t *testing.T) {
+	srv := New(Options{WorkDir: t.TempDir()})
+	defer srv.Close()
+	h := srv.Handler()
+
+	for _, path := range []string{"/api/checkpoints", "/api/mcp"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200 (%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+}

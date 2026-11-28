@@ -4,6 +4,17 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.8] - 2026-11-28
+
+### Added
+- **Full TUI ↔ Web UI (`tern serve`) feature parity**:
+  - Added **`/rewind`** modal (`GET /api/checkpoints`, `POST /api/rewind`) to inspect and restore file-edit checkpoints from any turn.
+  - Added **`/fork`** (`POST /api/sessions/fork`) and **`/export [md|html]`** (`GET /api/export`) for instant session branching and Markdown/HTML transcript downloads.
+  - Added **`/mcp`** modal (`GET /api/mcp`, wired to `rt.MCP`) to inspect connected MCP servers and tool counts.
+  - Added **`/agents`** modal (`Ctrl+O`) and interactive **`/help`** modal with clickable commands and keyboard shortcut reference.
+  - Upgraded **`/sessions`** modal with live search filtering, `Fork current`, and per-session delete (`POST /api/sessions/delete`).
+  - Added TUI-matching keyboard shortcuts in `tern serve`: `Ctrl+P` (models), `Ctrl+O` (sub-agents), `Ctrl+T` (toggle thinking), alongside `Ctrl+S` (steer), `Ctrl+B` (sidebar), `Ctrl+Y` (YOLO), and `Shift+Tab` (effort).
+
 ## [v0.7.7] - 2026-11-28
 
 ### Fixed

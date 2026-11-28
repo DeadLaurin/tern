@@ -1177,6 +1177,7 @@
   var MODELS = ["deepseek-flash", "deepseek-v4-pro"];
   var EFFORTS = ["none", "low", "high", "max"];
   var SLASH_COMMANDS = [
+    { name: "agents",    desc: "Inspect & manage sub-agents (Ctrl+O)" },
     { name: "balance",   desc: "Check remaining provider credit balance" },
     { name: "cf",        desc: "Cloudflare Pages/Workers status & deploy" },
     { name: "changelog", desc: "Show what's new in tern" },
@@ -1187,17 +1188,21 @@
     { name: "copy",      desc: "Copy last assistant response" },
     { name: "cost",      desc: "Show session cost & cache" },
     { name: "effort",    desc: "Cycle or set reasoning effort" },
+    { name: "export",    desc: "Export session transcript (/export [md|html])" },
     { name: "ext",       desc: "List loaded plugins (alias)" },
+    { name: "fork",      desc: "Fork current session into a new branch" },
     { name: "gh",        desc: "GitHub status, PRs, issues & releases" },
     { name: "git",       desc: "Git status, diff, commit & push" },
-    { name: "help",      desc: "Show available commands" },
+    { name: "help",      desc: "Show commands & keyboard shortcuts" },
+    { name: "mcp",       desc: "Inspect connected MCP servers" },
     { name: "model",     desc: "Browse & switch models (/model free)" },
     { name: "name",      desc: "Rename current session" },
     { name: "plan",      desc: "Toggle read-only plan mode" },
     { name: "plugins",   desc: "Browse loaded plugins" },
     { name: "provider",  desc: "Choose or switch AI provider" },
     { name: "queue",     desc: "Inspect, run, or clear queued prompts" },
-    { name: "sessions",  desc: "Browse & manage saved sessions" },
+    { name: "rewind",    desc: "Rewind file edits to an earlier checkpoint" },
+    { name: "sessions",  desc: "Browse, search, fork & manage saved sessions" },
     { name: "skills",    desc: "Browse discovered skills" },
     { name: "stats",     desc: "Usage, cache & cost summary" },
     { name: "steer",     desc: "Steer active turn mid-flight" },
@@ -2546,15 +2551,19 @@
     openModal("Sessions", '<div class="sb-dim">Loading sessions…</div>', "");
     api("/api/sessions").then(function (r) {
       var list = r.sessions || [];
-      var body = '<div class="modal-list" id="sessList"></div>' +
+      var body = '<div class="filter-bar"><input class="modal-input" id="sessSearch" type="text" placeholder="Search sessions by name, model, or preview…"></div>' +
+        '<div class="modal-list" id="sessList"></div>' +
         '<div id="sessPreview" class="sa-thought" style="margin-top:4px;min-height:38px;"><span class="sb-dim">Hover a session to preview · click to open</span></div>';
       var foot = '<div style="display:flex;gap:8px;align-items:center;">' +
-        '<button class="cli-btn ok" id="sessNewBtn" type="button">+ New session</button>' +
+        '<button class="cli-btn ok" id="sessNewBtn" type="button">+ New</button>' +
+        '<button class="cli-btn" id="sessForkBtn" type="button">Fork current</button>' +
         '<button class="cli-btn no" id="sessClearBtn" type="button">Clear all</button>' +
-        '</div><span>' + list.length + ' session(s)</span>';
+        '</div><span id="sessCount">' + list.length + ' session(s)</span>';
       openModal("Sessions", body, foot);
       var box = document.getElementById("sessList");
       var preview = document.getElementById("sessPreview");
+      var searchInput = document.getElementById("sessSearch");
+      var countEl = document.getElementById("sessCount");
 
       function showPreview(s) {
         if (!preview || !s) { return; }
@@ -2563,18 +2572,51 @@
           escapeHTML(s.preview || "(empty session)");
       }
 
-      if (!list.length) {
-        box.innerHTML = '<div class="sb-dim">No saved sessions yet.</div>';
-      } else {
-        list.slice(0, 60).forEach(function (s) {
-          var row = document.createElement("button");
-          row.type = "button";
+      function renderList() {
+        var q = (searchInput.value || "").trim().toLowerCase();
+        var filtered = list.filter(function (s) {
+          if (!q) { return true; }
+          return ((s.name || "") + " " + (s.id || "") + " " + (s.model || "") + " " + (s.preview || "")).toLowerCase().indexOf(q) !== -1;
+        });
+        countEl.textContent = filtered.length + " / " + list.length + " session(s)";
+        box.innerHTML = "";
+        if (!filtered.length) {
+          box.innerHTML = '<div class="sb-dim">No matching sessions.</div>';
+          return;
+        }
+        filtered.slice(0, 60).forEach(function (s) {
+          var row = document.createElement("div");
           row.className = "modal-row" + (s.id === r.current ? " active" : "");
-          row.innerHTML = '<span class="modal-row-main"><span class="modal-row-name">' + escapeHTML(s.name || s.id) + '</span>' +
-            (s.id === r.current ? '<span class="badge badge-saved">current</span>' : '') + '</span>' +
-            '<span class="modal-row-meta">' + escapeHTML((s.message_count || 0) + " msgs" + (s.cost_usd ? (" · $" + s.cost_usd.toFixed(3)) : "")) + '</span>';
+          row.style.cursor = "pointer";
+          var main = document.createElement("span");
+          main.className = "modal-row-main";
+          main.innerHTML = '<span class="modal-row-name">' + escapeHTML(s.name || s.id) + '</span>' +
+            (s.id === r.current ? '<span class="badge badge-saved">current</span>' : '');
+          var right = document.createElement("span");
+          right.className = "modal-row-meta";
+          right.style.display = "inline-flex";
+          right.style.alignItems = "center";
+          right.style.gap = "6px";
+          right.innerHTML = '<span>' + escapeHTML((s.message_count || 0) + " msgs" + (s.cost_usd ? (" · $" + s.cost_usd.toFixed(3)) : "")) + '</span>';
+          if (s.id !== r.current) {
+            var del = document.createElement("button");
+            del.type = "button";
+            del.className = "cli-btn no";
+            del.style.padding = "1px 6px";
+            del.style.fontSize = "0.8em";
+            del.textContent = "✕";
+            del.title = "Delete session";
+            del.addEventListener("click", function (ev) {
+              ev.stopPropagation();
+              api("/api/sessions/delete", { method: "POST", body: { id: s.id } }).then(function () {
+                openSessionsModal();
+              }).catch(function (err) { addError(err.message); });
+            });
+            right.appendChild(del);
+          }
+          row.appendChild(main);
+          row.appendChild(right);
           row.addEventListener("mouseenter", function () { showPreview(s); });
-          row.addEventListener("focus", function () { showPreview(s); });
           row.addEventListener("click", function () {
             if (s.id === r.current) { closeModal(); return; }
             api("/api/sessions/resume", { method: "POST", body: { id: s.id } }).then(function (st) {
@@ -2586,8 +2628,11 @@
           });
           box.appendChild(row);
         });
-        showPreview(list[0]);
+        showPreview(filtered[0]);
       }
+
+      searchInput.addEventListener("input", renderList);
+      renderList();
 
       document.getElementById("sessNewBtn").addEventListener("click", function () {
         api("/api/sessions/new", { method: "POST" }).then(function (st) {
@@ -2596,6 +2641,9 @@
           loadHistory();
           addInfo("Started new session.");
         }).catch(function (err) { addError(err.message); });
+      });
+      document.getElementById("sessForkBtn").addEventListener("click", function () {
+        forkSession("");
       });
       var clearArmed = false;
       var clearBtn = document.getElementById("sessClearBtn");
@@ -2615,6 +2663,116 @@
     });
   }
 
+  function forkSession(name) {
+    api("/api/sessions/fork", { method: "POST", body: { name: name || "" } }).then(function (r) {
+      closeModal();
+      if (r.status) { applyStatus(r.status); }
+      loadHistory();
+      addInfo("Forked session → " + (r.name || r.id));
+    }).catch(function (err) { addError(err.message); });
+  }
+
+  function openHelpModal() {
+    var keys = '<div class="sa-thought" style="margin-bottom:8px;">' +
+      '<div class="sa-thought-head">KEYBOARD SHORTCUTS</div>' +
+      'Enter: send / queue while running · Shift+Enter: newline · Ctrl+S: interrupt &amp; steer · ' +
+      'Ctrl+P: models · Ctrl+O: sub-agents · Ctrl+T: thinking · Ctrl+B: sidebar · Ctrl+Y: YOLO · Shift+Tab: effort · Esc: cancel/close' +
+      '</div>';
+    var rows = SLASH_COMMANDS.map(function (c) {
+      return '<button type="button" class="modal-row" data-cmd="/' + escapeHTML(c.name) + '">' +
+        '<span class="modal-row-main"><span class="modal-row-name">/' + escapeHTML(c.name) + '</span></span>' +
+        '<span class="modal-row-meta">' + escapeHTML(c.desc) + '</span></button>';
+    }).join("");
+    openModal("Help · Commands & Shortcuts", keys + '<div class="modal-list">' + rows + '</div>', "Click any command to run or prefill");
+    el.modalBody.querySelectorAll("[data-cmd]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var cmd = btn.getAttribute("data-cmd");
+        closeModal();
+        el.input.value = cmd;
+        el.input.focus();
+      });
+    });
+  }
+
+  function openRewindModal() {
+    openModal("Rewind Checkpoints", '<div class="sb-dim">Loading checkpoints…</div>', "");
+    api("/api/checkpoints").then(function (r) {
+      var list = r.checkpoints || [];
+      if (!list.length) {
+        openModal("Rewind Checkpoints", '<div class="sb-dim">No file-edit checkpoints recorded in this session yet.</div>', "");
+        return;
+      }
+      var html = '<div class="modal-list">' + list.slice().reverse().map(function (cp) {
+        var turn = cp.turn_id || cp.TurnID;
+        var summary = cp.summary || cp.Summary || ("Turn " + turn);
+        var files = cp.file_count || cp.FileCount || (cp.files ? cp.files.length : 0) || 0;
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">Turn #' + turn + ' · ' + escapeHTML(summary) + '</span>' +
+          '<span class="badge">' + files + ' file(s)</span></span>' +
+          '<button class="cli-btn ok" data-rewind="' + turn + '" type="button">Rewind</button></div>';
+      }).join("") + '</div>';
+      openModal("Rewind Checkpoints (" + list.length + ")", html, "Restores workspace files to the selected turn");
+      el.modalBody.querySelectorAll("[data-rewind]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var turnId = parseInt(btn.getAttribute("data-rewind"), 10);
+          api("/api/rewind", { method: "POST", body: { turn_id: turnId } }).then(function (res) {
+            closeModal();
+            var restored = (res.restored || []).length;
+            var deleted = (res.deleted || []).length;
+            addInfo("Rewound to turn #" + turnId + " (" + restored + " restored, " + deleted + " deleted).");
+            refreshGit(false);
+          }).catch(function (err) { addError(err.message); });
+        });
+      });
+    }).catch(function (err) {
+      openModal("Rewind Checkpoints", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
+    });
+  }
+
+  function openMCPModal() {
+    openModal("MCP Servers", '<div class="sb-dim">Loading MCP status…</div>', "");
+    api("/api/mcp").then(function (r) {
+      var servers = r.servers || [];
+      if (!servers.length) {
+        openModal("MCP Servers", '<div class="sb-dim">No MCP servers configured (~/.config/tern/mcp.toml or .tern/mcp.toml).</div>', "");
+        return;
+      }
+      var html = '<div class="modal-list">' + servers.map(function (sv) {
+        var name = sv.Name || sv.name || "server";
+        var ok = sv.Connected !== undefined ? sv.Connected : sv.connected;
+        var tools = sv.ToolCount !== undefined ? sv.ToolCount : (sv.tool_count || 0);
+        var errMsg = sv.Error || sv.error || "";
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' + escapeHTML(name) + '</span>' +
+          '<span class="badge">' + (ok ? (tools + " tools") : "disconnected") + '</span></span>' +
+          '<span class="modal-row-meta">' + escapeHTML(errMsg || (ok ? "connected" : "offline")) + '</span></div>';
+      }).join("") + '</div>';
+      openModal("MCP Servers (" + servers.length + ")", html, "Press Esc to close");
+    }).catch(function (err) {
+      openModal("MCP Servers", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
+    });
+  }
+
+  function openAgentsModal() {
+    var list = (state.status && state.status.subagents) || [];
+    if (!list.length) {
+      openModal("Sub-agents", '<div class="sb-dim">No sub-agents have run in this session yet.</div>', "");
+      return;
+    }
+    var html = '<div class="modal-list">' + list.map(function (a) {
+      return '<div class="modal-row" data-agent-open="' + escapeHTML(a.id) + '" style="cursor:pointer;">' +
+        '<span class="modal-row-main"><span class="modal-row-name">' + escapeHTML((a.agent_type || "agent") + " · " + (a.description || a.id)) + '</span>' +
+        '<span class="badge">' + escapeHTML(a.status || "") + '</span></span>' +
+        '<span class="modal-row-meta">' + escapeHTML(a.current_tool || "") + '</span></div>';
+    }).join("") + '</div>';
+    openModal("Sub-agents (" + list.length + ")", html, "Click an agent to open its live transcript tab");
+    el.modalBody.querySelectorAll("[data-agent-open]").forEach(function (row) {
+      row.addEventListener("click", function () {
+        var id = row.getAttribute("data-agent-open");
+        closeModal();
+        if (typeof openSubagentTab === "function") { openSubagentTab(id); }
+      });
+    });
+  }
+
   function openChangelogModal() {
     openModal("What's New", '<div class="sb-dim">Loading changelog…</div>', "");
     api("/api/changelog").then(function (data) {
@@ -2631,7 +2789,24 @@
     var arg = parts.slice(1).join(" ");
     switch (cmd) {
       case "help":
-        addInfo(SLASH_COMMANDS.map(function (c) { return "/" + c.name + " — " + c.desc; }).join("\n"));
+        openHelpModal();
+        return true;
+      case "agents":
+        openAgentsModal();
+        return true;
+      case "mcp":
+        openMCPModal();
+        return true;
+      case "rewind":
+        openRewindModal();
+        return true;
+      case "fork":
+        forkSession(arg);
+        return true;
+      case "export":
+        var fmt = (arg || "md").trim().toLowerCase() === "html" ? "html" : "md";
+        window.open("/api/export?format=" + fmt, "_blank");
+        addInfo("Exporting session transcript as ." + fmt + "…");
         return true;
       case "clear":
         el.transcript.innerHTML = "";
@@ -3314,6 +3489,22 @@
     if ((ev.ctrlKey || ev.altKey) && !ev.metaKey && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
       steerNow();
+      return;
+    }
+    if (ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "p") {
+      ev.preventDefault();
+      openModelModal(false, false);
+      return;
+    }
+    if (ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "o") {
+      ev.preventDefault();
+      openAgentsModal();
+      return;
+    }
+    if (ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "t") {
+      ev.preventDefault();
+      var hidden = el.app.classList.toggle("hide-thinking");
+      addInfo(hidden ? "Thinking blocks hidden." : "Thinking blocks shown.");
       return;
     }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "b") {

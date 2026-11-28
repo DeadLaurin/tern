@@ -288,6 +288,7 @@ func runServeCommand(args []string, o runOptions) int {
 		Permissions:         rt.Permissions,
 		Checkpoints:         rt.Checkpoints,
 		Subagents:           rt.Subagents,
+		MCP:                 rt.MCP,
 		Todos:               rt.Todos,
 		OnConfigureProvider: onConfigureProvider,
 		Version:             o.Version,
