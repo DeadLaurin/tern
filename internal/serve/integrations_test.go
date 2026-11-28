@@ -98,3 +98,25 @@ func TestServeGitEndpoints(t *testing.T) {
 		t.Fatalf("expected clean tree after commit, got %s", rec.Body.String())
 	}
 }
+
+func TestServeQueueAndSteerEndpoints(t *testing.T) {
+	srv := New(Options{WorkDir: t.TempDir()})
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Verify /api/queue returns empty initially.
+	req := httptest.NewRequest(http.MethodGet, "/api/queue", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue = %d, want 200", rec.Code)
+	}
+
+	// Verify /api/queue clear works cleanly.
+	req = httptest.NewRequest(http.MethodPost, "/api/queue", bytes.NewBufferString(`{"action":"clear"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/queue clear = %d, want 200", rec.Code)
+	}
+}

@@ -374,6 +374,21 @@
   }
   .composer-mini:hover { color: var(--text); border-color: var(--border); }
   .composer-mini.stop { color: var(--amber); border-color: var(--amber); }
+  .composer-mini.steer { color: var(--sage); border-color: var(--sage); }
+  .queue-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    margin-bottom: 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    font-size: 0.86em;
+    color: var(--muted);
+  }
+  .queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .queue-text strong { color: var(--amber); }
 
   /* ---------- bottom CLI status bar ---------- */
   .status-bar {
@@ -1027,14 +1042,20 @@
 
     <div id="slashMenu" class="hidden"></div>
     <div id="attachBar" class="attach-bar hidden"></div>
+    <div id="queueBar" class="queue-bar hidden">
+      <span class="queue-text" id="queueText"></span>
+      <button class="cli-btn ok" id="queueSteerBtn" type="button" title="Interrupt & steer now (Ctrl+S)">⚡ Steer (^S)</button>
+      <button class="cli-btn" id="queueClearBtn" type="button">Clear</button>
+    </div>
 
     <div class="composer-box" id="composerBox">
       <span class="composer-prompt">❯</span>
       <div class="composer-input-wrap">
         <div class="composer-ghost" id="ghost" aria-hidden="true"></div>
-        <textarea id="input" rows="1" placeholder="Ask tern anything… (/help for commands)" autocomplete="off" spellcheck="false"></textarea>
+        <textarea id="input" rows="1" placeholder="Ask tern anything… (Enter queues while running · Ctrl+S steers)" autocomplete="off" spellcheck="false"></textarea>
       </div>
       <div class="composer-actions">
+        <button class="composer-mini steer hidden" id="steerBtn" type="button" title="Interrupt & steer now (Ctrl+S)">^S steer</button>
         <button class="composer-mini stop hidden" id="cancelBtn" type="button">^C stop</button>
         <button class="composer-mini" id="sendBtn" type="button">↵</button>
       </div>
@@ -1175,6 +1196,7 @@
     { name: "plan",      desc: "Toggle read-only plan mode" },
     { name: "plugins",   desc: "Browse loaded plugins" },
     { name: "provider",  desc: "Choose or switch AI provider" },
+    { name: "queue",     desc: "Inspect, run, or clear queued prompts" },
     { name: "sessions",  desc: "Browse & manage saved sessions" },
     { name: "skills",    desc: "Browse discovered skills" },
     { name: "stats",     desc: "Usage, cache & cost summary" },
@@ -1226,7 +1248,12 @@
     ghost: document.getElementById("ghost"),
     input: document.getElementById("input"),
     sendBtn: document.getElementById("sendBtn"),
+    steerBtn: document.getElementById("steerBtn"),
     cancelBtn: document.getElementById("cancelBtn"),
+    queueBar: document.getElementById("queueBar"),
+    queueText: document.getElementById("queueText"),
+    queueSteerBtn: document.getElementById("queueSteerBtn"),
+    queueClearBtn: document.getElementById("queueClearBtn"),
     statusBar: document.getElementById("statusBar"),
     sbModel: document.getElementById("sbModel"),
     sbVer: document.getElementById("sbVer"),
@@ -1394,7 +1421,7 @@
         setTimeout(refreshStatus, 1500);
       }
     };
-    ["turn_start", "reasoning_delta", "text_delta", "steer",
+    ["turn_start", "reasoning_delta", "text_delta", "steer", "queue_update",
      "tool_start", "tool_end", "usage", "compact", "turn_end", "error",
      "approval_request", "approval_resolved", "ask_user", "ask_resolved"].forEach(function (type) {
       es.addEventListener(type, function (ev) {
@@ -1687,7 +1714,8 @@
     if (state.running === running) { return; }
     state.running = running;
     el.cancelBtn.classList.toggle("hidden", !running);
-    el.sendBtn.textContent = running ? "steer" : "↵";
+    if (el.steerBtn) { el.steerBtn.classList.toggle("hidden", !running); }
+    el.sendBtn.textContent = running ? "queue" : "↵";
     if (running) {
       state.turnStart = Date.now();
       startSpinner();
@@ -2061,7 +2089,11 @@
         addAssistantText(null, ev.text || "", true);
         break;
       case "steer":
-        addUser(ev.message || ev.text || "", true);
+        state.turn = null;
+        addUser("↳ " + (ev.message || ev.text || ""), true);
+        break;
+      case "queue_update":
+        renderQueue(ev.queued || []);
         break;
       case "tool_start":
         state.usingTools = true;
@@ -2741,10 +2773,31 @@
         }).catch(function (err) { addError(err.message); });
         return true;
       case "steer":
-        if (!arg) { addError("Usage: /steer <text>"); return true; }
-        api("/api/prompt", { method: "POST", body: { text: arg } })
-          .then(function () { addUser(arg, true); })
+        if (!arg) { steerNow(); return true; }
+        api("/api/steer", { method: "POST", body: { text: arg } })
+          .then(function (r) { if (r.started) { addUser(arg, false); setRunning(true); } })
           .catch(function (err) { addError(err.message); });
+        return true;
+      case "queue":
+        var qArg = arg.toLowerCase();
+        if (qArg === "clear") {
+          clearQueue();
+        } else if (qArg === "run") {
+          api("/api/queue", { method: "POST", body: { action: "run" } })
+            .then(function (r) {
+              renderQueue(r.queued || []);
+              if (r.started) { addUser(r.text || "", false); setRunning(true); }
+              else { addInfo("Queue is empty or a turn is already running."); }
+            })
+            .catch(function (err) { addError(err.message); });
+        } else {
+          api("/api/queue").then(function (r) {
+            var q = r.queued || [];
+            renderQueue(q);
+            if (!q.length) { addInfo("Queue is empty."); return; }
+            addInfo("Queued (" + q.length + "):\n" + q.map(function (t, i) { return (i + 1) + ". " + t; }).join("\n") + "\nPress Ctrl+S to steer now, or /queue clear.");
+          }).catch(function (err) { addError(err.message); });
+        }
         return true;
       case "yolo":
         toggleYolo();
@@ -3116,6 +3169,49 @@
     el.input.style.height = Math.min(el.input.scrollHeight, window.innerHeight * 0.3) + "px";
   }
 
+  function renderQueue(items) {
+    state.queued = items || [];
+    if (!el.queueBar) { return; }
+    if (!state.queued.length) {
+      el.queueBar.classList.add("hidden");
+      return;
+    }
+    el.queueBar.classList.remove("hidden");
+    var preview = state.queued[0];
+    if (preview.length > 64) { preview = preview.slice(0, 61) + "…"; }
+    var extra = state.queued.length > 1 ? (" (+" + (state.queued.length - 1) + " more)") : "";
+    el.queueText.innerHTML = "<strong>Queued (" + state.queued.length + "):</strong> " + escapeHTML(preview) + escapeHTML(extra);
+  }
+
+  function clearQueue() {
+    api("/api/queue", { method: "POST", body: { action: "clear" } })
+      .then(function (r) {
+        renderQueue([]);
+        if (r.cleared) { addInfo("Cleared " + r.cleared + " queued message(s)."); }
+      })
+      .catch(function (err) { addError(err.message); });
+  }
+
+  function steerNow() {
+    var text = el.input.value.trim();
+    if (text) {
+      el.input.value = "";
+      autosize();
+      clearSlashMenu(false);
+    }
+    api("/api/steer", { method: "POST", body: { text: text } })
+      .then(function (res) {
+        if (res.started) {
+          addUser(res.text || text, false);
+          setRunning(true);
+        } else if (res.steered) {
+          el.liveStatus.textContent = "⚡ Interrupting to steer…";
+        }
+      })
+      .catch(function (err) { addError(err.message); });
+    el.input.focus();
+  }
+
   function send() {
     var text = el.input.value.trim();
     var imgs = state.attachments.map(function (a) { return a.dataUrl; });
@@ -3131,14 +3227,16 @@
       return;
     }
 
-    var steer = state.running;
+    var queuing = state.running;
     var display = text + (imgs.length ? (" [+" + imgs.length + " image(s)]") : "");
-    var userNode = steer ? null : addUser(display, false);
-    api("/api/prompt", { method: "POST", body: { text: text, images: imgs } })
+    if (!queuing) { addUser(display, false); }
+    api("/api/prompt", { method: "POST", body: { text: text, images: imgs, mode: queuing ? "queue" : "start" } })
       .then(function (res) {
+        if (res.queued) {
+          renderQueue(res.items || []);
+          return;
+        }
         if (res.steered) {
-          if (userNode) { userNode.classList.add("steer"); }
-          else { addUser(text, true); }
           return;
         }
         setRunning(true);
@@ -3153,6 +3251,9 @@
 
   el.composerBox.addEventListener("click", function () { el.input.focus(); });
   el.sendBtn.addEventListener("click", send);
+  if (el.steerBtn) { el.steerBtn.addEventListener("click", steerNow); }
+  if (el.queueSteerBtn) { el.queueSteerBtn.addEventListener("click", steerNow); }
+  if (el.queueClearBtn) { el.queueClearBtn.addEventListener("click", clearQueue); }
   el.cancelBtn.addEventListener("click", cancelTurn);
 
   el.input.addEventListener("input", function () {
@@ -3208,6 +3309,11 @@
     if (!el.login.classList.contains("hidden")) { return; }
     if (!el.modalBackdrop.classList.contains("hidden")) {
       if (ev.key === "Escape") { ev.preventDefault(); closeModal(); }
+      return;
+    }
+    if ((ev.ctrlKey || ev.altKey) && !ev.metaKey && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      steerNow();
       return;
     }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "b") {

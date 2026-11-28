@@ -101,6 +101,13 @@ type Server struct {
 	sessionAllowAll bool
 	asks            map[string]*pendingAsk
 	pendingAsk      *askWire
+	queued          []queuedPrompt
+	holdQueue       bool
+}
+
+type queuedPrompt struct {
+	text        string
+	attachments []provider.ContentPart
 }
 
 type askWire struct {
@@ -243,6 +250,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/history", s.handleHistory)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/prompt", s.handlePrompt)
+	mux.HandleFunc("/api/steer", s.handleSteer)
+	mux.HandleFunc("/api/queue", s.handleQueue)
 	mux.HandleFunc("/api/cancel", s.handleCancel)
 	mux.HandleFunc("/api/approve", s.handleApprove)
 	mux.HandleFunc("/api/ask", s.handleAsk)
@@ -635,6 +644,61 @@ func (s *Server) onEvent(ev agent.Event) {
 type promptRequest struct {
 	Text   string   `json:"text"`
 	Images []string `json:"images,omitempty"` // optional data:image/...;base64,... URLs
+	Mode   string   `json:"mode,omitempty"`   // "queue" (default while running) or "steer"
+}
+
+func (s *Server) queuedTextsLocked() []string {
+	if len(s.queued) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.queued))
+	for i, q := range s.queued {
+		out[i] = q.text
+	}
+	return out
+}
+
+func (s *Server) broadcastQueue(items []string) {
+	if items == nil {
+		items = []string{}
+	}
+	s.broadcast("queue_update", map[string]any{
+		"queued": items,
+	})
+}
+
+// startTurnLocked starts a turn for text/attachments. Caller must hold s.mu.
+func (s *Server) startTurnLocked(text string, attachments []provider.ContentPart) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.running = true
+	s.turnAutoApprove = false
+	s.holdQueue = false
+	s.cancelTurn = cancel
+
+	go func() {
+		defer cancel()
+		_, err := s.Agent.RunTurn(ctx, text, attachments)
+		cancelled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		s.mu.Lock()
+		s.running = false
+		s.turnAutoApprove = false
+		s.cancelTurn = nil
+		if s.holdQueue {
+			s.holdQueue = false
+			s.mu.Unlock()
+			return
+		}
+		if !cancelled && len(s.queued) > 0 {
+			next := s.queued[0]
+			s.queued = s.queued[1:]
+			remaining := s.queuedTextsLocked()
+			s.startTurnLocked(next.text, next.attachments)
+			s.mu.Unlock()
+			s.broadcastQueue(remaining)
+			return
+		}
+		s.mu.Unlock()
+	}()
 }
 
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
@@ -669,37 +733,132 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	s.mu.Lock()
 	if s.running {
+		if mode == "steer" {
+			s.mu.Unlock()
+			if !s.Agent.Steer(text) {
+				writeError(w, http.StatusBadRequest, "could not steer the active turn")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"steered": true})
+			return
+		}
+		s.queued = append(s.queued, queuedPrompt{text: text, attachments: attachments})
+		queued := s.queuedTextsLocked()
 		s.mu.Unlock()
-		if !s.Agent.Steer(text) {
+		s.broadcastQueue(queued)
+		writeJSON(w, http.StatusOK, map[string]any{"queued": true, "items": queued})
+		return
+	}
+	s.startTurnLocked(text, attachments)
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"started": true})
+}
+
+func (s *Server) handleSteer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.Agent == nil {
+		writeError(w, http.StatusServiceUnavailable, "agent is not available")
+		return
+	}
+	var req struct {
+		Text string `json:"text"`
+	}
+	_ = decodeJSON(r, &req)
+	text := strings.TrimSpace(req.Text)
+
+	s.mu.Lock()
+	if text == "" {
+		if len(s.queued) == 0 {
+			s.mu.Unlock()
+			writeError(w, http.StatusBadRequest, "nothing to steer (type a message or queue one first)")
+			return
+		}
+		next := s.queued[0]
+		s.queued = s.queued[1:]
+		remaining := s.queuedTextsLocked()
+		if !s.running {
+			s.startTurnLocked(next.text, next.attachments)
+			s.mu.Unlock()
+			s.broadcastQueue(remaining)
+			writeJSON(w, http.StatusOK, map[string]any{"started": true, "text": next.text})
+			return
+		}
+		s.mu.Unlock()
+		s.broadcastQueue(remaining)
+		if !s.Agent.Steer(next.text) {
 			writeError(w, http.StatusBadRequest, "could not steer the active turn")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"steered": true})
+		writeJSON(w, http.StatusOK, map[string]any{"steered": true, "text": next.text})
 		return
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	s.running = true
-	s.turnAutoApprove = false
-	s.cancelTurn = cancel
-	s.mu.Unlock()
-
-	go func() {
-		defer cancel()
-		_, err := s.Agent.RunTurn(ctx, text, attachments)
-		s.mu.Lock()
-		s.running = false
-		s.turnAutoApprove = false
-		s.cancelTurn = nil
+	if !s.running {
+		s.startTurnLocked(text, nil)
 		s.mu.Unlock()
-		if err != nil && !errors.Is(err, context.Canceled) {
-			// RunTurn already emits an error event; nothing else to do here.
-			_ = err
-		}
-	}()
+		writeJSON(w, http.StatusOK, map[string]any{"started": true, "text": text})
+		return
+	}
+	s.mu.Unlock()
+	if !s.Agent.Steer(text) {
+		writeError(w, http.StatusBadRequest, "could not steer the active turn")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"steered": true, "text": text})
+}
 
-	writeJSON(w, http.StatusOK, map[string]any{"started": true})
+func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		items := s.queuedTextsLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"queued": items})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "clear":
+		s.mu.Lock()
+		n := len(s.queued)
+		s.queued = nil
+		s.holdQueue = false
+		s.mu.Unlock()
+		s.broadcastQueue(nil)
+		writeJSON(w, http.StatusOK, map[string]any{"cleared": n, "queued": []string{}})
+	case "run":
+		s.mu.Lock()
+		if s.running || len(s.queued) == 0 {
+			items := s.queuedTextsLocked()
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"started": false, "queued": items})
+			return
+		}
+		next := s.queued[0]
+		s.queued = s.queued[1:]
+		items := s.queuedTextsLocked()
+		s.startTurnLocked(next.text, next.attachments)
+		s.mu.Unlock()
+		s.broadcastQueue(items)
+		writeJSON(w, http.StatusOK, map[string]any{"started": true, "text": next.text, "queued": items})
+	default:
+		writeError(w, http.StatusBadRequest, "action must be 'clear' or 'run'")
+	}
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
@@ -710,6 +869,9 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	cancel := s.cancelTurn
 	running := s.running
+	if len(s.queued) > 0 {
+		s.holdQueue = true
+	}
 	s.mu.Unlock()
 	if !running || cancel == nil {
 		writeError(w, http.StatusConflict, "no active turn to cancel")
