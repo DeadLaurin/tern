@@ -1537,3 +1537,140 @@ func TestAnswerTextTokensExcludesToolCallArgs(t *testing.T) {
 		t.Fatalf("answerTextTokens with tool calls = %d, want small preamble estimate", got)
 	}
 }
+
+// blockingStreamProvider blocks on its first stream until ctx is cancelled,
+// verifying that Agent.Steer() interrupts an in-flight stream immediately.
+type blockingStreamProvider struct {
+	started chan struct{}
+	calls   int
+}
+
+func (p *blockingStreamProvider) ModelInfo(model string) provider.ModelCapabilities {
+	return provider.DefaultModelCapabilities(model)
+}
+
+func (p *blockingStreamProvider) Stream(ctx context.Context, _ provider.ChatRequest) (<-chan provider.StreamEvent, error) {
+	idx := p.calls
+	p.calls++
+	out := make(chan provider.StreamEvent, 4)
+	go func() {
+		defer close(out)
+		if idx == 0 {
+			out <- provider.StreamEvent{Type: provider.EventTextDelta, Text: "Working on old plan..."}
+			close(p.started)
+			<-ctx.Done()
+			return
+		}
+		out <- provider.StreamEvent{Type: provider.EventTextDelta, Text: "Pivoted immediately!"}
+		out <- provider.StreamEvent{Type: provider.EventUsage, Usage: &provider.Usage{PromptTokens: 20, CompletionTokens: 3, TotalTokens: 23}}
+	}()
+	return out, nil
+}
+
+func TestSteerInterruptsSlowStream(t *testing.T) {
+	p := &blockingStreamProvider{started: make(chan struct{})}
+	a := New(Options{
+		Config:      testConfig(),
+		Provider:    p,
+		Registry:    newRegistry(t),
+		Permissions: yoloPermissions(t.TempDir()),
+		WorkDir:     t.TempDir(),
+	})
+
+	done := make(chan *TurnResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := a.RunTurn(context.Background(), "do the slow thing", nil)
+		errCh <- err
+		done <- res
+	}()
+
+	<-p.started
+	if !a.Steer("stop and pivot now") {
+		t.Fatal("Steer returned false")
+	}
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("RunTurn error: %v", err)
+	}
+	res := <-done
+	if res.StopReason != StopComplete {
+		t.Fatalf("stop reason = %q, want complete", res.StopReason)
+	}
+	if !strings.Contains(res.Text, "Pivoted immediately!") {
+		t.Fatalf("res.Text = %q, want pivoted response", res.Text)
+	}
+	if p.calls != 2 {
+		t.Fatalf("provider calls = %d, want 2", p.calls)
+	}
+}
+
+type blockingTool struct {
+	name    string
+	started chan struct{}
+	ran     *bool
+}
+
+func (b blockingTool) Name() string                { return b.name }
+func (b blockingTool) Description() string         { return "blocks until cancelled" }
+func (b blockingTool) Parameters() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (b blockingTool) IsReadOnly() bool            { return true }
+func (b blockingTool) IsWeb() bool                 { return false }
+func (b blockingTool) IsParallelSafe() bool        { return false }
+func (b blockingTool) Execute(ctx context.Context, _ tools.ExecEnv, _ json.RawMessage) (tools.Result, error) {
+	if b.ran != nil {
+		*b.ran = true
+	}
+	if b.started != nil {
+		close(b.started)
+	}
+	<-ctx.Done()
+	return tools.Result{Output: "cancelled by steer", IsError: true}, nil
+}
+
+func TestSteerInterruptsSlowToolAndSkipsRemaining(t *testing.T) {
+	workDir := t.TempDir()
+	p := provider.NewMockProvider()
+	p.QueueSSE(sseFixture(t, "", []sseCall{
+		{id: "call_1", name: "slow_tool", args: `{}`},
+		{id: "call_2", name: "second_tool", args: `{}`},
+	}, &provider.Usage{PromptTokens: 10, CompletionTokens: 1, TotalTokens: 11}))
+	p.QueueSSE(sseFixture(t, "Pivoted after tool interrupt.", nil, &provider.Usage{PromptTokens: 20, CompletionTokens: 3, TotalTokens: 23}))
+
+	started := make(chan struct{})
+	secondRan := false
+	a := New(Options{
+		Config:      testConfig(),
+		Provider:    p,
+		Registry:    newRegistry(t),
+		Permissions: yoloPermissions(workDir),
+		WorkDir:     workDir,
+	})
+	a.Registry.Register(blockingTool{name: "slow_tool", started: started})
+	a.Registry.Register(blockingTool{name: "second_tool", ran: &secondRan})
+
+	done := make(chan *TurnResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := a.RunTurn(context.Background(), "run both tools", nil)
+		errCh <- err
+		done <- res
+	}()
+
+	<-started
+	a.Steer("abort tools and pivot")
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("RunTurn error: %v", err)
+	}
+	res := <-done
+	if res.StopReason != StopComplete {
+		t.Fatalf("stop reason = %q, want complete", res.StopReason)
+	}
+	if secondRan {
+		t.Fatal("second_tool should have been skipped after steer interrupt")
+	}
+	if !strings.Contains(res.Text, "Pivoted after tool interrupt.") {
+		t.Fatalf("res.Text = %q", res.Text)
+	}
+}

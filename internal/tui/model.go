@@ -1079,17 +1079,27 @@ func (m *Model) steerRunning(text string) bool {
 		m.addError("Could not steer the running turn.")
 		return false
 	}
+	m.flushPending()
+	m.curAssistant = nil
+	m.curReasoning = nil
 	m.addInfo("↳ Steered: " + text)
 	m.pendingSteers = append(m.pendingSteers, text)
-	m.statusMsg = "Steered the running turn"
+	m.statusMsg = "Interrupting to steer…"
 	m.dirty = true
 	return true
 }
 
-// handleSteerKey implements Ctrl+S / Alt+S: steer with the editor text, or
-// promote the first queued message when the editor is empty.
+// handleSteerKey implements Ctrl+S / Alt+S: steer with the editor text (or
+// promote the first queued message when the editor is empty), immediately
+// interrupting the active step. When idle, it starts the prompt immediately.
 func (m *Model) handleSteerKey() {
 	if text := strings.TrimSpace(m.ed.Value()); text != "" {
+		if !m.running {
+			m.recordHistory(text)
+			m.ed.Reset()
+			m.startTurn(text, nil)
+			return
+		}
 		if m.steerRunning(text) {
 			m.recordHistory(text)
 			m.ed.Reset()
@@ -1101,12 +1111,16 @@ func (m *Model) handleSteerKey() {
 		m.dirty = true
 		return
 	}
+	if !m.running {
+		m.dequeueAndStart()
+		return
+	}
 	next := m.queued[0]
 	if !m.steerRunning(next.text) {
 		return
 	}
 	m.queued = m.queued[1:]
-	m.statusMsg = fmt.Sprintf("Steered queued message · %d left", len(m.queued))
+	m.statusMsg = fmt.Sprintf("Interrupting to steer queued message · %d left", len(m.queued))
 	m.dirty = true
 }
 
@@ -1257,21 +1271,27 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 		m.dirty = true
 
 	case agent.EventSteer:
-		text := strings.TrimSpace(ev.Text)
+		text := strings.TrimSpace(ev.Message)
+		if text == "" {
+			text = strings.TrimSpace(ev.Text)
+		}
 		if text == "" {
 			return
 		}
+		m.flushPending()
+		m.curAssistant = nil
+		m.curReasoning = nil
 		// Steering initiated from this UI is already in the transcript.
 		for i, pending := range m.pendingSteers {
 			if pending == text {
 				m.pendingSteers = append(m.pendingSteers[:i], m.pendingSteers[i+1:]...)
-				m.statusMsg = "Steered the running turn"
+				m.statusMsg = "Steered · pivoting…"
 				m.dirty = true
 				return
 			}
 		}
 		m.addInfo("↳ Steered: " + text)
-		m.statusMsg = "Steered the running turn"
+		m.statusMsg = "Steered · pivoting…"
 		m.dirty = true
 
 	case agent.EventReasoningDelta:

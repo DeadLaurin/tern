@@ -4,6 +4,12 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.7] - 2026-11-28
+
+### Fixed
+- **Immediate interruptive steering (`Ctrl+S` / `/steer`)**: `Agent.Steer()` now cancels the active step's stream or running tool batch immediately via a per-step cancellable context, skips remaining queued tool calls in the interrupted batch, preserves any partial streamed text, and immediately pivots to the user's steering direction as highest priority (while `Enter` while busy continues to queue messages in order).
+- **TUI `EventSteer` & idle `Ctrl+S`**: fixed `EventSteer` to read `ev.Message` and cleanly split interrupted assistant blocks, and made `Ctrl+S` when idle start the current editor prompt or next queued message.
+
 ## [v0.7.6] - 2026-11-28
 
 ### Added

@@ -122,10 +122,12 @@ type Agent struct {
 
 	runMu sync.Mutex
 
-	// steerMu guards pendingSteers so Steer can be called concurrently from
-	// any goroutine while RunTurn holds runMu.
+	// steerMu guards pendingSteers and stepCancel so Steer can be called
+	// concurrently from any goroutine while RunTurn holds runMu, immediately
+	// interrupting the active stream or tool batch.
 	steerMu       sync.Mutex
 	pendingSteers []string
+	stepCancel    context.CancelFunc
 
 	initialized bool
 	// defaultPrompt records that SystemPrompt came from tern's built-in
@@ -324,10 +326,10 @@ func (a *Agent) SwitchSession(sess *session.Session) {
 	a.firstUserSent = a.turn > 0
 }
 
-// Steer queues a mid-turn steering message for the active turn. It trims
-// whitespace, ignores empty text, and is safe to call concurrently from any
-// goroutine while RunTurn is running. The message is injected as an append-only
-// user message once the current tool batch or step finishes.
+// Steer queues a mid-turn steering message for the active turn and immediately
+// interrupts the currently running stream or tool batch so the model pivots to
+// the user's new direction right away. It trims whitespace, ignores empty text,
+// and is safe to call concurrently from any goroutine.
 func (a *Agent) Steer(text string) bool {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -335,8 +337,18 @@ func (a *Agent) Steer(text string) bool {
 	}
 	a.steerMu.Lock()
 	a.pendingSteers = append(a.pendingSteers, text)
+	cancel := a.stepCancel
 	a.steerMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	return true
+}
+
+func (a *Agent) setStepCancel(cancel context.CancelFunc) {
+	a.steerMu.Lock()
+	a.stepCancel = cancel
+	a.steerMu.Unlock()
 }
 
 // PendingSteers reports how many steering messages are waiting to be drained.
@@ -460,8 +472,37 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 		req := a.buildRequest()
 		a.cacheDebug(req, steps)
 
-		sr, err := a.streamWithRetry(ctx, req, turn, steps)
+		stepCtx, stepCancel := context.WithCancel(ctx)
+		a.setStepCancel(stepCancel)
+		sr, err := a.streamWithRetry(stepCtx, req, turn, steps)
 		if err != nil {
+			a.setStepCancel(nil)
+			stepCancel()
+			// If Steer() interrupted the stream while the parent turn context
+			// is still alive, preserve any partial text, inject the steering
+			// message, and immediately pivot to the next step.
+			if ctx.Err() == nil && a.PendingSteers() > 0 {
+				if sr != nil && (sr.Text != "" || sr.Reasoning != "") {
+					partial := provider.Message{
+						Role:             provider.RoleAssistant,
+						Content:          sr.Text,
+						ReasoningContent: sr.Reasoning,
+					}
+					if aerr := a.appendMessage(partial, false); aerr != nil {
+						res.Compacted = compacted
+						return a.finishTurn(res, turn, startUsage, startCost, StopError, aerr)
+					}
+					res.Text += sr.Text
+					res.Reasoning += sr.Reasoning
+					res.streamDuration += sr.Duration
+					res.textDuration += sr.TextDuration
+					res.textTokens += sr.TextTokens
+				}
+				res.Steps = steps
+				if a.drainSteers(turn, steps) && steps < maxSteps {
+					continue
+				}
+			}
 			res.Compacted = compacted || errors.Is(err, provider.ErrContextTooLong)
 			return a.finishTurn(res, turn, startUsage, startCost, StopError, err)
 		}
@@ -485,6 +526,8 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 			ToolCalls:        sr.ToolCalls,
 		}
 		if err := a.appendMessage(assistant, false); err != nil {
+			a.setStepCancel(nil)
+			stepCancel()
 			res.Compacted = compacted
 			return a.finishTurn(res, turn, startUsage, startCost, StopError, err)
 		}
@@ -496,12 +539,16 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 		// Budget is checked before tools run. Any pending calls get explicit
 		// "not executed" tool results so the transcript stays valid.
 		if a.Config.MaxCostUSD > 0 && a.totalCost >= a.Config.MaxCostUSD {
+			a.setStepCancel(nil)
+			stepCancel()
 			a.appendSkippedToolResults(turn, steps, sr.ToolCalls, "cost budget exceeded")
 			res.Compacted = compacted
 			return a.finishTurn(res, turn, startUsage, startCost, StopBudget, nil)
 		}
 
 		if len(sr.ToolCalls) == 0 {
+			a.setStepCancel(nil)
+			stepCancel()
 			// A steer that arrived while the final answer streamed in keeps
 			// the turn going so the model can respond to it immediately.
 			budgetExceeded := a.Config.MaxCostUSD > 0 && a.totalCost >= a.Config.MaxCostUSD
@@ -512,7 +559,19 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 			return a.finishTurn(res, turn, startUsage, startCost, StopComplete, nil)
 		}
 
-		a.runToolBatch(ctx, turn, steps, sr.ToolCalls)
+		// If a steer already arrived before the tool batch started, skip the
+		// stale tool calls so the model pivots immediately.
+		if a.PendingSteers() > 0 && ctx.Err() == nil {
+			a.setStepCancel(nil)
+			stepCancel()
+			a.appendSkippedToolResults(turn, steps, sr.ToolCalls, "interrupted by user steer")
+			a.drainSteers(turn, steps)
+			continue
+		}
+
+		a.runToolBatch(stepCtx, turn, steps, sr.ToolCalls)
+		a.setStepCancel(nil)
+		stepCancel()
 
 		// Steering messages queued during the tool batch are injected before
 		// the next provider request.
@@ -638,7 +697,7 @@ func (a *Agent) streamWithRetry(ctx context.Context, req provider.ChatRequest, t
 		return sr, nil
 	}
 	if !errors.Is(err, provider.ErrContextTooLong) {
-		return nil, err
+		return sr, err
 	}
 
 	a.emit(Event{
@@ -1011,6 +1070,19 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 		if !prepared[i].ready {
 			i++
 			continue
+		}
+		if ctx.Err() != nil {
+			reason := "skipped: cancelled"
+			if a.PendingSteers() > 0 {
+				reason = "skipped: interrupted by user steer"
+			}
+			for k := i; k < len(prepared); k++ {
+				if prepared[k].ready {
+					prepared[k].ready = false
+					prepared[k].blocked = tools.Result{Output: reason, IsError: true}
+				}
+			}
+			break
 		}
 		if prepared[i].tool.IsParallelSafe() {
 			j := i
