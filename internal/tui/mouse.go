@@ -560,6 +560,79 @@ func maxLineWidth(view string) int {
 
 // handleLeftClick routes a left press to the most specific visible target,
 // from blocking prompts down to transcript thinking blocks and sidebar agents.
+// handleEditorMouse handles left-click (cursor positioning + drag-to-select)
+// and right-click (copy selection or entire unsent draft prompt) inside the
+// bottom input editor box.
+func (m *Model) handleEditorMouse(msg tea.MouseMsg) bool {
+	if m.editorH <= 0 || m.editorW <= 0 {
+		return false
+	}
+	if msg.Y < m.editorY || msg.Y >= m.editorY+m.editorH {
+		return false
+	}
+	if msg.X < m.editorX || msg.X >= m.editorX+m.editorW {
+		return false
+	}
+	switch msg.Button {
+	case tea.MouseButtonRight:
+		text := m.ed.SelectedText()
+		if text == "" {
+			text = m.ed.Value()
+		}
+		if strings.TrimSpace(text) == "" {
+			m.statusMsg = "Draft prompt is empty"
+			m.dirty = true
+			return true
+		}
+		m.copyText(text)
+		return true
+	case tea.MouseButtonLeft:
+		offset := m.editorOffsetAt(msg.X, msg.Y)
+		m.ed.SetCursor(offset)
+		m.ed.ClearSelection()
+		m.edSelDragging = true
+		m.ed.selStart = offset
+		m.ed.selEnd = offset
+		m.dirty = true
+		return true
+	}
+	return false
+}
+
+func (m *Model) editorOffsetAt(x, y int) int {
+	borderY := 0
+	borderX := 0
+	if !m.st.plain {
+		// RoundedBorder adds 1 top row and 1 left border + 1 left padding column.
+		borderY = 1
+		borderX = 2
+	}
+	localRow := y - m.editorY - borderY
+	localCol := x - m.editorX - borderX
+	return m.ed.OffsetAt(localRow, localCol)
+}
+
+func (m *Model) updateEditorSelection(msg tea.MouseMsg) {
+	if !m.edSelDragging {
+		return
+	}
+	offset := m.editorOffsetAt(msg.X, msg.Y)
+	m.ed.SetCursor(offset)
+	m.ed.SetSelection(m.ed.selStart, offset)
+	m.dirty = true
+}
+
+func (m *Model) finishEditorSelection(msg tea.MouseMsg) {
+	if !m.edSelDragging {
+		return
+	}
+	m.updateEditorSelection(msg)
+	m.edSelDragging = false
+	if sel := m.ed.SelectedText(); sel != "" {
+		m.copyText(sel)
+	}
+}
+
 func (m *Model) handleLeftClick(msg tea.MouseMsg) bool {
 	if m.pendingApproval != nil || m.pendingAsk != nil {
 		if m.handleOverlayMouse(msg) {
@@ -577,6 +650,9 @@ func (m *Model) handleLeftClick(msg tea.MouseMsg) bool {
 		return true
 	}
 	if m.handleSidebarMouse(msg) {
+		return true
+	}
+	if m.handleEditorMouse(msg) {
 		return true
 	}
 	return m.handleTranscriptMouse(msg)

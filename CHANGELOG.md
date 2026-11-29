@@ -4,6 +4,11 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.9] - 2026-11-29
+
+### Fixed
+- **TUI prompt editor click-to-position & copying**: left-clicking anywhere in the TUI input box (including wrapped and multi-line drafts) moves the cursor directly to that character; dragging highlights and automatically copies the selection on release; right-clicking or pressing `Alt+C` copies the selection or entire unsent draft prompt; and `Ctrl+C` with an active editor selection copies without clearing your draft.
+
 ## [v0.7.8] - 2026-11-28
 
 ### Added

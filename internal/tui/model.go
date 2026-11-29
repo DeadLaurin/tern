@@ -176,6 +176,7 @@ type Model struct {
 	selToggledReasoning bool
 	selPrevThinking     thinkingMode
 	mouseDisabled       bool
+	edSelDragging       bool
 
 	// previousPermissionMode is remembered when YOLO is enabled so toggling it
 	// off restores the mode the user was in before.
@@ -285,6 +286,10 @@ type Model struct {
 	cfStatus  integrations.CloudflareStatus
 	gitModal  gitModalState
 	viewportX          int
+	editorX            int
+	editorY            int
+	editorW            int
+	editorH            int
 	statusHits         []statusHit
 	statusX            int
 	statusY            int
@@ -584,6 +589,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.followTail = m.viewport.AtBottom()
 			return m, nil
 		}
+		if msg.Action == tea.MouseActionMotion && m.edSelDragging {
+			m.updateEditorSelection(msg)
+			return m, nil
+		}
+		if msg.Action == tea.MouseActionRelease && m.edSelDragging {
+			m.finishEditorSelection(msg)
+			return m, nil
+		}
 		if msg.Action == tea.MouseActionMotion && m.selDragging {
 			m.updateTranscriptSelection(msg)
 			return m, nil
@@ -600,8 +613,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			case tea.MouseButtonRight:
-				if m.activeModal == modalNone && !m.agentsPanel && m.handleTranscriptMouse(msg) {
-					return m, nil
+				if m.activeModal == modalNone && !m.agentsPanel {
+					if m.handleEditorMouse(msg) {
+						return m, nil
+					}
+					if m.handleTranscriptMouse(msg) {
+						return m, nil
+					}
 				}
 			}
 		}
@@ -613,6 +631,34 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.selActive {
 			m.clearSelection()
+		}
+		// Ctrl+C copies active editor selection without wiping the prompt.
+		if msg.Type == tea.KeyCtrlC && m.ed.selActive && m.activeModal == modalNone {
+			if sel := m.ed.SelectedText(); sel != "" {
+				m.copyText(sel)
+			}
+			m.ed.ClearSelection()
+			m.dirty = true
+			return m, nil
+		}
+		// Alt+C copies the selected prompt text (or entire unsent draft prompt).
+		if msg.Alt && msg.Type == tea.KeyRunes && strings.EqualFold(string(msg.Runes), "c") && m.activeModal == modalNone {
+			text := m.ed.SelectedText()
+			if text == "" {
+				text = m.ed.Value()
+			}
+			if strings.TrimSpace(text) != "" {
+				m.copyText(text)
+			} else {
+				m.statusMsg = "Draft prompt is empty"
+				m.dirty = true
+			}
+			m.ed.ClearSelection()
+			return m, nil
+		}
+		if m.ed.selActive {
+			m.ed.ClearSelection()
+			m.dirty = true
 		}
 		return m, m.handleKey(msg)
 	}
@@ -1657,6 +1703,10 @@ func (m *Model) View() string {
 	transcript := m.layoutBlock(m.viewport.View())
 	m.statusX = m.contentLeftPad()
 	m.statusY = m.height - 1
+	m.editorH = lineCount(editorView)
+	m.editorY = m.statusY - m.editorH
+	m.editorX = m.viewportX
+	m.editorW = colW
 	bottom = append(bottom, m.layoutBlock(m.statusView()))
 	return m.finishView(strings.Join(append([]string{transcript}, bottom...), "\n"))
 }
@@ -1676,7 +1726,8 @@ func (m *Model) twoPaneView() string {
 	if slashView := m.slashMenuView(); slashView != "" {
 		bottom = append(bottom, slashView)
 	}
-	bottom = append(bottom, m.editorBoxView(), m.statusView())
+	editorView := m.editorBoxView()
+	bottom = append(bottom, editorView, m.statusView())
 
 	used := 0
 	for _, part := range bottom {
@@ -1689,6 +1740,10 @@ func (m *Model) twoPaneView() string {
 	m.viewport.Width = innerW
 	m.viewport.Height = height
 	m.viewportX = 1
+	m.editorH = lineCount(editorView)
+	m.editorY = m.height - 1 - m.editorH
+	m.editorX = 1
+	m.editorW = innerW
 	if m.followTail {
 		m.viewport.GotoBottom()
 	}

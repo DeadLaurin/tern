@@ -30,6 +30,23 @@ type editor struct {
 	ghost           string
 
 	attachments []provider.ContentPart
+
+	// Rendered layout metadata from the last View call, used by mouse clicks
+	// and drag-selection inside the editor.
+	lastRows        []editorRowSpan
+	lastTopOffset   int
+	lastPrefixWidth int
+
+	// Optional mouse drag selection inside the unsent prompt buffer.
+	selActive bool
+	selStart  int
+	selEnd    int
+}
+
+type editorRowSpan struct {
+	start int
+	end   int
+	runes []rune
 }
 
 type searchState struct {
@@ -78,6 +95,77 @@ func (e *editor) IsEmpty() bool { return strings.TrimSpace(string(e.text)) == ""
 
 // Cursor returns the rune offset of the cursor.
 func (e *editor) Cursor() int { return e.cursor }
+
+// SetCursor moves the cursor to rune offset pos (clamped to [0, len(text)]).
+func (e *editor) SetCursor(pos int) {
+	e.cursor = clampInt(pos, 0, len(e.text))
+	e.noteManualCursorMove()
+}
+
+// SetSelection sets the active rune selection range inside the editor buffer.
+func (e *editor) SetSelection(start, end int) {
+	start = clampInt(start, 0, len(e.text))
+	end = clampInt(end, 0, len(e.text))
+	e.selStart = start
+	e.selEnd = end
+	e.selActive = start != end
+}
+
+// ClearSelection removes any active editor selection.
+func (e *editor) ClearSelection() {
+	e.selActive = false
+	e.selStart = 0
+	e.selEnd = 0
+}
+
+// SelectedText returns the currently selected substring of the editor buffer.
+func (e *editor) SelectedText() string {
+	if !e.selActive {
+		return ""
+	}
+	lo, hi := e.selStart, e.selEnd
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	lo = clampInt(lo, 0, len(e.text))
+	hi = clampInt(hi, 0, len(e.text))
+	if lo >= hi {
+		return ""
+	}
+	return string(e.text[lo:hi])
+}
+
+// OffsetAt maps a (row, col) coordinate inside the editor's rendered body
+// (excluding outer border/padding) to the closest rune offset in e.text.
+func (e *editor) OffsetAt(localRow, localCol int) int {
+	if len(e.text) == 0 || len(e.lastRows) == 0 {
+		return 0
+	}
+	rowIdx := localRow - e.lastTopOffset
+	if rowIdx < 0 {
+		return e.lastRows[0].start
+	}
+	if rowIdx >= len(e.lastRows) {
+		return e.lastRows[len(e.lastRows)-1].end
+	}
+	span := e.lastRows[rowIdx]
+	col := localCol - e.lastPrefixWidth
+	if col <= 0 {
+		return span.start
+	}
+	w := 0
+	for i, r := range span.runes {
+		rw := displayWidth(string(r))
+		if rw < 1 {
+			rw = 1
+		}
+		if col < w+rw {
+			return span.start + i
+		}
+		w += rw
+	}
+	return span.end
+}
 
 // Len returns the rune length of the buffer.
 func (e *editor) Len() int { return len(e.text) }
@@ -531,6 +619,9 @@ func (e *editor) View(width int, st styles) string {
 	}
 
 	// Empty editor: render placeholder cleanly on row 0.
+	e.lastPrefixWidth = displayWidth(promptPrefix)
+	e.lastRows = e.lastRows[:0]
+	e.lastTopOffset = len(lines)
 	if len(e.text) == 0 {
 		ph := st.paint(st.placeholder, "Ask tern anything… (/help for commands)")
 		if st.plain {
@@ -541,11 +632,14 @@ func (e *editor) View(width int, st styles) string {
 		// Soft-wrap every logical line into visual rows so long paragraphs wrap
 		// naturally like a web textarea instead of scrolling off-screen horizontally.
 		type visualRow struct {
-			text       string
-			isFirst    bool
-			hasCursor  bool
-			cursorCol  int
-			atLineEnd  bool
+			text      string
+			runes     []rune
+			start     int
+			end       int
+			isFirst   bool
+			hasCursor bool
+			cursorCol int
+			atLineEnd bool
 		}
 		var vrows []visualRow
 		curVisualRow := 0
@@ -571,8 +665,12 @@ func (e *editor) View(width int, st styles) string {
 						curVisualRow = len(vrows)
 					}
 				}
+				segStart := lineStarts[li] + offset
 				vrows = append(vrows, visualRow{
 					text:      string(seg),
+					runes:     seg,
+					start:     segStart,
+					end:       segStart + segLen,
 					isFirst:   li == 0 && wi == 0,
 					hasCursor: hasCur,
 					cursorCol: cCol,
@@ -597,22 +695,30 @@ func (e *editor) View(width int, st styles) string {
 			}
 			vrows = vrows[startRow : startRow+maxEditorRows]
 		}
+		e.lastTopOffset = len(lines)
+
+		selLo, selHi := e.selStart, e.selEnd
+		if selLo > selHi {
+			selLo, selHi = selHi, selLo
+		}
 
 		for _, vr := range vrows {
+			e.lastRows = append(e.lastRows, editorRowSpan{
+				start: vr.start,
+				end:   vr.end,
+				runes: vr.runes,
+			})
 			prefix := contPrefix
 			if vr.isFirst {
 				prefix = promptPrefix
 			}
-			display := vr.text
-			if vr.hasCursor {
-				display = insertCursor(vr.text, vr.cursorCol, st)
-				if e.ghost != "" && vr.atLineEnd {
-					rem := available - displayWidth(display)
-					if rem > 0 {
-						ghost := truncateCell(e.ghost, rem)
-						if ghost != "" {
-							display += st.paint(st.placeholder, ghost)
-						}
+			display := renderEditorRow(vr.runes, vr.start, vr.hasCursor, vr.cursorCol, e.selActive, selLo, selHi, st)
+			if vr.hasCursor && e.ghost != "" && vr.atLineEnd && !e.selActive {
+				rem := available - displayWidth(display)
+				if rem > 0 {
+					ghost := truncateCell(e.ghost, rem)
+					if ghost != "" {
+						display += st.paint(st.placeholder, ghost)
 					}
 				}
 			}
@@ -680,6 +786,25 @@ func softWrapRunes(runes []rune, maxWidth int) [][]rune {
 		return [][]rune{{}}
 	}
 	return out
+}
+
+func renderEditorRow(runes []rune, rowStart int, hasCursor bool, cursorCol int, selActive bool, selLo, selHi int, st styles) string {
+	if !selActive || st.plain {
+		if hasCursor {
+			return insertCursor(string(runes), cursorCol, st)
+		}
+		return string(runes)
+	}
+	rowEnd := rowStart + len(runes)
+	lo := maxInt(rowStart, selLo) - rowStart
+	hi := minInt(rowEnd, selHi) - rowStart
+	if lo >= hi {
+		if hasCursor {
+			return insertCursor(string(runes), cursorCol, st)
+		}
+		return string(runes)
+	}
+	return string(runes[:lo]) + "\x1b[7m" + string(runes[lo:hi]) + "\x1b[27m" + string(runes[hi:])
 }
 
 func insertCursor(line string, col int, st styles) string {
