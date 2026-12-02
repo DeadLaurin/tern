@@ -186,14 +186,16 @@ func (s *Server) handleGitCommitMessage(w http.ResponseWriter, r *http.Request) 
 	}
 	var prov provider.Provider
 	var model string
+	s.providerMu.RLock()
 	if s.Agent != nil {
 		prov = s.Agent.Provider
 	}
+	s.providerMu.RUnlock()
 	s.mu.Lock()
 	model = s.model
 	s.mu.Unlock()
-	if model == "" && s.Config != nil {
-		model = s.Config.Model
+	if model == "" && s.Agent != nil {
+		model = s.Agent.Model()
 	}
 	msg, err := integrations.DraftCommitMessage(r.Context(), s.WorkDir, prov, model)
 	if err != nil {

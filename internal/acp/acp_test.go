@@ -164,6 +164,55 @@ func (c *testClient) wait(id string) map[string]any {
 	}
 }
 
+// waitIn is like wait but returns nil on timeout instead of failing the test.
+func (c *testClient) waitIn(id string, timeout time.Duration) map[string]any {
+	c.t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case line, ok := <-c.ch:
+			if !ok {
+				return nil
+			}
+			var msg rpcIncoming
+			if err := json.Unmarshal(line, &msg); err != nil {
+				c.t.Fatalf("decode server message %q: %v", string(line), err)
+			}
+			if msg.Method != "" {
+				var payload map[string]any
+				_ = json.Unmarshal(line, &payload)
+				if len(msg.ID) > 0 {
+					c.mu.Lock()
+					c.requests = append(c.requests, payload)
+					c.mu.Unlock()
+					c.send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      json.RawMessage(msg.ID),
+						"result": map[string]any{
+							"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"},
+						},
+					})
+					continue
+				}
+				params, _ := payload["params"].(map[string]any)
+				c.mu.Lock()
+				c.notifications = append(c.notifications, params)
+				c.mu.Unlock()
+				continue
+			}
+			if string(msg.ID) == id {
+				var payload map[string]any
+				if err := json.Unmarshal(line, &payload); err != nil {
+					c.t.Fatalf("decode response: %v", err)
+				}
+				return payload
+			}
+		case <-deadline:
+			return nil
+		}
+	}
+}
+
 func (c *testClient) takeNotifications() []map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()

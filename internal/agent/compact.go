@@ -120,20 +120,32 @@ func (a *Agent) compactInternal(ctx context.Context, instructions, reason string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	before := len(a.history)
+	prov := a.provider()
+	if prov == nil {
+		return nil, errors.New("agent: no provider configured for compaction")
+	}
+
+	a.stateMu.RLock()
+	history := cloneMessages(a.history)
+	before := len(history)
+	turn := a.turn
+	a.stateMu.RUnlock()
 	if before == 0 {
 		return nil, errors.New("agent: nothing to compact")
 	}
+	cfg := a.configSnapshot()
+	tokensBefore := a.estimateTokensFor(history)
 
-	keepFrom := compactKeepFrom(a.history)
-	older := a.history[:keepFrom]
+	keepFrom := safeCompactKeepFrom(history)
+	older := history[:keepFrom]
 	if len(older) == 0 {
 		// No earlier turn boundary: summarize the whole history so the
 		// context shrinks even for a single long turn.
-		keepFrom = len(a.history)
-		older = a.history
+		keepFrom = len(history)
+		older = history
 	}
-	tail := append([]provider.Message(nil), a.history[keepFrom:]...)
+	tail := append([]provider.Message(nil), history[keepFrom:]...)
+	meaningfulOlder := len(older) > 1
 
 	transcript := formatTranscript(older)
 	extra := strings.TrimSpace(instructions)
@@ -144,7 +156,7 @@ func (a *Agent) compactInternal(ctx context.Context, instructions, reason string
 	}
 
 	req := provider.ChatRequest{
-		Model: a.Config.Model,
+		Model: cfg.Model,
 		Messages: []provider.Message{
 			{Role: provider.RoleSystem, Content: compactionSystemPrompt},
 			{Role: provider.RoleUser, Content: userPrompt},
@@ -152,7 +164,7 @@ func (a *Agent) compactInternal(ctx context.Context, instructions, reason string
 		ReasoningEffort: "none",
 		Stream:          true,
 	}
-	ch, err := a.Provider.Stream(ctx, req)
+	ch, err := prov.Stream(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("agent: compaction request failed: %w", err)
 	}
@@ -189,14 +201,35 @@ func (a *Agent) compactInternal(ctx context.Context, instructions, reason string
 	newHistory := make([]provider.Message, 0, 1+len(tail))
 	newHistory = append(newHistory, summaryMsg)
 	newHistory = append(newHistory, tail...)
-	a.history = newHistory
 
+	// Keeping the entire latest turn verbatim can leave the context just as
+	// large as before, especially when there was nothing meaningful older to
+	// summarize. In that case trim the oldest completed tool results inside
+	// the retained tail. Tool-call/result pairing is preserved because only
+	// tool message content is replaced.
+	tokensAfter := a.estimateTokensFor(newHistory)
+	threshold := cfg.AutoCompactThreshold
+	if threshold <= 0 {
+		threshold = config.DefaultAutoCompactThreshold
+	}
+	stillOverThreshold := float64(tokensAfter) >= threshold*float64(a.contextWindow())
+	if !meaningfulOlder || tokensAfter >= tokensBefore || stillOverThreshold {
+		newHistory = pruneCompactedToolOutputs(newHistory, 2, 1)
+		tokensAfter = a.estimateTokensFor(newHistory)
+	}
+	if tokensAfter >= tokensBefore {
+		newHistory = pruneCompactedToolOutputs(newHistory, 0, 0)
+	}
+
+	a.stateMu.Lock()
+	a.history = newHistory
 	// A compaction resets the cached prefix: everything from here on is a new
 	// conversation prefix.
 	a.lastPrefixHash = ""
 	a.lastSystemToolsHash = ""
 	a.lastReqMessages = nil
-	a.resetContextTracking()
+	a.resetContextTrackingLocked()
+	a.stateMu.Unlock()
 
 	cost := a.costForUsage(usage, time.Now())
 	if usage.TotalTokens > 0 || usage.PromptTokens > 0 || usage.CompletionTokens > 0 {
@@ -221,7 +254,7 @@ func (a *Agent) compactInternal(ctx context.Context, instructions, reason string
 	res := &CompactResult{
 		Summary:            text,
 		SummaryMessage:     summaryMsg,
-		Messages:           append([]provider.Message(nil), newHistory...),
+		Messages:           cloneMessages(newHistory),
 		MessagesBefore:     before,
 		MessagesAfter:      len(newHistory),
 		MessagesSummarized: len(older),
@@ -232,7 +265,7 @@ func (a *Agent) compactInternal(ctx context.Context, instructions, reason string
 	}
 	a.emit(Event{
 		Type:          EventCompact,
-		Turn:          a.turn,
+		Turn:          turn,
 		Reason:        reason,
 		ContextTokens: a.ContextTokens(),
 		Compact: &CompactInfo{
@@ -247,6 +280,45 @@ func (a *Agent) compactInternal(ctx context.Context, instructions, reason string
 		Message: "context compacted; model cache prefix was reset",
 	})
 	return res, nil
+}
+
+// safeCompactKeepFrom adjusts the retained-tail boundary so it never starts
+// with a role=tool message whose assistant tool_calls message was summarized.
+// Such a cut produces an invalid request (HTTP 400) because the provider sees
+// tool results without their matching calls.
+func safeCompactKeepFrom(history []provider.Message) int {
+	keepFrom := compactKeepFrom(history)
+	for keepFrom > 0 && keepFrom < len(history) && history[keepFrom].Role == provider.RoleTool {
+		keepFrom--
+	}
+	// Include the assistant message that owns the tool results, and therefore
+	// every result that follows it, in the retained tail.
+	return keepFrom
+}
+
+// pruneCompactedToolOutputs replaces old tool-result content with a short
+// placeholder. It only changes Content, so assistant/tool pairing stays valid.
+func pruneCompactedToolOutputs(messages []provider.Message, keepTail, minChars int) []provider.Message {
+	if keepTail < 0 {
+		keepTail = 0
+	}
+	if minChars < 0 {
+		minChars = 0
+	}
+	out := make([]provider.Message, len(messages))
+	copy(out, messages)
+	cut := len(out) - keepTail
+	if cut < 0 {
+		cut = 0
+	}
+	for i := 0; i < cut; i++ {
+		msg := &out[i]
+		if msg.Role != provider.RoleTool || len(msg.Content) < minChars {
+			continue
+		}
+		msg.Content = fmt.Sprintf("[pruned tool output: %d chars omitted]", len(msg.Content))
+	}
+	return out
 }
 
 // compactKeepFrom chooses the index from which history is kept verbatim. The
@@ -298,9 +370,10 @@ func (a *Agent) buildSummaryMessage(summary string) string {
 	b.WriteString("</todo_state>\n")
 
 	b.WriteString("\n<plan_state>\n")
-	mode := a.Config.PermissionMode
-	if a.Permissions != nil {
-		mode = string(a.Permissions.Mode())
+	cfg := a.configSnapshot()
+	mode := cfg.PermissionMode
+	if perms := a.permissions(); perms != nil {
+		mode = string(perms.Mode())
 	}
 	if strings.TrimSpace(mode) == "" {
 		mode = string(config.DefaultPermissionMode)

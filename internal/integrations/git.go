@@ -15,8 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/tern-agent/tern/internal/provider"
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 const (
@@ -28,7 +30,8 @@ const (
 // FileChange represents one modified, staged, or untracked path in a git repo.
 type FileChange struct {
 	Path      string `json:"path"`
-	Status    string `json:"status"` // e.g. "M", "A", "D", "R", "?"
+	OrigPath  string `json:"orig_path,omitempty"` // rename/copy source path
+	Status    string `json:"status"`              // e.g. "M", "A", "D", "R", "?"
 	Staged    bool   `json:"staged"`
 	Unstaged  bool   `json:"unstaged"`
 	Untracked bool   `json:"untracked"`
@@ -96,16 +99,23 @@ func runCmd(ctx context.Context, timeout time.Duration, workDir, name string, ar
 	cmd.Dir = workDir
 	cmd.Env = nonInteractiveEnv()
 	cmd.Stdin = nil
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	// Keep stdout and stderr separate: tools such as gh and git may print
+	// warnings/progress on stderr, and mixing them corrupts stdout JSON.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	err := cmd.Run()
-	out := strings.TrimRight(buf.String(), "\r\n")
+	out := strings.TrimRight(stdout.String(), "\r\n")
+	errOut := strings.TrimSpace(stderr.String())
 	if err != nil {
-		if out != "" {
-			return out, fmt.Errorf("%s %s: %s", name, strings.Join(args, " "), out)
+		detail := errOut
+		if detail == "" {
+			detail = strings.TrimSpace(out)
 		}
-		return "", fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+		if detail != "" {
+			return out, fmt.Errorf("%s %s: %s", name, strings.Join(args, " "), detail)
+		}
+		return out, fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
 	}
 	return out, nil
 }
@@ -163,16 +173,18 @@ func Status(ctx context.Context, workDir string) GitStatus {
 				continue
 			}
 			xy := fields[1]
-			var path string
+			var path, origPath string
 			if strings.HasPrefix(line, "2 ") {
 				// Format: 2 XY sub mH mI mW hH hI Xscore path\torigPath
-				if len(fields) >= 10 {
-					rest := strings.Join(fields[9:], " ")
-					if tab := strings.IndexByte(rest, '\t'); tab >= 0 {
-						path = rest[:tab]
-					} else {
-						path = rest
-					}
+				// The header has 9 space-separated fields; the path pair after
+				// it is tab-separated and each side may contain spaces, so do
+				// not use strings.Fields on it.
+				rest := nthFieldTail(line, 9)
+				if tab := strings.IndexByte(rest, '\t'); tab >= 0 {
+					path = rest[:tab]
+					origPath = rest[tab+1:]
+				} else {
+					path = rest
 				}
 			} else {
 				// Find path after 8th field preserving spaces.
@@ -182,6 +194,9 @@ func Status(ctx context.Context, workDir string) GitStatus {
 				continue
 			}
 			fc := ensure(path)
+			if origPath != "" {
+				fc.OrigPath = origPath
+			}
 			if len(xy) >= 1 && xy[0] != '.' {
 				fc.Staged = true
 				fc.Status = string(xy[0])
@@ -235,7 +250,7 @@ func Status(ctx context.Context, workDir string) GitStatus {
 	files := make([]FileChange, 0, len(fileMap))
 	for _, fc := range fileMap {
 		if fc.Untracked && fc.Added == 0 {
-			fc.Added = countFileLines(filepath.Join(workDir, fc.Path))
+			fc.Added = countFileLines(workDir, fc.Path)
 		}
 		if fc.Staged {
 			st.StagedCount++
@@ -279,8 +294,11 @@ func nthFieldTail(line string, skip int) string {
 	return line[i:]
 }
 
-func countFileLines(absPath string) int {
-	data, err := os.ReadFile(absPath)
+func countFileLines(workDir, relPath string) int {
+	// Untracked paths come from the repository: never follow symlinks out of
+	// the workspace or read an unbounded amount of data.
+	const maxCountBytes = 1 << 20
+	data, _, err := safepath.ReadWorkspaceFileCapped(workDir, relPath, maxCountBytes, true, true)
 	if err != nil || len(data) == 0 || bytes.IndexByte(data, 0) >= 0 {
 		return 0
 	}
@@ -310,11 +328,18 @@ func Diff(ctx context.Context, workDir, path string, staged bool) (string, error
 	}
 	path = strings.TrimSpace(path)
 	if path != "" {
+		// Never let a requested path escape the workspace, even before git is
+		// consulted: path could be "../x" or a symlink pointing outside.
+		if _, err := safepath.ResolveWorkspacePath(workDir, path); err != nil {
+			return "", err
+		}
 		// Check if untracked.
 		stOut, _ := runCmd(ctx, defaultGitTimeout, workDir, "git", "status", "--porcelain", "--", path)
 		if strings.HasPrefix(stOut, "?? ") && !staged {
-			abs := filepath.Join(workDir, path)
-			data, err := os.ReadFile(abs)
+			// Only read regular files inside the workspace: reject symlinks
+			// (which could point at ~/.ssh or /etc) and non-regular files
+			// (FIFOs can block forever), and cap the read to avoid OOM.
+			data, _, err := safepath.ReadWorkspaceFileCapped(workDir, path, maxDiffBytes, true, true)
 			if err != nil {
 				return "", err
 			}
@@ -381,6 +406,26 @@ func Unstage(ctx context.Context, workDir string, paths ...string) error {
 		args = append(args, paths...)
 	}
 	_, err := runCmd(ctx, defaultGitTimeout, workDir, "git", args...)
+	if err == nil {
+		return nil
+	}
+	// `git reset HEAD` fails on a repository with an unborn branch (no
+	// commits yet). Fall back to removing the paths from the index directly.
+	if _, headErr := runCmd(ctx, defaultGitTimeout, workDir, "git", "rev-parse", "--verify", "--quiet", "HEAD"); headErr != nil {
+		rmArgs := []string{"rm", "--cached"}
+		if len(paths) == 0 {
+			rmArgs = append(rmArgs, "-r", "--", ".")
+		} else {
+			rmArgs = append(rmArgs, "--")
+			rmArgs = append(rmArgs, paths...)
+		}
+		_, rmErr := runCmd(ctx, defaultGitTimeout, workDir, "git", rmArgs...)
+		if rmErr != nil {
+			// Report the more actionable original reset failure.
+			return err
+		}
+		return nil
+	}
 	return err
 }
 
@@ -423,11 +468,14 @@ func Push(ctx context.Context, workDir string) (string, error) {
 	// If no upstream is configured yet, retry with -u origin <branch>.
 	if strings.Contains(err.Error(), "no upstream branch") || strings.Contains(err.Error(), "has no upstream") {
 		branch, berr := runCmd(ctx, defaultGitTimeout, workDir, "git", "rev-parse", "--abbrev-ref", "HEAD")
-		if berr == nil && strings.TrimSpace(branch) != "" && strings.TrimSpace(branch) != "HEAD" {
-			out2, err2 := runCmd(ctx, pushTimeout, workDir, "git", "push", "-u", "origin", strings.TrimSpace(branch))
+		branch = strings.TrimSpace(branch)
+		if berr == nil && validPushBranch(branch) {
+			// Pass the fully qualified ref after -- so a branch name can never
+			// be interpreted as an option by git push.
+			out2, err2 := runCmd(ctx, pushTimeout, workDir, "git", "push", "-u", "origin", "--", "refs/heads/"+branch)
 			if err2 == nil {
 				if out2 == "" {
-					return "Pushed and set upstream origin/" + strings.TrimSpace(branch), nil
+					return "Pushed and set upstream origin/" + branch, nil
 				}
 				return out2, nil
 			}
@@ -435,6 +483,20 @@ func Push(ctx context.Context, workDir string) (string, error) {
 		}
 	}
 	return out, err
+}
+
+// validPushBranch rejects branch names that could be confused with git
+// options or that contain unsafe whitespace/control characters.
+func validPushBranch(branch string) bool {
+	if branch == "" || branch == "HEAD" || strings.HasPrefix(branch, "-") {
+		return false
+	}
+	for _, r := range branch {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // CommitAndPush commits changes and pushes them in one call.

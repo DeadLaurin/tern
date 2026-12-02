@@ -89,6 +89,7 @@ func TestServeGitEndpoints(t *testing.T) {
 	// 3. POST /api/git/commit
 	body := bytes.NewBufferString(`{"message":"test: update hello","stage_all":true}`)
 	req = httptest.NewRequest(http.MethodPost, "/api/git/commit", body)
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -114,6 +115,7 @@ func TestServeQueueAndSteerEndpoints(t *testing.T) {
 
 	// Verify /api/queue clear works cleanly.
 	req = httptest.NewRequest(http.MethodPost, "/api/queue", bytes.NewBufferString(`{"action":"clear"}`))
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

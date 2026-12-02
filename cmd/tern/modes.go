@@ -248,6 +248,10 @@ func runRPC(ctx context.Context, rt *Runtime, in io.Reader, sink *ndjsonWriter, 
 		method := strings.ToLower(strings.TrimSpace(req.Method))
 		switch method {
 		case "prompt":
+			if s.isBusy() {
+				s.respondError(req.ID, errors.New("a prompt is already running; cancel it before starting another"))
+				continue
+			}
 			text, err := decodePromptParams(req.Params)
 			if err != nil {
 				s.respondError(req.ID, err)
@@ -277,6 +281,13 @@ func runRPC(ctx context.Context, rt *Runtime, in io.Reader, sink *ndjsonWriter, 
 			}
 			s.respond(req.ID, map[string]any{"cancelled": cancelled}, nil)
 		case "compact":
+			// Compact takes the agent run lock for its whole duration. Never
+			// block the JSON-RPC read loop on it while a turn is active:
+			// cancel and approval replies must stay responsive.
+			if s.isBusy() || rt.Agent.InTurn() {
+				s.respondError(req.ID, errors.New("cannot compact while a prompt is running; cancel it first"))
+				continue
+			}
 			var params rpcCompactParams
 			_ = decodeParams(req.Params, &params)
 			res, err := rt.Agent.Compact(ctx, params.Instructions)
@@ -314,6 +325,14 @@ func (s *rpcServer) startPrompt(parent context.Context, id, text string) {
 		s.mu.Unlock()
 		s.respond(id, res, err)
 	}()
+}
+
+// isBusy reports whether a prompt started by this RPC server is still
+// running. Callers that would take the agent run lock must check it first.
+func (s *rpcServer) isBusy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running > 0
 }
 
 func (s *rpcServer) status() rpcStatus {

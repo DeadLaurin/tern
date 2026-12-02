@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // ErrCommandNotFound is returned by LoadCommand when no command with the
@@ -46,7 +48,7 @@ func LoadCommands(workDir, globalConfigDir string) ([]SlashCommand, error) {
 		if err != nil {
 			return nil, err
 		}
-		globalCommands, err := discoverCommands(filepath.Join(globalDir, "commands"))
+		globalCommands, err := discoverCommands(filepath.Join(globalDir, "commands"), "")
 		if err != nil {
 			return nil, err
 		}
@@ -56,7 +58,7 @@ func LoadCommands(workDir, globalConfigDir string) ([]SlashCommand, error) {
 		}
 	}
 
-	projectCommands, err := discoverCommands(filepath.Join(workDir, ".tern", "commands"))
+	projectCommands, err := discoverCommands(filepath.Join(workDir, ".tern", "commands"), workDir)
 	if err != nil {
 		return nil, err
 	}
@@ -99,8 +101,10 @@ func LoadCommand(workDir, globalConfigDir, name string) (*SlashCommand, error) {
 }
 
 // discoverCommands scans a commands directory. A missing directory is not an
-// error.
-func discoverCommands(dir string) (map[string]SlashCommand, error) {
+// error. When root is non-empty, command files must stay inside root and
+// symlinks escaping it are skipped. Non-regular and oversized files are
+// rejected.
+func discoverCommands(dir, root string) (map[string]SlashCommand, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -120,8 +124,16 @@ func discoverCommands(dir string) (map[string]SlashCommand, error) {
 		}
 
 		path := filepath.Join(dir, entryName)
-		data, err := os.ReadFile(path)
+		var data []byte
+		if root != "" {
+			data, _, err = safepath.ReadWorkspaceFileCapped(root, path, maxSkillFileBytes, false, false)
+		} else {
+			data, _, err = safepath.ReadRegularFileCapped(path, maxSkillFileBytes, false)
+		}
 		if err != nil {
+			if isIgnorableSkillReadError(err) {
+				continue
+			}
 			return nil, fmt.Errorf("context: read command %s: %w", path, err)
 		}
 		fm, body := splitFrontMatter(string(data))

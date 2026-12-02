@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // ErrSkillNotFound is returned by LoadSkill when no skill with the requested
@@ -123,8 +125,8 @@ func ListSkills(workDir, globalConfigDir string) ([]SkillMeta, error) {
 
 	merged := make(map[string]skillCandidate)
 
-	mergeRoot := func(dir, scope string) error {
-		found, err := discoverSkills(dir)
+	mergeRoot := func(dir, root, scope string) error {
+		found, err := discoverSkills(dir, root)
 		if err != nil {
 			return err
 		}
@@ -141,14 +143,14 @@ func ListSkills(workDir, globalConfigDir string) ([]SkillMeta, error) {
 			return nil, err
 		}
 		if home, herr := os.UserHomeDir(); herr == nil && isPathInside(globalDir, home) {
-			if err := mergeRoot(filepath.Join(home, ".agents", "skills"), ScopeGlobal); err != nil {
+			if err := mergeRoot(filepath.Join(home, ".agents", "skills"), "", ScopeGlobal); err != nil {
 				return nil, err
 			}
-			if err := mergeRoot(filepath.Join(home, ".claude", "skills"), ScopeGlobal); err != nil {
+			if err := mergeRoot(filepath.Join(home, ".claude", "skills"), "", ScopeGlobal); err != nil {
 				return nil, err
 			}
 		}
-		if err := mergeRoot(filepath.Join(globalDir, "skills"), ScopeGlobal); err != nil {
+		if err := mergeRoot(filepath.Join(globalDir, "skills"), "", ScopeGlobal); err != nil {
 			return nil, err
 		}
 	}
@@ -158,7 +160,7 @@ func ListSkills(workDir, globalConfigDir string) ([]SkillMeta, error) {
 		filepath.Join(".claude", "skills"),
 		filepath.Join(".tern", "skills"),
 	} {
-		if err := mergeRoot(filepath.Join(workDir, rel), ScopeProject); err != nil {
+		if err := mergeRoot(filepath.Join(workDir, rel), workDir, ScopeProject); err != nil {
 			return nil, err
 		}
 	}
@@ -193,7 +195,7 @@ func LoadSkill(workDir, globalConfigDir, name string) (*Skill, error) {
 		if meta.Name != name {
 			continue
 		}
-		data, err := os.ReadFile(meta.Path)
+		data, err := readSkillCandidate(skillRoot(workDir, meta.Scope), meta.Path)
 		if err != nil {
 			return nil, fmt.Errorf("context: read skill %s: %w", meta.Path, err)
 		}
@@ -219,8 +221,10 @@ func LoadSkill(workDir, globalConfigDir, name string) (*Skill, error) {
 }
 
 // discoverSkills scans a skills directory. A missing directory is not an
-// error.
-func discoverSkills(dir string) (map[string]skillCandidate, error) {
+// error. When root is non-empty, every skill file must stay inside root and
+// symlinks escaping it are skipped. Files are read with regular-file and size
+// checks so FIFOs/devices cannot block discovery.
+func discoverSkills(dir, root string) (map[string]skillCandidate, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -250,16 +254,6 @@ func discoverSkills(dir string) (map[string]skillCandidate, error) {
 		if isDirEntry {
 			isDir = true
 			path = filepath.Join(dir, entryName, "SKILL.md")
-			info, err := os.Stat(path)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				return nil, fmt.Errorf("context: stat skill %s: %w", path, err)
-			}
-			if info.IsDir() {
-				continue
-			}
 			priority = 1
 		} else {
 			if !strings.EqualFold(filepath.Ext(entryName), ".md") {
@@ -268,9 +262,12 @@ func discoverSkills(dir string) (map[string]skillCandidate, error) {
 			path = filepath.Join(dir, entryName)
 		}
 
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("context: read skill %s: %w", path, err)
+		data, readErr := readSkillCandidate(root, path)
+		if readErr != nil {
+			if isIgnorableSkillReadError(readErr) {
+				continue
+			}
+			return nil, fmt.Errorf("context: read skill %s: %w", path, readErr)
 		}
 		fm, _ := splitFrontMatter(string(data))
 
@@ -311,4 +308,32 @@ func discoverSkills(dir string) (map[string]skillCandidate, error) {
 	}
 
 	return found, nil
+}
+
+const maxSkillFileBytes = 512 * 1024
+
+// readSkillCandidate reads a skill file safely. root == "" means a global
+// (user-owned) root with no workspace containment requirement.
+func readSkillCandidate(root, path string) ([]byte, error) {
+	if root != "" {
+		data, _, err := safepath.ReadWorkspaceFileCapped(root, path, maxSkillFileBytes, false, false)
+		return data, err
+	}
+	data, _, err := safepath.ReadRegularFileCapped(path, maxSkillFileBytes, false)
+	return data, err
+}
+
+func skillRoot(workDir, scope string) string {
+	if scope == ScopeProject {
+		return workDir
+	}
+	return ""
+}
+
+func isIgnorableSkillReadError(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, safepath.ErrOutsideWorkspace) ||
+		errors.Is(err, safepath.ErrSymlinkEscape) ||
+		errors.Is(err, safepath.ErrNotRegularFile) ||
+		errors.Is(err, safepath.ErrFileTooLarge)
 }

@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // InstallSkills installs one or more Claude / Agent Skills from a web URL,
@@ -223,6 +225,23 @@ func installFromURL(ctx context.Context, targetRoot, rawURL, nameOverride string
 }
 
 func installFromGit(ctx context.Context, targetRoot, repoURL, branch, subdir, nameOverride string) ([]SkillMeta, error) {
+	repoURL = strings.TrimSpace(repoURL)
+	if repoURL == "" {
+		return nil, errors.New("context: repository URL is required")
+	}
+	// Git treats a leading '-' as an option (for example
+	// --upload-pack=...). Reject it and any control characters, and always
+	// terminate options with "--" before passing the repository.
+	if strings.HasPrefix(repoURL, "-") {
+		return nil, fmt.Errorf("context: refusing repository URL starting with '-'")
+	}
+	if strings.ContainsAny(repoURL, "\x00\r\n") {
+		return nil, errors.New("context: repository URL contains control characters")
+	}
+	if strings.HasPrefix(strings.TrimSpace(branch), "-") {
+		return nil, fmt.Errorf("context: refusing branch name starting with '-'")
+	}
+
 	tmpDir, err := os.MkdirTemp("", "tern-skill-*")
 	if err != nil {
 		return nil, fmt.Errorf("context: create temp dir: %w", err)
@@ -233,7 +252,7 @@ func installFromGit(ctx context.Context, targetRoot, repoURL, branch, subdir, na
 	if branch != "" {
 		args = append(args, "--branch", branch)
 	}
-	args = append(args, repoURL, tmpDir)
+	args = append(args, "--", repoURL, tmpDir)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("context: git clone %s: %w (%s)", repoURL, err, strings.TrimSpace(string(out)))
@@ -241,16 +260,38 @@ func installFromGit(ctx context.Context, targetRoot, repoURL, branch, subdir, na
 
 	srcDir := tmpDir
 	if subdir != "" {
-		srcDir = filepath.Join(tmpDir, filepath.FromSlash(subdir))
-		info, err := os.Stat(srcDir)
-		if err != nil {
+		// Reject any explicit .. traversal, then verify with symlink-aware
+		// containment that the resolved path really stays inside tmpDir.
+		if hasDotDotSegment(subdir) {
+			return nil, fmt.Errorf("context: refusing subdir with '..' traversal: %q", subdir)
+		}
+		resolved, resolveErr := safepath.ResolveWorkspacePath(tmpDir, filepath.FromSlash(subdir))
+		if resolveErr != nil {
+			return nil, fmt.Errorf("context: path %q is not inside the cloned repository: %w", subdir, resolveErr)
+		}
+		srcDir = resolved
+		info, statErr := os.Stat(srcDir)
+		if statErr != nil {
 			return nil, fmt.Errorf("context: path %q not found in %s", subdir, repoURL)
+		}
+		if !info.Mode().IsRegular() && !info.IsDir() {
+			return nil, fmt.Errorf("context: path %q is not a regular file or directory", subdir)
 		}
 		if !info.IsDir() {
 			return installFromSingleFile(targetRoot, srcDir, nameOverride)
 		}
 	}
 	return installFromDir(targetRoot, srcDir, nameOverride)
+}
+
+func hasDotDotSegment(p string) bool {
+	p = strings.ReplaceAll(p, "\\", "/")
+	for _, segment := range strings.Split(p, "/") {
+		if segment == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func installFromSingleFile(targetRoot, srcFile, nameOverride string) ([]SkillMeta, error) {

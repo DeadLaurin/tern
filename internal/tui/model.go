@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tern-agent/tern/internal/agent"
 	"github.com/tern-agent/tern/internal/config"
@@ -127,6 +129,10 @@ type Model struct {
 	bus     *eventBus
 	program *tea.Program
 	baseCtx context.Context
+	// rootCtx is cancelled when the program exits so background TUI commands
+	// never leak goroutines past the lifetime of the UI.
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
 
 	width  int
 	height int
@@ -186,6 +192,12 @@ type Model struct {
 	turnCtx   context.Context
 	cancel    context.CancelFunc
 	turnStart time.Time
+	// turnID identifies the currently active turn. A late turnDoneMsg from a
+	// cancelled turn must never stop or complete a newer turn.
+	turnID uint64
+	// turnIDTag mirrors turnID for the agent callback goroutine. It is atomic so
+	// events can be tagged without racing the Update loop.
+	turnIDTag atomic.Uint64
 
 	// queued holds prompts submitted while a turn is running. They are
 	// dispatched FIFO as turns complete. holdQueue suppresses exactly one
@@ -272,19 +284,28 @@ type Model struct {
 	// is injectable so tests stay hermetic.
 	clipboardFn func(string) error
 
+	// Cached parsed sub-agent transcripts, keyed by agent id. Polling is
+	// throttled and only re-reads a child JSONL when its size or mtime moved.
+	peekCache     map[string]*agentPeekCache
+	peekPollAfter time.Time
+
+	// gitDiffSeq tags async diff responses so a late result cannot overwrite a
+	// newly selected file.
+	gitDiffSeq uint64
+
 	// Mouse geometry recorded by the last paint. Views are shallow strings, so
 	// each view records where its clickable rows landed before returning.
-	entrySpans         []entrySpan
-	sidebarAgentRows   map[int]string
-	sidebarGitRows     map[int]string
-	sidebarX           int
+	entrySpans       []entrySpan
+	sidebarAgentRows map[int]string
+	sidebarGitRows   map[int]string
+	sidebarX         int
 
 	// Live Git / GitHub / Cloudflare integration state for the right sidebar
 	// and the /git diff & commit modal.
-	gitStatus integrations.GitStatus
-	ghStatus  integrations.GitHubStatus
-	cfStatus  integrations.CloudflareStatus
-	gitModal  gitModalState
+	gitStatus          integrations.GitStatus
+	ghStatus           integrations.GitHubStatus
+	cfStatus           integrations.CloudflareStatus
+	gitModal           gitModalState
 	viewportX          int
 	editorX            int
 	editorY            int
@@ -345,7 +366,7 @@ func (m *Model) Init() tea.Cmd {
 	}
 	if check := m.opts.CheckUpdate; check != nil {
 		cmds = append(cmds, func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(m.commandContext(), 3*time.Second)
 			defer cancel()
 			latest, available, err := check(ctx)
 			if err != nil {
@@ -380,10 +401,7 @@ func (m *Model) fetchBalanceCmd(announce bool) tea.Cmd {
 		return nil
 	}
 	m.lastBalanceFetch = time.Now()
-	baseCtx := m.baseCtx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
+	baseCtx := m.commandContext()
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 		defer cancel()
@@ -473,9 +491,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinnerFrame++
 		m.flushPending()
 		m.syncAgents()
-		if m.activeModal == modalAgentPeek {
-			// Peeking reads the child transcript live, so keep repainting while
-			// the sub-agent streams new output.
+		if m.activeModal == modalAgentPeek && time.Since(m.peekPollAfter) >= agentPeekPollInterval/2 {
+			// Throttle persisted-transcript polling; live sub-agent events still
+			// mark the view dirty immediately.
+			m.peekPollAfter = time.Now()
 			m.dirty = true
 		}
 		if m.quitArmed && time.Since(m.quitAt) > quitTimeout {
@@ -499,6 +518,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nextTick
 
 	case agentEventMsg:
+		if msg.turnID != 0 && msg.turnID != m.turnID {
+			return m, nil
+		}
 		m.handleAgentEvent(msg.event)
 		return m, nil
 
@@ -507,6 +529,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case turnDoneMsg:
+		if msg.turnID != 0 && msg.turnID != m.turnID {
+			// A stale completion from a cancelled turn must never stop the new
+			// turn or advance its queue.
+			return m, nil
+		}
 		m.handleTurnDone(msg)
 		var cmds []tea.Cmd
 		if !m.running && !m.needsSetup {
@@ -552,6 +579,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusMsg = "Loaded prompt from external editor"
 		return m, nil
 
+	case clipboardResultMsg:
+		if msg.err != nil {
+			m.statusMsg = "Copy failed: " + msg.err.Error()
+		} else {
+			m.statusMsg = fmt.Sprintf("Copied message (%d chars)", msg.chars)
+		}
+		m.dirty = true
+		return m, nil
+
 	case tea.MouseMsg:
 		if m.activeModal == modalAgentPeek {
 			switch {
@@ -562,6 +598,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelDown,
 				msg.Type == tea.MouseWheelDown:
 				m.scrollAgentPeek(3)
+				return m, nil
+			}
+		}
+		if m.activeModal == modalGit {
+			switch {
+			case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelUp,
+				msg.Type == tea.MouseWheelUp:
+				m.gitModal.diffScroll = maxInt(0, m.gitModal.diffScroll-3)
+				m.dirty = true
+				return m, nil
+			case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelDown,
+				msg.Type == tea.MouseWheelDown:
+				m.gitModal.diffScroll = minInt(maxInt(0, len(m.gitModal.diffLines)-1), m.gitModal.diffScroll+3)
+				m.dirty = true
 				return m, nil
 			}
 		}
@@ -594,31 +644,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Action == tea.MouseActionRelease && m.edSelDragging {
-			m.finishEditorSelection(msg)
-			return m, nil
+			return m, m.finishEditorSelection(msg)
 		}
 		if msg.Action == tea.MouseActionMotion && m.selDragging {
 			m.updateTranscriptSelection(msg)
 			return m, nil
 		}
 		if msg.Action == tea.MouseActionRelease && m.selDragging {
-			m.finishTranscriptSelection(msg)
-			return m, nil
+			return m, m.finishTranscriptSelection(msg)
 		}
 		if msg.Action == tea.MouseActionPress {
 			m.clearSelection()
 			switch msg.Button {
 			case tea.MouseButtonLeft:
-				if m.handleLeftClick(msg) {
-					return m, nil
+				if handled, cmd := m.handleLeftClick(msg); handled {
+					return m, cmd
 				}
 			case tea.MouseButtonRight:
 				if m.activeModal == modalNone && !m.agentsPanel {
-					if m.handleEditorMouse(msg) {
-						return m, nil
+					if handled, cmd := m.handleEditorMouse(msg); handled {
+						return m, cmd
 					}
-					if m.handleTranscriptMouse(msg) {
-						return m, nil
+					if handled, cmd := m.handleTranscriptMouse(msg); handled {
+						return m, cmd
 					}
 				}
 			}
@@ -634,12 +682,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Ctrl+C copies active editor selection without wiping the prompt.
 		if msg.Type == tea.KeyCtrlC && m.ed.selActive && m.activeModal == modalNone {
+			var cmd tea.Cmd
 			if sel := m.ed.SelectedText(); sel != "" {
-				m.copyText(sel)
+				cmd = m.copyText(sel)
 			}
 			m.ed.ClearSelection()
 			m.dirty = true
-			return m, nil
+			return m, cmd
 		}
 		// Alt+C copies the selected prompt text (or entire unsent draft prompt).
 		if msg.Alt && msg.Type == tea.KeyRunes && strings.EqualFold(string(msg.Runes), "c") && m.activeModal == modalNone {
@@ -647,14 +696,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if text == "" {
 				text = m.ed.Value()
 			}
+			var cmd tea.Cmd
 			if strings.TrimSpace(text) != "" {
-				m.copyText(text)
+				cmd = m.copyText(text)
 			} else {
 				m.statusMsg = "Draft prompt is empty"
 				m.dirty = true
 			}
 			m.ed.ClearSelection()
-			return m, nil
+			return m, cmd
 		}
 		if m.ed.selActive {
 			m.ed.ClearSelection()
@@ -950,6 +1000,9 @@ func (m *Model) handleCtrlC() tea.Cmd {
 		}
 		m.cancel = nil
 		m.running = false
+		// Invalidate every in-flight completion/event from the cancelled turn.
+		m.turnID++
+		m.turnIDTag.Store(m.turnID)
 		m.turnAutoApprove = false
 		m.flushPending()
 		m.curAssistant = nil
@@ -969,6 +1022,7 @@ func (m *Model) handleCtrlC() tea.Cmd {
 		return nil
 	}
 	if m.quitArmed {
+		m.shutdownCommands()
 		return tea.Quit
 	}
 	m.quitArmed = true
@@ -1179,14 +1233,13 @@ func (m *Model) startTurn(text string, attachments []provider.ContentPart) tea.C
 		m.queueMessage(text, attachments)
 		return nil
 	}
-	base := m.baseCtx
-	if base == nil {
-		base = context.Background()
-	}
-	ctx, cancel := context.WithCancel(base)
+	ctx, cancel := context.WithCancel(m.commandContext())
 	m.turnCtx = ctx
 	m.cancel = cancel
 	m.running = true
+	m.turnID++
+	turnID := m.turnID
+	m.turnIDTag.Store(turnID)
 	m.turnStart = time.Now()
 	m.curAssistant = nil
 	m.curReasoning = nil
@@ -1209,7 +1262,7 @@ func (m *Model) startTurn(text string, attachments []provider.ContentPart) tea.C
 
 	go func() {
 		res, err := m.opts.Agent.RunTurn(ctx, text, attachments)
-		m.bus.Push(turnDoneMsg{result: res, err: err})
+		m.bus.Push(turnDoneMsg{result: res, err: err, turnID: turnID})
 	}()
 	return nil
 }
@@ -1217,23 +1270,21 @@ func (m *Model) startTurn(text string, attachments []provider.ContentPart) tea.C
 // cycleQuickModel switches immediately to the next configured DeepSeek model
 // when clicking the model name in the top-right inspector, or opens the model
 // picker when using a multi-model provider such as OpenRouter.
-func (m *Model) cycleQuickModel() {
+func (m *Model) cycleQuickModel() tea.Cmd {
 	cfg := m.opts.Config
 	if cfg == nil {
-		return
+		return nil
 	}
 	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	if prov != "" && prov != "deepseek" {
-		m.openModelModal()
-		return
+		return m.openModelModal()
 	}
 	names := make([]string, 0, len(cfg.Pricing))
 	for name := range cfg.Pricing {
 		names = append(names, name)
 	}
 	if len(names) < 2 {
-		m.openModelModal()
-		return
+		return m.openModelModal()
 	}
 	sort.Strings(names)
 	cur := strings.TrimSpace(cfg.Model)
@@ -1246,6 +1297,7 @@ func (m *Model) cycleQuickModel() {
 	}
 	m.applyModel(next)
 	m.statusMsg = "Model switched to " + next
+	return nil
 }
 
 func (m *Model) handleTurnDone(msg turnDoneMsg) {
@@ -1952,7 +2004,7 @@ func (m *Model) renderTranscript() string {
 		lines := lineCount(rendered)
 		m.entrySpans = append(m.entrySpans, entrySpan{entry: entry, start: line, end: line + lines})
 		blocks = append(blocks, rendered)
-		line += lines + 2 // renderTranscript joins blocks with a blank line
+		line += lines + 1 // the "\n\n" join adds exactly one blank line
 	}
 	return strings.Join(blocks, "\n\n")
 }
@@ -2979,12 +3031,14 @@ func lineCount(s string) int {
 }
 
 func truncateCell(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
 	s = strings.Join(strings.Fields(s), " ")
 	if displayWidth(s) <= max {
 		return s
 	}
-	head, _ := splitWidth(s, max)
-	return head + "…"
+	return ansi.Truncate(s, max, "…")
 }
 
 func wrapPlainCell(s string, width int) string {

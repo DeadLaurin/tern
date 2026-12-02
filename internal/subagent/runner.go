@@ -576,8 +576,16 @@ func (r *Runner) executeTool(ctx context.Context, registry *tools.Registry, call
 
 	release := func() {}
 	if r.Locker != nil && !tool.IsReadOnly() && path != "" {
+		// Lock the canonical path resolved against the sub-agent's own workDir.
+		// A bare filepath.Abs would resolve against the process CWD and let two
+		// agents editing the same file acquire different lock keys.
+		lockPath := path
+		if !filepath.IsAbs(lockPath) {
+			lockPath = filepath.Join(workDir, lockPath)
+		}
+		lockPath = filepath.Clean(lockPath)
 		var err error
-		release, err = r.Locker.TryAcquireAs(path, "sub-agent "+r.ID)
+		release, err = r.Locker.TryAcquireAs(lockPath, "sub-agent "+r.ID)
 		if err != nil {
 			return tools.Result{Output: err.Error(), IsError: true}, nil
 		}
@@ -770,10 +778,26 @@ func (t *readOnlyBashTool) IsParallelSafe() bool        { return false }
 
 func (t *readOnlyBashTool) Execute(ctx context.Context, env tools.ExecEnv, raw json.RawMessage) (tools.Result, error) {
 	var args struct {
-		Command string `json:"command"`
+		Command    string `json:"command"`
+		Action     string `json:"action"`
+		JobID      string `json:"job_id"`
+		Background bool   `json:"background"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return tools.Result{}, fmt.Errorf("bash: invalid arguments: %w", err)
+	}
+	action := strings.TrimSpace(args.Action)
+	if action == "" {
+		action = "run"
+	}
+	// Read-only agents may only run foreground read-only commands. In
+	// particular "kill" must never reach the parent's job manager: it is not a
+	// read operation and would let an explore agent terminate sibling jobs.
+	if action != "run" {
+		return tools.Result{Output: fmt.Sprintf("read-only agent: bash action %q is not permitted", args.Action), IsError: true}, nil
+	}
+	if args.Background {
+		return tools.Result{Output: "read-only agent: background bash jobs are not permitted", IsError: true}, nil
 	}
 	if !permission.IsReadOnlyBashCommand(args.Command) {
 		return tools.Result{Output: fmt.Sprintf("read-only agent: command %q is not on the read-only allowlist", args.Command), IsError: true}, nil

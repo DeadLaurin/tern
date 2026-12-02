@@ -60,24 +60,30 @@ type Config struct {
 	PlanMode bool
 }
 
-// AgentStatus is a snapshot of one known sub-agent.
+// AgentStatus is a snapshot of one known sub-agent. JSON names are snake_case
+// to match the web UI (/api/agents and /api/subagents/transcript).
 type AgentStatus struct {
-	ID          string
-	AgentType   string
-	Description string
-	Status      string
-	Step        int
-	CurrentTool string
-	StartedAt   time.Time
-	Usage       provider.Usage
-	CostUSD     float64
-	Error       string
-	Summary     string
+	ID          string         `json:"id"`
+	AgentType   string         `json:"agent_type"`
+	Description string         `json:"description"`
+	Status      string         `json:"status"`
+	Step        int            `json:"step"`
+	CurrentTool string         `json:"current_tool"`
+	StartedAt   time.Time      `json:"started_at"`
+	Usage       provider.Usage `json:"usage"`
+	CostUSD     float64        `json:"cost_usd"`
+	Error       string         `json:"error,omitempty"`
+	Summary     string         `json:"summary,omitempty"`
 }
 
 // Manager owns the concurrency pool and the active/completed agent registry.
 type Manager struct {
-	cfg    Config
+	// cfgMu protects every field of cfg. m.mu protects the agent registry.
+	// Keeping them separate lets emit/updateRuntime take m.mu while config
+	// readers take cfgMu without lock-order inversions.
+	cfgMu sync.RWMutex
+	cfg   Config
+
 	budget *Budget
 	sem    chan struct{}
 	locker *PathLocker
@@ -162,8 +168,8 @@ func (m *Manager) SetProvider(p provider.Provider, model string) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
 	if p != nil {
 		m.cfg.Provider = p
 	}
@@ -174,24 +180,28 @@ func (m *Manager) SetProvider(p provider.Provider, model string) {
 
 // Config returns the effective configuration.
 func (m *Manager) Config() Config {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	return m.configSnapshot()
+}
+
+func (m *Manager) configSnapshot() Config {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
 	return m.cfg
 }
 
 // SetPermission updates the parent permission evaluator inherited by new
 // sub-agents (for example when toggling YOLO or plan mode at runtime).
 func (m *Manager) SetPermission(p *permission.Evaluator) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
 	m.cfg.Permission = p
 	m.cfg.PlanMode = p != nil && p.Mode() == permission.ModePlan
 }
 
 // SetModel updates the default model used by new sub-agents.
 func (m *Manager) SetModel(model string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
 	if strings.TrimSpace(model) != "" {
 		m.cfg.Model = strings.TrimSpace(model)
 	}
@@ -200,8 +210,8 @@ func (m *Manager) SetModel(model string) {
 // SetReasoningEffort updates the default reasoning effort used by new
 // sub-agents.
 func (m *Manager) SetReasoningEffort(effort string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
 	if strings.TrimSpace(effort) != "" {
 		m.cfg.ReasoningEffort = strings.TrimSpace(effort)
 	}
@@ -235,7 +245,8 @@ func (m *Manager) Definitions() ([]Definition, error) {
 	}
 	m.mu.Unlock()
 
-	loader := NewLoader(m.cfg.GlobalConfigDir, m.cfg.WorkDir)
+	cfg := m.configSnapshot()
+	loader := NewLoader(cfg.GlobalConfigDir, cfg.WorkDir)
 	defs, err := loader.Load()
 
 	m.mu.Lock()
@@ -270,8 +281,9 @@ func (m *Manager) Run(ctx context.Context, task Task) AgentReport {
 	if task.Depth < 0 {
 		task.Depth = 0
 	}
-	if task.Depth >= m.cfg.MaxDepth {
-		return failedReport("", task, fmt.Sprintf("maximum sub-agent depth of %d reached", m.cfg.MaxDepth))
+	cfg := m.configSnapshot()
+	if task.Depth >= cfg.MaxDepth {
+		return failedReport("", task, fmt.Sprintf("maximum sub-agent depth of %d reached", cfg.MaxDepth))
 	}
 
 	m.mu.Lock()
@@ -283,7 +295,7 @@ func (m *Manager) Run(ctx context.Context, task Task) AgentReport {
 	id := fmt.Sprintf("agent-%d", m.seq)
 	childCtx, cancel := context.WithCancel(ctx)
 	if task.Timeout <= 0 {
-		task.Timeout = m.cfg.DefaultTimeout
+		task.Timeout = cfg.DefaultTimeout
 	}
 	if task.Timeout > 0 {
 		childCtx, cancel = context.WithTimeout(ctx, task.Timeout)
@@ -355,12 +367,11 @@ func (m *Manager) Run(ctx context.Context, task Task) AgentReport {
 		return finish(limitReport(id, task, "session cost budget reached"))
 	}
 
-	m.mu.Lock()
-	cfgPerm := m.cfg.Permission
-	cfgPlanMode := m.cfg.PlanMode
-	cfgModel := m.cfg.Model
-	cfgEffort := m.cfg.ReasoningEffort
-	m.mu.Unlock()
+	cfg = m.configSnapshot()
+	cfgPerm := cfg.Permission
+	cfgPlanMode := cfg.PlanMode
+	cfgModel := cfg.Model
+	cfgEffort := cfg.ReasoningEffort
 
 	forceReadOnly := cfgPlanMode || def.ReadOnly
 	if cfgPerm != nil && cfgPerm.Mode() == permission.ModePlan {
@@ -372,7 +383,7 @@ func (m *Manager) Run(ctx context.Context, task Task) AgentReport {
 	}
 	childPerm := permission.DeriveChild(cfgPerm, override, forceReadOnly)
 
-	maxSteps := m.cfg.MaxSteps
+	maxSteps := cfg.MaxSteps
 	if task.MaxSteps > 0 {
 		maxSteps = task.MaxSteps
 	} else if cfgPerm != nil && cfgPerm.Mode() == permission.ModeYolo && (maxSteps <= 0 || maxSteps == config.DefaultMaxSteps) {
@@ -390,21 +401,21 @@ func (m *Manager) Run(ctx context.Context, task Task) AgentReport {
 		ID:               id,
 		Definition:       def,
 		Task:             task,
-		Provider:         m.cfg.Provider,
-		Registry:         m.cfg.Registry,
+		Provider:         cfg.Provider,
+		Registry:         cfg.Registry,
 		Permission:       childPerm,
-		Session:          m.cfg.Session,
+		Session:          cfg.Session,
 		ParentToolCallID: task.ParentToolCallID,
-		WorkDir:          m.cfg.WorkDir,
-		Shell:            m.cfg.Shell,
-		SearchBackend:    m.cfg.SearchBackend,
-		SearchEndpoint:   m.cfg.SearchEndpoint,
+		WorkDir:          cfg.WorkDir,
+		Shell:            cfg.Shell,
+		SearchBackend:    cfg.SearchBackend,
+		SearchEndpoint:   cfg.SearchEndpoint,
 		Approvals:        m.queue,
 		Locker:           m.locker,
 		Budget:           m.budget,
 		MaxSteps:         maxSteps,
 		ReasoningEffort:  cfgEffort,
-		CostFunc:         m.cfg.CostFunc,
+		CostFunc:         cfg.CostFunc,
 		Emit: func(ev Event) {
 			ev.ParentToolCallID = task.ParentToolCallID
 			m.updateRuntime(id, ev)
@@ -578,16 +589,22 @@ func (m *Manager) updateRuntime(id string, ev Event) {
 }
 
 func (m *Manager) emit(ev Event) {
-	if m.cfg.Emit != nil {
-		m.cfg.Emit(ev)
+	m.cfgMu.RLock()
+	emit := m.cfg.Emit
+	m.cfgMu.RUnlock()
+	if emit != nil {
+		emit(ev)
 	}
 }
 
 func (m *Manager) recordLink(parentToolCallID string, report AgentReport) {
-	if m.cfg.Session == nil {
+	m.cfgMu.RLock()
+	sess := m.cfg.Session
+	m.cfgMu.RUnlock()
+	if sess == nil {
 		return
 	}
-	_ = m.cfg.Session.AppendSubagentLink(session.SubagentLink{
+	_ = sess.AppendSubagentLink(session.SubagentLink{
 		ParentToolCallID: parentToolCallID,
 		AgentID:          report.AgentID,
 		AgentType:        report.AgentType,

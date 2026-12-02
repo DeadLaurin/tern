@@ -25,31 +25,31 @@ import (
 
 // cliOptions is the parsed command line.
 type cliOptions struct {
-	Prompt     string
-	PromptSet  bool
-	Print      bool
-	JSON       bool
-	RPC        bool
+	Prompt      string
+	PromptSet   bool
+	Print       bool
+	JSON        bool
+	RPC         bool
 	Continue    bool
 	Resume      string
 	Provider    string
 	ProviderSet bool
 	Model       string
 	ModelSet    bool
-	BaseURL    string
-	BaseURLSet bool
-	Local      bool
-	Plan       bool
-	Permission string
-	PermSet    bool
-	MaxCost    float64
-	MaxCostSet bool
-	MaxAgents  int
-	AgentsSet  bool
-	DebugCache bool
-	CacheSet   bool
-	Version    bool
-	Help       bool
+	BaseURL     string
+	BaseURLSet  bool
+	Local       bool
+	Plan        bool
+	Permission  string
+	PermSet     bool
+	MaxCost     float64
+	MaxCostSet  bool
+	MaxAgents   int
+	AgentsSet   bool
+	DebugCache  bool
+	CacheSet    bool
+	Version     bool
+	Help        bool
 }
 
 // runOptions makes main testable without a real terminal or process exit.
@@ -117,6 +117,10 @@ func runWithOptions(o runOptions) int {
 			return runUpdateCommand(o.Args[1:], o.Out, o.Err)
 		case "uninstall":
 			return runUninstallCommand(o.Args[1:], o)
+		case "trust":
+			return runTrustCommand(o.Args[1:], o)
+		case "untrust":
+			return runUntrustCommand(o.Args[1:], o)
 		case "undo":
 			return runUndoCommand(o.Args[1:], o)
 		case "log":
@@ -442,7 +446,9 @@ Subcommands:
   undo [n]                  roll back the last n checkpoint turns
   log                       list checkpoint turns for the latest session
   policy                    show the effective permission policy
-  serve                     start the LAN-accessible web UI
+  trust [path|list]         trust a workspace so its .tern extensions may load
+  untrust [path|list]       revoke workspace trust
+  serve                     start the web UI (loopback by default)
   acp                       serve Agent Client Protocol (ACP) over stdio (T3 Code)
   update                    update the tern binary
   uninstall                 remove the tern binary

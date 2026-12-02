@@ -241,14 +241,126 @@ func collectUninstallTargets(execPath string, purge bool) ([]uninstallTarget, st
 
 	if purge {
 		if _, err := os.Lstat(configDir); err == nil {
+			if err := validatePurgeDir(configDir); err != nil {
+				return nil, "", "", fmt.Errorf("refusing to purge config: %w", err)
+			}
 			add(configDir, "config")
 		}
 		if _, err := os.Lstat(dataDir); err == nil {
+			if err := validatePurgeDir(dataDir); err != nil {
+				return nil, "", "", fmt.Errorf("refusing to purge data: %w", err)
+			}
 			add(dataDir, "sessions")
 		}
 	}
 
 	return targets, configDir, dataDir, nil
+}
+
+// validatePurgeDir rejects destructive paths that are obviously not a tern
+// config or data directory. A misconfigured TERN_CONFIG_DIR/TERN_DATA_DIR must
+// never let --purge wipe a home directory or a system directory.
+func validatePurgeDir(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("empty path")
+	}
+	if clean := filepath.Clean(path); clean == "." || clean == ".." {
+		return fmt.Errorf("refusing to remove relative directory %q", path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	resolved := filepath.Clean(abs)
+	if evaluated, err := filepath.EvalSymlinks(resolved); err == nil {
+		resolved = filepath.Clean(evaluated)
+	}
+
+	if resolved == string(filepath.Separator) || filepath.Dir(resolved) == resolved {
+		return fmt.Errorf("refusing to remove filesystem root %s", resolved)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if sameCleanPath(resolved, home) {
+			return errors.New("refusing to remove the home directory")
+		}
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		if sameCleanPath(resolved, wd) {
+			return errors.New("refusing to remove the current directory")
+		}
+	}
+
+	// Shallow system directories are never tern-owned, even if renamed.
+	systemDirs := []string{"/etc", "/usr", "/var", "/tmp", "/Users", "/home", "/opt", "/root", "/bin", "/sbin", "/lib", "/System", "/Library", "/Applications"}
+	for _, dir := range systemDirs {
+		if sameCleanPath(resolved, dir) {
+			return fmt.Errorf("refusing to remove system directory %s", resolved)
+		}
+	}
+
+	base := strings.ToLower(filepath.Base(resolved))
+	if strings.Contains(base, "tern") {
+		return nil
+	}
+
+	// Also allow a custom directory nested inside the standard tern paths.
+	for _, standard := range standardTernDirs() {
+		if standard == "" {
+			continue
+		}
+		cleanStandard := filepath.Clean(standard)
+		if sameCleanPath(resolved, cleanStandard) || pathWithin(resolved, cleanStandard) {
+			return nil
+		}
+	}
+	return fmt.Errorf("path %s does not look like a tern config or data directory", resolved)
+}
+
+// standardTernDirs returns the conventional tern config/data directories
+// without honoring TERN_CONFIG_DIR/TERN_DATA_DIR, so a malicious override
+// cannot make itself look standard.
+func standardTernDirs() []string {
+	var dirs []string
+	if runtime.GOOS == "windows" {
+		if base, err := os.UserConfigDir(); err == nil {
+			dirs = append(dirs, filepath.Join(base, "tern"))
+		}
+		if base := strings.TrimSpace(os.Getenv("APPDATA")); base != "" {
+			dirs = append(dirs, filepath.Join(base, "tern"))
+		}
+		return dirs
+	}
+	if base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); base != "" {
+		dirs = append(dirs, filepath.Join(base, "tern"))
+	}
+	if base := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); base != "" {
+		dirs = append(dirs, filepath.Join(base, "tern"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append(dirs,
+			filepath.Join(home, ".config", "tern"),
+			filepath.Join(home, ".local", "share", "tern"),
+		)
+	}
+	return dirs
+}
+
+func sameCleanPath(a, b string) bool {
+	aa, errA := filepath.Abs(a)
+	bb, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return filepath.Clean(aa) == filepath.Clean(bb)
+}
+
+func pathWithin(path, parent string) bool {
+	rel, err := filepath.Rel(parent, path)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func sameBinary(a, b string) bool {

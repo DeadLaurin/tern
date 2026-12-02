@@ -41,12 +41,13 @@ func TestEditorClickPositionAndDragCopy(t *testing.T) {
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionMotion,
 	})
-	m.Update(tea.MouseMsg{
+	_, releaseCmd := m.Update(tea.MouseMsg{
 		X:      m.editorX + 2 + 11,
 		Y:      clickY,
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionRelease,
 	})
+	runCmd(t, m, releaseCmd)
 	if copied != "world" {
 		t.Fatalf("copied after drag = %q, want %q", copied, "world")
 	}
@@ -54,19 +55,21 @@ func TestEditorClickPositionAndDragCopy(t *testing.T) {
 	// Right-click with no selection copies the entire unsent draft prompt.
 	m.ed.ClearSelection()
 	copied = ""
-	m.Update(tea.MouseMsg{
+	_, rightCmd := m.Update(tea.MouseMsg{
 		X:      clickX,
 		Y:      clickY,
 		Button: tea.MouseButtonRight,
 		Action: tea.MouseActionPress,
 	})
+	runCmd(t, m, rightCmd)
 	if copied != "hello world from tern" {
 		t.Fatalf("copied after right-click = %q, want full draft", copied)
 	}
 
 	// Alt+C copies the full draft prompt as well.
 	copied = ""
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}, Alt: true})
+	_, altCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}, Alt: true})
+	runCmd(t, m, altCmd)
 	if copied != "hello world from tern" {
 		t.Fatalf("copied after Alt+C = %q, want full draft", copied)
 	}

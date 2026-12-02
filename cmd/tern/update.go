@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -25,7 +26,15 @@ import (
 
 const defaultUpdateRepo = "DeadLaurin/tern"
 
+// maxUpdateBinarySize bounds the decompressed size of the tern binary in an
+// update archive. Archives are untrusted input, so decompression must never be
+// allowed to exhaust memory or disk. It is a variable (not a constant) only so
+// tests can exercise the limit without allocating 256 MiB.
+var maxUpdateBinarySize int64 = 256 << 20 // 256 MiB
+
 var (
+	updateRepoPattern  = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	updateTagPattern   = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
 	githubAPIBase      = "https://api.github.com"
 	githubDownloadBase = "https://github.com"
 	// executablePath is a variable so commands can be tested without touching
@@ -250,7 +259,7 @@ func checkForUpdateDetails(ctx context.Context, opts updateOptions) (releaseInfo
 	if err != nil {
 		return releaseInfo{}, false, err
 	}
-	available := normalizeVersion(release.Tag) != normalizeVersion(opts.CurrentVersion)
+	available := updateAvailable(release.Tag, opts.CurrentVersion)
 	return release, available, nil
 }
 
@@ -267,7 +276,13 @@ func performUpdate(ctx context.Context, opts updateOptions) (string, bool, error
 // second API call when the caller also needs its release notes.
 func performUpdateFromRelease(ctx context.Context, opts updateOptions, release releaseInfo) (string, bool, error) {
 	tag := release.Tag
-	if normalizeVersion(tag) == normalizeVersion(opts.CurrentVersion) && !opts.Force {
+	if err := validateUpdateRepo(opts.Repo); err != nil {
+		return tag, false, err
+	}
+	if err := validateReleaseTag(tag); err != nil {
+		return tag, false, err
+	}
+	if !opts.Force && !updateAvailable(tag, opts.CurrentVersion) {
 		return tag, false, nil
 	}
 
@@ -301,6 +316,31 @@ func normalizeVersion(v string) string {
 	v = strings.TrimSpace(v)
 	v = strings.TrimPrefix(v, "v")
 	return v
+}
+
+// updateAvailable reports whether latest is an update over current. Semantic
+// versions are compared numerically so a lower release can never silently
+// downgrade the running binary. Non-semver builds (dev, test, custom) accept
+// any different release.
+func updateAvailable(latest, current string) bool {
+	if _, ok := parseSemver(current); ok {
+		return isNewerVersion(latest, current)
+	}
+	return normalizeVersion(latest) != normalizeVersion(current)
+}
+
+func validateUpdateRepo(repo string) error {
+	if !updateRepoPattern.MatchString(strings.TrimSpace(repo)) {
+		return fmt.Errorf("invalid update repository %q (want owner/name)", repo)
+	}
+	return nil
+}
+
+func validateReleaseTag(tag string) error {
+	if !updateTagPattern.MatchString(strings.TrimSpace(tag)) {
+		return fmt.Errorf("invalid release tag %q", tag)
+	}
+	return nil
 }
 
 // isNewerVersion reports whether latest is strictly newer than current using
@@ -427,6 +467,9 @@ func latestTag(ctx context.Context, client *http.Client, apiBase, repo string) (
 
 // latestRelease fetches the latest published release, including its notes.
 func latestRelease(ctx context.Context, client *http.Client, apiBase, repo string) (releaseInfo, error) {
+	if err := validateUpdateRepo(repo); err != nil {
+		return releaseInfo{}, err
+	}
 	url := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(apiBase, "/"), repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -453,6 +496,9 @@ func latestRelease(ctx context.Context, client *http.Client, apiBase, repo strin
 	payload.TagName = strings.TrimSpace(payload.TagName)
 	if payload.TagName == "" {
 		return releaseInfo{}, errors.New("latest release has no tag_name")
+	}
+	if err := validateReleaseTag(payload.TagName); err != nil {
+		return releaseInfo{}, err
 	}
 	return releaseInfo{Tag: payload.TagName, Body: payload.Body}, nil
 }
@@ -529,11 +575,14 @@ func extractZipBinary(data []byte, want string) ([]byte, os.FileMode, error) {
 		if filepath.Base(file.Name) != want || unsafeArchivePath(file.Name) {
 			continue
 		}
+		if int64(file.UncompressedSize64) > maxUpdateBinarySize {
+			return nil, 0, fmt.Errorf("%s in zip is too large (%d bytes, max %d)", file.Name, file.UncompressedSize64, maxUpdateBinarySize)
+		}
 		f, err := file.Open()
 		if err != nil {
 			return nil, 0, fmt.Errorf("open %s in zip: %w", file.Name, err)
 		}
-		body, err := io.ReadAll(f)
+		body, err := readCapped(f, maxUpdateBinarySize)
 		_ = f.Close()
 		if err != nil {
 			return nil, 0, fmt.Errorf("read %s in zip: %w", file.Name, err)
@@ -564,13 +613,28 @@ func extractTarBinary(data []byte, want string) ([]byte, os.FileMode, error) {
 		if filepath.Base(header.Name) != want || unsafeArchivePath(header.Name) {
 			continue
 		}
-		body, err := io.ReadAll(tr)
+		if header.Size > maxUpdateBinarySize {
+			return nil, 0, fmt.Errorf("%s in tar is too large (%d bytes, max %d)", header.Name, header.Size, maxUpdateBinarySize)
+		}
+		body, err := readCapped(tr, maxUpdateBinarySize)
 		if err != nil {
 			return nil, 0, fmt.Errorf("read %s from tar: %w", header.Name, err)
 		}
 		return body, archiveMode(header.FileInfo().Mode()), nil
 	}
 	return nil, 0, fmt.Errorf("%s not found in archive", want)
+}
+
+// readCapped reads at most max bytes and rejects input that is larger.
+func readCapped(r io.Reader, max int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > max {
+		return nil, fmt.Errorf("entry exceeds maximum size of %d bytes", max)
+	}
+	return body, nil
 }
 
 func unsafeArchivePath(name string) bool {

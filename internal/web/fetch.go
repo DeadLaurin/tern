@@ -38,6 +38,11 @@ type FetchOptions struct {
 	MaxRedirects int
 	// UserAgent overrides the default User-Agent header.
 	UserAgent string
+	// HTTPClient overrides the HTTP client. When nil, Fetch uses
+	// NewSafeHTTPClient and rejects loopback/private destinations. Tests may
+	// inject a client (for example httptest.Server.Client()) to reach a local
+	// test server; production callers should leave this nil.
+	HTTPClient *http.Client
 }
 
 // FetchResult is the outcome of fetching a URL.
@@ -102,14 +107,35 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (*FetchResult,
 	}
 
 	maxRedirects := opts.MaxRedirects
-	client := &http.Client{
-		Timeout: opts.Timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > maxRedirects {
-				return fmt.Errorf("web: stopped after %d redirects", maxRedirects)
+	providedClient := opts.HTTPClient
+	if providedClient == nil {
+		if err := CheckSafeURL(parsed.String()); err != nil {
+			return nil, err
+		}
+		providedClient = NewSafeHTTPClient(opts.Timeout)
+	}
+	client := *providedClient
+	if client.Timeout == 0 {
+		client.Timeout = opts.Timeout
+	}
+	originalRedirect := providedClient.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > maxRedirects {
+			return fmt.Errorf("web: stopped after %d redirects", maxRedirects)
+		}
+		if req.URL == nil {
+			return fmt.Errorf("web: redirect without a URL")
+		}
+		if opts.HTTPClient == nil {
+			// Re-validate every hop. SafeDialContext independently validates
+			// the resolved addresses of the destination.
+			if err := CheckSafeURL(req.URL.String()); err != nil {
+				return err
 			}
-			return nil
-		},
+		} else if originalRedirect != nil {
+			return originalRedirect(req, via)
+		}
+		return nil
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)

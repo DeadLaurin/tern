@@ -49,10 +49,10 @@ type Options struct {
 	MCP   *ext.Manager
 	Todos *tools.TodoStore
 	// TodoStore is an alias for Todos.
-	TodoStore       *tools.TodoStore
-	WorkDir         string
-	GlobalConfigDir string
-	GitBranch       string
+	TodoStore           *tools.TodoStore
+	WorkDir             string
+	GlobalConfigDir     string
+	GitBranch           string
 	Version             string
 	Changelog           string
 	CheckUpdate         func(ctx context.Context) (latest string, available bool, err error)
@@ -68,6 +68,11 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	m := New(opts)
 	m.baseCtx = ctx
+	// Tie background commands to the caller context and the program lifetime.
+	if m.rootCancel != nil {
+		m.rootCancel()
+	}
+	m.rootCtx, m.rootCancel = context.WithCancel(ctx)
 
 	// Install interactive approval handlers for sub-agents. The queue
 	// serializes prompts from concurrent agents.
@@ -92,6 +97,9 @@ func Run(ctx context.Context, opts Options) error {
 	_, err := p.Run()
 	close(watchDone)
 	m.bus.Close()
+	if m.rootCancel != nil {
+		m.rootCancel()
+	}
 	if m.cancel != nil {
 		m.cancel()
 	}
@@ -108,6 +116,7 @@ func New(opts Options) *Model {
 	// value stays purely in-memory (no writes to the real user home).
 	rawConfigDir := strings.TrimSpace(opts.GlobalConfigDir)
 	opts = normalizeOptions(opts)
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	m := &Model{
 		opts:         opts,
 		theme:        "dark",
@@ -117,11 +126,14 @@ func New(opts Options) *Model {
 		viewport:     viewport.New(0, 0),
 		agents:       make(map[string]*agentBlock),
 		agentLines:   make(map[string]*strings.Builder),
+		peekCache:    make(map[string]*agentPeekCache),
 		statusMsg:    "Ready",
 		followTail:   true,
 		ctxWindow:    defaultContextWindow(opts),
 		sessionStart: time.Now(),
 		clipboardFn:  copyToClipboard,
+		rootCtx:      rootCtx,
+		rootCancel:   rootCancel,
 	}
 	if rawConfigDir != "" {
 		m.historyPath = filepath.Join(rawConfigDir, "history.jsonl")
@@ -153,7 +165,9 @@ func New(opts Options) *Model {
 	}
 
 	if m.opts.Agent != nil {
-		m.opts.Agent.OnEvent = func(ev agent.Event) { m.bus.Push(agentEventMsg{event: ev}) }
+		m.opts.Agent.OnEvent = func(ev agent.Event) {
+			m.bus.Push(agentEventMsg{event: ev, turnID: m.turnIDTag.Load()})
+		}
 		m.opts.Agent.OnApprove = m.approver
 		m.opts.Agent.OnAskUser = m.askUser
 		m.usage, m.totalCost = m.opts.Agent.TotalUsage()
@@ -229,6 +243,24 @@ func normalizeOptions(opts Options) Options {
 		opts.Todos = opts.Agent.Todos
 	}
 	return opts
+}
+
+// shutdownCommands cancels every background TUI command. It is safe to call
+// more than once.
+func (m *Model) shutdownCommands() {
+	if m != nil && m.rootCancel != nil {
+		m.rootCancel()
+	}
+}
+
+func (m *Model) commandContext() context.Context {
+	if m != nil && m.rootCtx != nil {
+		return m.rootCtx
+	}
+	if m != nil && m.baseCtx != nil {
+		return m.baseCtx
+	}
+	return context.Background()
 }
 
 func cacheRate(u provider.Usage) float64 {

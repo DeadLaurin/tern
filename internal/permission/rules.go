@@ -5,8 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // DefaultDenyWritePaths are path globs that may never be written to, even in
@@ -68,11 +71,14 @@ var DefaultDenyBashPatterns = []string{
 // command must be denied.
 func DefaultBashDenyReason(command string) (string, bool) {
 	// Fork bombs contain their own separators (";", "|", "&"), so inspect the
-	// whole command before splitting it into segments.
-	if isForkBomb(collapseSpaces(stripCommandPrefixes(command))) {
-		return fmt.Sprintf("fork bomb pattern detected in %q", collapseSpaces(command)), true
+	// whole command before segment analysis. Check both the raw text and the
+	// prefix-stripped form so sudo/wrapper prefixes cannot hide the pattern.
+	raw := collapseSpaces(command)
+	stripped := collapseSpaces(stripCommandPrefixes(command))
+	if isForkBomb(raw) || isForkBomb(stripped) {
+		return fmt.Sprintf("fork bomb pattern detected in %q", raw), true
 	}
-	for _, seg := range shellSegments(command) {
+	for _, seg := range commandTextsForDeny(command) {
 		if reason, ok := segmentDenyReason(seg); ok {
 			return reason, true
 		}
@@ -141,15 +147,25 @@ var protectedPrefixes = []string{
 
 // dangerousRMTarget detects `rm -rf <protected>` style commands. The check is
 // structural rather than a loose glob so that `rm -rf /tmp/build` stays legal
-// while `rm -rf /` and `rm -rf ~` are denied.
+// while `rm -rf /`, `rm -rf /tmp/../etc` and `rm -rf /` via a symlink are
+// denied.
 func dangerousRMTarget(norm string) (string, bool) {
 	fields := strings.Fields(norm)
 	if len(fields) < 2 || filepath.Base(fields[0]) != "rm" {
 		return "", false
 	}
 	recursive, force := false, false
+	endOfFlags := false
 	var targets []string
 	for _, f := range fields[1:] {
+		if !endOfFlags && f == "--" {
+			endOfFlags = true
+			continue
+		}
+		if endOfFlags {
+			targets = append(targets, f)
+			continue
+		}
 		switch {
 		case strings.HasPrefix(f, "--recursive"):
 			recursive = true
@@ -184,24 +200,119 @@ func isProtectedTarget(raw string) bool {
 	if t == "" {
 		return false
 	}
+
+	// Handle shell-level roots and globs before filesystem cleaning: ~, $HOME,
+	// ${HOME}, /, /* and their variants.
 	trimmed := strings.TrimRight(t, "/")
 	if trimmed == "" {
 		// "", "/", "//" and friends all mean the filesystem root.
 		return true
 	}
-	if protectedRoots[trimmed] {
+	if isProtectedRoot(trimmed) {
 		return true
 	}
-	// A top-level directory glob, e.g. /etc/* or /usr/*.
-	if strings.HasSuffix(trimmed, "/*") {
-		return protectedRoots[strings.TrimSuffix(trimmed, "/*")]
+	if root, ok := protectedGlobRoot(trimmed); ok && isProtectedRoot(root) {
+		return true
 	}
-	// Anything inside a critical system directory.
-	if strings.HasPrefix(trimmed, "/") {
-		for _, prefix := range protectedPrefixes {
-			if trimmed == prefix || strings.HasPrefix(trimmed, prefix+"/") {
-				return true
+
+	// Clean and resolve absolute targets so /. , /tmp/../etc, macOS /private
+	// aliases and symlinked ancestors cannot hide a protected directory.
+	if !isPathAbs(t) {
+		return false
+	}
+	for _, cand := range protectedPathCandidates(t) {
+		cand = filepath.Clean(cand)
+		if cand == "" {
+			continue
+		}
+		if isProtectedRoot(cand) {
+			return true
+		}
+		if root, ok := protectedGlobRoot(cand); ok && isProtectedRoot(root) {
+			return true
+		}
+		if isProtectedPrefix(cand) {
+			return true
+		}
+	}
+	return false
+}
+
+func protectedPathCandidates(t string) []string {
+	var out []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		p = filepath.Clean(p)
+		for _, existing := range out {
+			if existing == p {
+				return
 			}
+		}
+		out = append(out, p)
+	}
+	cleaned := filepath.Clean(t)
+	add(cleaned)
+	add(stripPrivateAlias(cleaned))
+	if resolved, err := safepath.ResolveWithAncestors(cleaned); err == nil {
+		// Use the alias form so macOS firmlinks (/home ->
+		// /System/Volumes/Data/home) do not make ordinary user paths look like
+		// /System, while /private/etc and genuine /System targets stay caught.
+		add(stripPrivateAlias(resolved))
+	}
+	// Also resolve the original, uncleaned path component by component so
+	// "link/.." is interpreted as the OS does (the symlink target's parent)
+	// instead of being collapsed lexically before the symlink is followed.
+	if resolved, err := resolvePathSymlinkAware(t); err == nil {
+		add(stripPrivateAlias(resolved))
+	}
+	return out
+}
+
+func stripPrivateAlias(p string) string {
+	if runtime.GOOS != "darwin" {
+		return p
+	}
+	lower := strings.ToLower(p)
+	for _, prefix := range []string{"/private", "/system/volumes/data"} {
+		if lower == prefix {
+			return "/"
+		}
+		if strings.HasPrefix(lower, prefix+"/") {
+			return p[len(prefix):]
+		}
+	}
+	return p
+}
+
+func protectedGlobRoot(p string) (string, bool) {
+	p = filepath.Clean(p)
+	for _, suffix := range []string{"/**", "/*"} {
+		if strings.HasSuffix(p, suffix) {
+			return strings.TrimSuffix(p, suffix), true
+		}
+	}
+	return "", false
+}
+
+func isProtectedRoot(p string) bool {
+	norm := safepath.NormalizeForComparison(p)
+	for root := range protectedRoots {
+		if safepath.NormalizeForComparison(root) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedPrefix(p string) bool {
+	norm := safepath.NormalizeForComparison(p)
+	sep := string(filepath.Separator)
+	for _, prefix := range protectedPrefixes {
+		np := safepath.NormalizeForComparison(prefix)
+		if norm == np || strings.HasPrefix(norm, np+sep) {
+			return true
 		}
 	}
 	return false
@@ -243,26 +354,16 @@ func shellSegments(command string) []string {
 }
 
 // stripCommandPrefixes removes wrappers that do not change the effective
-// command: leading sudo/env/command/nohup/time and VAR=value assignments.
+// command for deny matching: leading sudo/doas/env/command/nohup/time/... and
+// VAR=value assignments. Wrapper options with arguments (sudo -u root,
+// env -u VAR, ...) are handled without desynchronising command extraction.
 func stripCommandPrefixes(norm string) string {
 	fields := strings.Fields(norm)
-	for len(fields) > 0 {
-		switch filepath.Base(fields[0]) {
-		case "sudo", "command", "env", "nohup", "time", "exec", "builtin":
-			fields = fields[1:]
-			// Skip sudo/env flags.
-			for len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
-				fields = fields[1:]
-			}
-			continue
-		}
-		if strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "=") {
-			fields = fields[1:]
-			continue
-		}
-		break
+	inner, changed := stripPrefixArgs(fields)
+	if !changed {
+		return norm
 	}
-	return strings.Join(fields, " ")
+	return strings.Join(inner, " ")
 }
 
 func collapseSpaces(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -292,28 +393,57 @@ func wildcardMatch(pattern, s string) bool {
 	return regexpFor("bash", pattern, false).MatchString(s)
 }
 
-// matchAnyBash matches a whole command against bash glob patterns, considering
-// each shell segment as well as the wrapped forms with sudo/env prefixes
-// removed.
+// matchAnyBash matches every executable segment of a command against deny
+// patterns. Nested commands in substitutions and wrapper payloads (sh -c,
+// eval, xargs, find -exec) are inspected too. A match on any segment denies
+// the whole command.
 func matchAnyBash(patterns []string, command string) (string, bool) {
 	if len(patterns) == 0 {
 		return "", false
 	}
-	candidates := append([]string{collapseSpaces(command)}, shellSegments(command)...)
-	for i := range candidates {
-		candidates[i] = stripCommandPrefixes(candidates[i])
-	}
-	for _, pat := range patterns {
+	for _, text := range commandTextsForDeny(command) {
+		candidates := []string{text}
+		if stripped := stripCommandPrefixes(text); stripped != text {
+			candidates = append(candidates, stripped)
+		}
 		for _, cand := range candidates {
 			if cand == "" {
 				continue
 			}
-			if wildcardMatch(pat, cand) {
-				return pat, true
+			for _, pat := range patterns {
+				if wildcardMatch(pat, cand) {
+					return pat, true
+				}
 			}
 		}
 	}
 	return "", false
+}
+
+// matchAllowBash matches a command against allow patterns only when EVERY
+// executable segment matches. Prefixes such as sudo/doas/env are never stripped
+// here, so an allow rule for "git status" cannot be used to run "sudo git
+// status" or "git status && rm -rf /". Redirections, background jobs and
+// dynamic words fail closed.
+func matchAllowBash(patterns []string, command string) (string, bool) {
+	if len(patterns) == 0 {
+		return "", false
+	}
+	texts, ok := allowCommandTexts(command)
+	if !ok || len(texts) == 0 {
+		return "", false
+	}
+	matched := ""
+	for _, text := range texts {
+		pat, ok := matchAnyGlob(patterns, text)
+		if !ok {
+			return "", false
+		}
+		if matched == "" {
+			matched = pat
+		}
+	}
+	return matched, true
 }
 
 // matchAnyPath matches a path against path globs, resolving "~" and relative
@@ -339,16 +469,22 @@ func isPathAbs(p string) bool {
 }
 
 // pathCandidates returns the cleaned slash-normalized forms of path that path
-// globs are matched against: as given (with ~ expanded), absolute, and
-// workspace-relative.
+// globs are matched against: as given (with ~ expanded), absolute, resolved
+// (symlink-aware) and workspace-relative. Existing ancestors are resolved so
+// symlinked parents cannot bypass deny/allow path rules, and macOS /private
+// aliases are added so /etc and /private/etc match consistently.
 func pathCandidates(path, workDir string) []string {
-	p := filepath.ToSlash(filepath.Clean(expandHome(strings.TrimSpace(path))))
-	wd := ""
-	if strings.TrimSpace(workDir) != "" {
-		wd = filepath.ToSlash(filepath.Clean(workDir))
+	input := expandHome(strings.TrimSpace(path))
+	if input == "" {
+		return nil
 	}
+	wdInput := strings.TrimSpace(workDir)
+	sep := string(filepath.Separator)
 	var out []string
 	add := func(v string) {
+		if v == "" {
+			return
+		}
 		v = filepath.ToSlash(filepath.Clean(v))
 		for _, existing := range out {
 			if existing == v {
@@ -357,26 +493,89 @@ func pathCandidates(path, workDir string) []string {
 		}
 		out = append(out, v)
 	}
-	add(p)
-	if isPathAbs(p) {
-		if wd != "" {
-			if rel, err := filepath.Rel(filepath.FromSlash(wd), filepath.FromSlash(p)); err == nil {
+	add(input)
+
+	absRaw := input
+	if !isPathAbs(absRaw) {
+		if wdInput == "" {
+			return out
+		}
+		absRaw = strings.TrimRight(wdInput, sep) + sep + absRaw
+	}
+	add(absRaw)
+	add(stripPrivateAlias(filepath.Clean(absRaw)))
+
+	resolved, err := resolvePathSymlinkAware(absRaw)
+	if err != nil {
+		resolved = filepath.Clean(absRaw)
+	}
+	add(resolved)
+	add(stripPrivateAlias(resolved))
+	// The shared deepest-ancestor resolver is idempotent on the already
+	// resolved path and keeps this package's behaviour aligned with safepath.
+	if ancestorResolved, err := safepath.ResolveWithAncestors(resolved); err == nil {
+		add(ancestorResolved)
+		add(stripPrivateAlias(ancestorResolved))
+	}
+
+	if wdInput != "" {
+		if wdResolved, err := resolvePathSymlinkAware(wdInput); err == nil {
+			if rel, err := filepath.Rel(wdResolved, resolved); err == nil {
+				add(rel)
+			}
+			if rel, err := filepath.Rel(stripPrivateAlias(wdResolved), stripPrivateAlias(resolved)); err == nil {
 				add(rel)
 			}
 		}
-		return out
-	}
-	if wd != "" {
-		add(wd + "/" + p)
+		if rel, err := filepath.Rel(filepath.Clean(wdInput), filepath.Clean(absRaw)); err == nil {
+			add(rel)
+		}
 	}
 	return out
 }
 
+// resolvePathSymlinkAware resolves symlinks component by component, preserving
+// the meaning of ".." as the operating system sees it (a ".." after a symlink
+// goes to the symlink target's parent, not to the lexical parent). Non-existent
+// trailing components are re-attached unchanged so new files are handled too.
+func resolvePathSymlinkAware(p string) (string, error) {
+	if p == "" {
+		return "", os.ErrInvalid
+	}
+	if !filepath.IsAbs(p) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		p = cwd + string(filepath.Separator) + p
+	}
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	cur := vol + string(filepath.Separator)
+	for _, part := range strings.Split(rest, string(filepath.Separator)) {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		if resolved, err := filepath.EvalSymlinks(next); err == nil {
+			cur = resolved
+		} else {
+			cur = next
+		}
+	}
+	return filepath.Clean(cur), nil
+}
+
 // pathGlobMatch matches a path against a glob where "*" does not cross path
-// separators and "**" does.
+// separators and "**" does. On darwin/windows matching is case-insensitive to
+// match filesystem semantics.
 func pathGlobMatch(pattern, path string) bool {
-	pattern = filepath.ToSlash(pattern)
-	path = filepath.ToSlash(path)
+	pattern = normalizePathGlob(pattern)
+	path = normalizePathGlob(path)
 	if pattern == path {
 		return true
 	}
@@ -384,6 +583,14 @@ func pathGlobMatch(pattern, path string) bool {
 		return false
 	}
 	return regexpFor("path", pattern, true).MatchString(path)
+}
+
+func normalizePathGlob(p string) string {
+	p = filepath.ToSlash(p)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		p = filepath.ToSlash(safepath.NormalizeForComparison(p))
+	}
+	return p
 }
 
 var (

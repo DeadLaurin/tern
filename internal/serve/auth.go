@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,14 @@ const (
 	// passwordAlphabet avoids ambiguous characters so a generated password
 	// can be read off a terminal and typed on a phone.
 	passwordAlphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+
+	// Login rate limiting: after loginMaxFailures failures within
+	// loginWindow the client IP is blocked for an exponentially growing
+	// duration, capped at loginMaxLockout.
+	loginMaxFailures = 5
+	loginWindow      = 10 * time.Minute
+	loginBaseLockout = 30 * time.Second
+	loginMaxLockout  = 15 * time.Minute
 )
 
 // GeneratePassword returns a strong, human-readable random password in the
@@ -99,6 +109,14 @@ type authManager struct {
 	password string
 	enabled  bool
 	tokens   map[string]time.Time
+	attempts map[string]*loginAttempt
+}
+
+// loginAttempt tracks failed logins for one client IP.
+type loginAttempt struct {
+	failures     int
+	windowStart  time.Time
+	blockedUntil time.Time
 }
 
 // newAuthManager builds the auth state. An empty password with enabled=true
@@ -109,6 +127,7 @@ func newAuthManager(password string, enabled bool) *authManager {
 		password: password,
 		enabled:  enabled,
 		tokens:   make(map[string]time.Time),
+		attempts: make(map[string]*loginAttempt),
 	}
 }
 
@@ -184,30 +203,103 @@ func (a *authManager) pruneLocked() {
 			delete(a.tokens, token)
 		}
 	}
+	for ip, at := range a.attempts {
+		if now.After(at.blockedUntil) && now.Sub(at.windowStart) > loginWindow {
+			delete(a.attempts, ip)
+		}
+	}
 }
 
-// setSessionCookie stores the token in an HttpOnly, SameSite=Lax cookie.
-func setSessionCookie(w http.ResponseWriter, token string) {
+// loginBlocked reports how long the given client IP remains locked out. Zero
+// means the attempt may proceed.
+func (a *authManager) loginBlocked(ip string) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	at, ok := a.attempts[ip]
+	if !ok {
+		return 0
+	}
+	if wait := time.Until(at.blockedUntil); wait > 0 {
+		return wait
+	}
+	return 0
+}
+
+// recordLoginFailure increments the failure count for ip and, once the
+// threshold is crossed, starts a lockout window.
+func (a *authManager) recordLoginFailure(ip string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	at := a.attempts[ip]
+	if at == nil {
+		at = &loginAttempt{windowStart: now}
+		a.attempts[ip] = at
+	}
+	if now.Sub(at.windowStart) > loginWindow {
+		at.failures = 0
+		at.windowStart = now
+	}
+	at.failures++
+	if at.failures >= loginMaxFailures {
+		over := at.failures - loginMaxFailures
+		lock := loginBaseLockout
+		for i := 0; i < over && lock < loginMaxLockout; i++ {
+			lock *= 2
+		}
+		if lock > loginMaxLockout {
+			lock = loginMaxLockout
+		}
+		at.blockedUntil = now.Add(lock)
+	}
+}
+
+// recordLoginSuccess clears failure state for ip.
+func (a *authManager) recordLoginSuccess(ip string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.attempts, ip)
+}
+
+// setSessionCookie stores the token in an HttpOnly, SameSite=Strict cookie,
+// marked Secure when the request arrived over TLS.
+func setSessionCookie(w http.ResponseWriter, token string, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(sessionTokenTTL.Seconds()),
 	})
 }
 
 // clearSessionCookie expires the session cookie.
-func clearSessionCookie(w http.ResponseWriter) {
+func clearSessionCookie(w http.ResponseWriter, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
+}
+
+// requestIsSecure reports whether the request reached us over TLS.
+func requestIsSecure(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.URL.Scheme, "https")
+}
+
+// clientIP extracts the request's remote IP without the port.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
 }
 
 // sessionToken returns the token from the request cookie, if any.
@@ -257,21 +349,33 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auth_enabled": false})
 		return
 	}
+	ip := clientIP(r)
+	if wait := s.auth.loginBlocked(ip); wait > 0 {
+		secs := int(math.Ceil(wait.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeError(w, http.StatusTooManyRequests, "too many failed login attempts; retry later")
+		return
+	}
 	var req loginRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	if !s.auth.verify(req.Password) {
+		s.auth.recordLoginFailure(ip)
 		writeError(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
+	s.auth.recordLoginSuccess(ip)
 	token, err := s.auth.issue()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create session")
 		return
 	}
-	setSessionCookie(w, token)
+	setSessionCookie(w, token, requestIsSecure(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auth_enabled": true})
 }
 
@@ -281,10 +385,14 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	token := sessionToken(r)
 	if s.auth != nil {
-		s.auth.revoke(sessionToken(r))
+		s.auth.revoke(token)
 	}
-	clearSessionCookie(w)
+	// Immediately tear down every SSE stream bound to this session so a
+	// logged-out browser stops receiving live agent output.
+	s.closeSSEForToken(token)
+	clearSessionCookie(w, requestIsSecure(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -320,10 +428,15 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 // decodeJSON decodes a small JSON request body with a size limit.
 func decodeJSON(r *http.Request, v any) error {
+	return decodeJSONLimit(r, v, 1<<20)
+}
+
+// decodeJSONLimit decodes a JSON request body up to limit bytes.
+func decodeJSONLimit(r *http.Request, v any, limit int64) error {
 	if r.Body == nil {
 		return errors.New("empty body")
 	}
 	defer func() { _ = r.Body.Close() }()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec := json.NewDecoder(io.LimitReader(r.Body, limit))
 	return dec.Decode(v)
 }

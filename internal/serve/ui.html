@@ -548,8 +548,8 @@
   }
 
   /* Visibility toggles for /thinking and /tools */
-  #app.hide-thinking .reasoning { display: none; }
-  #app.hide-tools .tool-card { display: none; }
+  #app.hide-thinking .entry-reasoning { display: none; }
+  #app.hide-tools .entry-tool { display: none; }
   body.theme-light {
     --bg: #f6f4ef;
     --surface: #ece9e1;
@@ -1356,9 +1356,20 @@
   /* ---------------- login ---------------- */
 
   function showLogin() {
+    stopPollers();
     el.app.classList.add("hidden");
     el.login.classList.remove("hidden");
     setTimeout(function () { el.password.focus(); }, 0);
+  }
+
+  // stopPollers clears every background refresh timer so a logged-out or
+  // unauthenticated browser stops issuing requests.
+  function stopPollers() {
+    if (state.balanceTimer) { clearInterval(state.balanceTimer); state.balanceTimer = null; }
+    if (state.gitTimer) { clearInterval(state.gitTimer); state.gitTimer = null; }
+    if (state.subagentPoll) { clearInterval(state.subagentPoll); state.subagentPoll = null; }
+    if (state.spinTimer) { clearInterval(state.spinTimer); state.spinTimer = null; }
+    if (state.statusTimer) { clearTimeout(state.statusTimer); state.statusTimer = null; }
   }
 
   function showApp() {
@@ -1381,6 +1392,7 @@
   el.logout.addEventListener("click", function () {
     api("/api/logout", { method: "POST" }).then(function () {
       if (state.es) { state.es.close(); state.es = null; }
+      stopPollers();
       showLogin();
     });
   });
@@ -1554,15 +1566,16 @@
       if (state.activeTab !== id) { return; }
       var st = data.status || {};
       var msgs = data.messages || [];
+      var status = st.status || "";
       var html = '<div class="filter-bar" style="justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:8px;">' +
-        '<div><strong>' + escapeHTML(st.AgentType || "sub-agent") + '</strong> <span class="sb-dim">' + escapeHTML(id) + ' · ' + escapeHTML(st.Status || "") + (st.Step ? (" · step " + st.Step) : "") + '</span></div>' +
-        (st.Status === "running" ? '<button class="cli-btn no" id="saCancelBtn" type="button">Cancel agent</button>' : '') +
+        '<div><strong>' + escapeHTML(st.agent_type || "sub-agent") + '</strong> <span class="sb-dim">' + escapeHTML(id) + ' · ' + escapeHTML(status) + (st.step ? (" · step " + escapeHTML(st.step)) : "") + '</span></div>' +
+        (status === "running" ? '<button class="cli-btn no" id="saCancelBtn" type="button">Cancel agent</button>' : '') +
         '</div>';
-      if (st.Description) {
-        html += '<div class="sb-dim">Task: ' + escapeHTML(st.Description) + '</div>';
+      if (st.description) {
+        html += '<div class="sb-dim">Task: ' + escapeHTML(st.description) + '</div>';
       }
       if (!msgs.length) {
-        html += '<div class="sb-dim">' + (st.Status === "running" ? "Thinking… waiting for first output." : (st.Summary || "No transcript messages recorded.")) + '</div>';
+        html += '<div class="sb-dim">' + (status === "running" ? "Thinking… waiting for first output." : escapeHTML(st.summary || "No transcript messages recorded.")) + '</div>';
       } else {
         msgs.forEach(function (m) {
           if (m.reasoning) {
@@ -1607,14 +1620,14 @@
       agents.forEach(function (a) {
         var btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "sb-item clickable" + (a.Status === "running" ? " running" : "") + (state.activeTab === a.ID ? " active" : "");
-        var glyph = a.Status === "running" ? "◐ " : (a.Status === "failed" ? "✗ " : "✓ ");
-        var label = (a.AgentType || a.ID);
-        btn.textContent = glyph + label + (a.CurrentTool ? " · " + a.CurrentTool : "");
+        btn.className = "sb-item clickable" + (a.status === "running" ? " running" : "") + (state.activeTab === a.id ? " active" : "");
+        var glyph = a.status === "running" ? "◐ " : (a.status === "failed" ? "✗ " : "✓ ");
+        var label = (a.agent_type || a.id);
+        btn.textContent = glyph + label + (a.current_tool ? " · " + a.current_tool : "");
         btn.title = "Click to open " + label + " thought process in a tab";
         btn.addEventListener("click", function () {
           closeDrawer();
-          openSubagentTab(a.ID, label);
+          openSubagentTab(a.id, label);
         });
         el.sbAgents.appendChild(btn);
       });
@@ -2077,6 +2090,14 @@
 
   function escapeHTML(s) {
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  // safeExternalURL only returns URLs using an explicit http(s) scheme, so
+  // remote-controlled values (PR/deploy URLs) cannot inject javascript: links.
+  function safeExternalURL(u) {
+    var s = String(u == null ? "" : u).trim();
+    if (/^https?:\/\//i.test(s)) { return s; }
+    return "";
   }
 
   /* ---------------- SSE events ---------------- */
@@ -2855,7 +2876,7 @@
         }
         return true;
       case "copy":
-        var nodes = el.transcript.querySelectorAll(".assistant-text");
+        var nodes = el.transcript.querySelectorAll(".entry-assistant");
         var last = nodes.length ? nodes[nodes.length - 1].innerText : "";
         if (!last) { addInfo("Nothing to copy yet."); return true; }
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -3105,7 +3126,12 @@
       var ghHtml = '<div class="int-row"><a class="int-link" href="https://github.com/' + escapeHTML(gh.repo) + '" target="_blank" rel="noopener">' + escapeHTML(gh.repo) + '</a></div>';
       if (gh.pr) {
         var badge = gh.pr.draft ? "draft" : (gh.pr.checks_state && gh.pr.checks_state !== "none" ? gh.pr.checks_state : gh.pr.state);
-        ghHtml += '<div class="int-row"><a class="int-link" href="' + escapeHTML(gh.pr.url || "#") + '" target="_blank" rel="noopener">PR #' + gh.pr.number + ' ' + escapeHTML(gh.pr.title) + '</a><span class="badge">' + escapeHTML(badge) + '</span></div>';
+        var prURL = safeExternalURL(gh.pr.url);
+        var prLabel = 'PR #' + escapeHTML(gh.pr.number) + ' ' + escapeHTML(gh.pr.title);
+        ghHtml += '<div class="int-row">' + (prURL
+          ? '<a class="int-link" href="' + escapeHTML(prURL) + '" target="_blank" rel="noopener noreferrer">' + prLabel + '</a>'
+          : '<span class="int-link">' + prLabel + '</span>') +
+          '<span class="badge">' + escapeHTML(badge) + '</span></div>';
       } else if (gh.gh_installed) {
         ghHtml += '<div class="int-row"><span class="sb-dim">No open PR</span><button class="cli-btn" id="ghCreatePrBtn" type="button">+ Create PR</button></div>';
       }
@@ -3126,7 +3152,12 @@
       var cfName = cf.project_name || "(unnamed)";
       var cfHtml = '<div class="int-row"><span class="int-link">' + escapeHTML(cfName) + '</span><span class="badge">' + escapeHTML(cf.kind || "workers") + '</span></div>';
       if (cf.latest_deploy && cf.latest_deploy.url) {
-        cfHtml += '<div class="int-row"><a class="int-link" href="' + escapeHTML(cf.latest_deploy.url) + '" target="_blank" rel="noopener">' + escapeHTML(cf.latest_deploy.url.replace(/^https?:\/\//, "")) + '</a><span class="badge">' + escapeHTML(cf.latest_deploy.status || "") + '</span></div>';
+        var deployURL = safeExternalURL(cf.latest_deploy.url);
+        var deployLabel = escapeHTML(cf.latest_deploy.url.replace(/^https?:\/\//, ""));
+        cfHtml += '<div class="int-row">' + (deployURL
+          ? '<a class="int-link" href="' + escapeHTML(deployURL) + '" target="_blank" rel="noopener noreferrer">' + deployLabel + '</a>'
+          : '<span class="int-link">' + deployLabel + '</span>') +
+          '<span class="badge">' + escapeHTML(cf.latest_deploy.status || "") + '</span></div>';
       }
       cfHtml += '<div class="int-row"><span class="sb-dim">' + escapeHTML(cf.config_file || "") + '</span><button class="cli-btn ok" id="cfDeployBtn" type="button">Deploy</button></div>';
       el.sbCfBody.innerHTML = cfHtml;

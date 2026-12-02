@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,89 +18,71 @@ import (
 	"github.com/tern-agent/tern/internal/provider"
 )
 
-// builtinCommandNames lists every built-in slash command. It drives completion
-// and /help.
-var builtinCommandNames = []string{
-	"agents",
-	"balance",
-	"cf",
-	"changelog",
-	"clear",
-	"compact",
-	"config",
-	"context",
-	"copy",
-	"cost",
-	"effort",
-	"export",
-	"ext",
-	"fork",
-	"gh",
-	"git",
-	"help",
-	"mcp",
-	"model",
-	"mouse",
-	"name",
-	"plan",
-	"plugins",
-	"provider",
-	"queue",
-	"quit",
-	"rewind",
-	"sessions",
-	"skills",
-	"stats",
-	"steer",
-	"steps",
-	"theme",
-	"thinking",
-	"tools",
-	"undo",
-	"version",
-	"yolo",
+// commandSpec is the single source of truth for built-in slash commands. It
+// drives completion, descriptions and the interactive /help modal.
+type commandSpec struct {
+	name        string
+	description string
+	usage       string
+	takesArgs   bool
 }
 
-var builtinCommandDescriptions = map[string]string{
-	"agents":    "Inspect sub-agents",
-	"balance":   "Check remaining provider credit balance",
-	"cf":        "Cloudflare Pages/Workers status & deploy",
-	"changelog": "Show what's new in tern",
-	"clear":     "Clear transcript view",
-	"compact":   "Compact conversation context",
-	"config":    "Show effective settings",
-	"context":   "Show context token usage",
-	"copy":      "Copy last assistant response",
-	"cost":      "Show session cost & cache",
-	"effort":    "Set reasoning effort",
-	"export":    "Export session transcript",
-	"ext":       "List loaded plugins (alias)",
-	"fork":      "Fork current session",
-	"gh":        "GitHub status, PRs, issues & releases",
-	"git":       "Git diff, stage, commit & push",
-	"help":      "Show commands & shortcuts",
-	"mcp":      "Inspect MCP servers",
-	"model":    "Switch model & reasoning",
-	"mouse":    "Toggle TUI mouse capture (native select)",
-	"name":     "Rename current session",
-	"plan":     "Toggle read-only plan mode",
-	"plugins":  "List loaded plugins",
-	"provider": "Configure or switch AI provider",
-	"queue":    "Inspect or clear queued prompts",
-	"quit":     "Exit tern",
-	"rewind":   "Rewind edits to an earlier turn",
-	"sessions": "Browse & resume sessions",
-	"skills":   "Browse & load skills",
-	"stats":    "Usage & cache dashboard",
-	"steer":    "Steer active turn mid-flight",
-	"steps":    "View or set max tool steps per turn",
-	"theme":    "Switch color theme",
-	"thinking": "Set reasoning effort or visibility",
-	"tools":    "Toggle tool display (compact/expanded/hidden)",
-	"undo":     "Undo latest edit turn",
-	"version":  "Show version & update status",
-	"yolo":     "Toggle allow-all permission mode",
+var builtinCommands = []commandSpec{
+	{name: "agents", description: "Inspect, cancel one, or cancel all sub-agents", usage: "/agents [id]"},
+	{name: "balance", description: "Check remaining provider credit balance", usage: "/balance"},
+	{name: "cf", description: "Cloudflare Pages/Workers status & deploy", usage: "/cf [status|deploy]", takesArgs: true},
+	{name: "changelog", description: "Show what's new in tern", usage: "/changelog"},
+	{name: "clear", description: "Clear transcript view", usage: "/clear"},
+	{name: "compact", description: "Compact conversation context", usage: "/compact [instructions]", takesArgs: true},
+	{name: "config", description: "Show effective settings", usage: "/config"},
+	{name: "context", description: "Show context token usage", usage: "/context"},
+	{name: "copy", description: "Copy last assistant response", usage: "/copy"},
+	{name: "cost", description: "Show session cost & cache", usage: "/cost"},
+	{name: "effort", description: "Set reasoning effort immediately", usage: "/effort <none|low|high|max>", takesArgs: true},
+	{name: "export", description: "Export session transcript", usage: "/export [md|html] [path]", takesArgs: true},
+	{name: "ext", description: "Browse loaded extensions, tools, hooks and MCP servers", usage: "/ext"},
+	{name: "fork", description: "Fork current session", usage: "/fork [name]", takesArgs: true},
+	{name: "gh", description: "GitHub status, PRs, issues & releases", usage: "/gh [status|prs|issues|releases]", takesArgs: true},
+	{name: "git", description: "Git diff, stage, commit & push", usage: "/git [status|diff|commit|push]", takesArgs: true},
+	{name: "help", description: "Show commands & shortcuts", usage: "/help"},
+	{name: "mcp", description: "Inspect MCP servers", usage: "/mcp"},
+	{name: "model", description: "Switch model & reasoning", usage: "/model [name]"},
+	{name: "mouse", description: "Toggle TUI mouse capture (native select)", usage: "/mouse"},
+	{name: "name", description: "Rename current session", usage: "/name <name>", takesArgs: true},
+	{name: "plan", description: "Toggle read-only plan mode", usage: "/plan"},
+	{name: "plugins", description: "List loaded plugins", usage: "/plugins"},
+	{name: "provider", description: "Configure or switch AI provider", usage: "/provider"},
+	{name: "queue", description: "Inspect or clear queued prompts", usage: "/queue [clear|run]", takesArgs: true},
+	{name: "quit", description: "Exit tern", usage: "/quit"},
+	{name: "rewind", description: "Rewind edits to an earlier turn", usage: "/rewind [turn]", takesArgs: true},
+	{name: "sessions", description: "Browse & resume sessions", usage: "/sessions [query]", takesArgs: true},
+	{name: "skills", description: "Browse & load skills", usage: "/skills [name]", takesArgs: true},
+	{name: "stats", description: "Usage & cache dashboard", usage: "/stats"},
+	{name: "steer", description: "Steer active turn mid-flight", usage: "/steer <text>", takesArgs: true},
+	{name: "steps", description: "View or set max tool steps per turn", usage: "/steps [n]", takesArgs: true},
+	{name: "theme", description: "Switch color theme", usage: "/theme [dark|light]", takesArgs: true},
+	{name: "thinking", description: "Set reasoning effort or visibility", usage: "/thinking <none|low|high|max>", takesArgs: true},
+	{name: "tools", description: "Toggle tool display (compact/expanded/hidden)", usage: "/tools [compact|expanded|hidden]", takesArgs: true},
+	{name: "undo", description: "Undo latest edit turn", usage: "/undo"},
+	{name: "version", description: "Show version & update status", usage: "/version"},
+	{name: "yolo", description: "Toggle allow-all permission mode", usage: "/yolo"},
 }
+
+var builtinCommandNames = func() []string {
+	names := make([]string, 0, len(builtinCommands))
+	for _, spec := range builtinCommands {
+		names = append(names, spec.name)
+	}
+	return names
+}()
+
+var builtinCommandDescriptions = func() map[string]string {
+	descriptions := make(map[string]string, len(builtinCommands))
+	for _, spec := range builtinCommands {
+		descriptions[spec.name] = spec.description
+	}
+	return descriptions
+}()
 
 // handleSlash dispatches a slash command. Custom commands loaded from the
 // project/global commands directories are expanded and submitted as a prompt.
@@ -168,8 +149,7 @@ func (m *Model) handleSlash(line string, attachments []provider.ContentPart) tea
 	case "copy":
 		for i := len(m.entries) - 1; i >= 0; i-- {
 			if m.entries[i].kind == entryAssistant && strings.TrimSpace(m.entries[i].text) != "" {
-				m.copyText(m.entries[i].text)
-				return nil
+				return m.copyText(m.entries[i].text)
 			}
 		}
 		m.addInfo("No assistant message to copy yet.")
@@ -269,6 +249,7 @@ func (m *Model) handleSlash(line string, attachments []provider.ContentPart) tea
 		return nil
 
 	case "quit":
+		m.shutdownCommands()
 		return tea.Quit
 	}
 
@@ -323,39 +304,8 @@ func configSummary(cfg *config.Config) string {
 func (m *Model) helpText() string {
 	var b strings.Builder
 	b.WriteString("Slash commands:\n")
-	help := map[string]string{
-		"/help":                    "show this help",
-		"/model [name]":            "open the model selector or switch directly",
-		"/stats":                   "usage and activity log across sessions",
-		"/plan":                    "toggle read-only plan mode",
-		"/theme [dark|light]":      "switch the palette, or toggle when omitted",
-		"/yolo":                    "toggle dangerous allow-all mode (Ctrl+Y)",
-		"/compact [text]":          "summarize older context (optional instructions)",
-		"/steer <text>":            "steer the running turn, or start one when idle (Ctrl+S)",
-		"/queue [clear|run]":       "show, clear, or run queued prompts",
-		"/cost":                    "show token usage and estimated cost",
-		"/context":                 "show context window usage",
-		"/agents":                  "inspect, cancel one, or cancel all sub-agents",
-		"/clear":                   "clear the transcript view",
-		"/undo":                    "restore files from the latest checkpoint",
-		"/rewind [turn]":           "list turns or restore the state before a turn",
-		"/sessions [query]":        "browse, resume, fork, rename or delete sessions",
-		"/fork [name]":             "fork the current session transcript",
-		"/name <name>":             "rename the current session",
-		"/export [md|html] [path]": "export the session transcript",
-		"/skills [name]":           "browse skills or show one directly",
-		"/mcp":                     "MCP servers, tools and reconnect",
-		"/ext":                     "browse installed extensions, their tools, hooks and MCP servers",
-		"/config":                  "show the effective configuration",
-		"/quit":                    "exit tern",
-	}
-	names := make([]string, 0, len(help))
-	for name := range help {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		fmt.Fprintf(&b, "  %-28s %s\n", name, help[name])
+	for _, spec := range builtinCommands {
+		fmt.Fprintf(&b, "  %-28s %s\n", spec.usage, spec.description)
 	}
 	if len(m.commands) > 0 {
 		b.WriteString("\nCustom commands:\n")
@@ -472,9 +422,9 @@ func (m *Model) cmdModel(args string) tea.Cmd {
 func (m *Model) cmdEffort(args string) tea.Cmd {
 	level := strings.ToLower(strings.TrimSpace(args))
 	if level == "" {
-		m.openModelModal()
+		cmd := m.openModelModal()
 		m.statusMsg = "Reasoning effort · choose with ←/→ or 1-4"
-		return nil
+		return cmd
 	}
 	if !containsString(reasoningEfforts, level) {
 		m.addError("effort: expected one of none, low, high, max")
@@ -586,7 +536,7 @@ func (m *Model) toggleYolo() {
 }
 
 func (m *Model) cmdCompact(instructions string) tea.Cmd {
-	if m.running {
+	if m.running || (m.opts.Agent != nil && m.opts.Agent.InTurn()) {
 		m.addError("Cannot compact while a turn is running. Press Ctrl+C first.")
 		return nil
 	}
@@ -594,25 +544,21 @@ func (m *Model) cmdCompact(instructions string) tea.Cmd {
 		m.addError("No agent configured.")
 		return nil
 	}
-	base := m.baseCtx
-	if base == nil {
-		base = context.Background()
-	}
+	ag := m.opts.Agent
+	ctx := m.commandContext()
 	m.addInfo("Compacting context…")
-	go func() {
-		ctx, cancel := context.WithTimeout(base, 2*time.Minute)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
-		result, err := m.opts.Agent.Compact(ctx, instructions)
+		result, err := ag.Compact(ctx, instructions)
 		if err != nil {
-			m.bus.Push(cmdResultMsg{text: "compaction failed", err: err})
-			return
+			return cmdResultMsg{text: "compaction failed", err: err}
 		}
-		m.bus.Push(cmdResultMsg{
+		return cmdResultMsg{
 			text: fmt.Sprintf("Context compacted: %d → %d messages (%d summarized, %d kept).",
 				result.MessagesBefore, result.MessagesAfter, result.MessagesSummarized, result.KeptTail),
-		})
-	}()
-	return nil
+		}
+	}
 }
 
 func (m *Model) costText() string {
@@ -629,7 +575,7 @@ func (m *Model) costText() string {
 		m.usage.PromptTokens, m.usage.CompletionTokens, m.usage.TotalTokens)
 	fmt.Fprintf(&b, "Cache: %d hit / %d miss (%d%%)\n",
 		m.usage.PromptCacheHitTokens, m.usage.PromptCacheMissTokens, cachePct)
-	if m.opts.Config.MaxCostUSD > 0 {
+	if m.opts.Config != nil && m.opts.Config.MaxCostUSD > 0 {
 		fmt.Fprintf(&b, "Budget: $%.4f of $%.4f\n", m.totalCost, m.opts.Config.MaxCostUSD)
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -816,7 +762,7 @@ func (m *Model) cmdVersion() tea.Cmd {
 	m.addInfo("tern " + ver + " · checking for updates…")
 	check := m.opts.CheckUpdate
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(m.commandContext(), 3*time.Second)
 		defer cancel()
 		latest, available, err := check(ctx)
 		if err != nil {

@@ -1,11 +1,8 @@
 package session
 
 import (
-	"bufio"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"sort"
 	"strings"
@@ -254,15 +251,7 @@ func parseTranscriptStats(path string) (transcriptStats, error) {
 
 	info, statErr := f.Stat()
 	t := transcriptStats{}
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<16))
-	for {
-		var rec record
-		if err := dec.Decode(&rec); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return transcriptStats{}, fmt.Errorf("session: decode %s: %w", path, err)
-		}
+	err = readRecordLines(f, path, func(rec record) error {
 		if rec.Type == RecordMeta && rec.Meta != nil {
 			t.meta = *rec.Meta
 			t.hasMeta = true
@@ -293,6 +282,10 @@ func parseTranscriptStats(path string) (transcriptStats, error) {
 				t.updated = rec.Timestamp
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return transcriptStats{}, err
 	}
 	if t.created.IsZero() && t.hasMeta {
 		t.created = t.meta.CreatedAt
@@ -320,15 +313,10 @@ func estimateActiveSpan(path string) time.Duration {
 
 	var total time.Duration
 	var prev time.Time
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<16))
-	for {
-		var rec record
-		if err := dec.Decode(&rec); err != nil {
-			break
-		}
+	_ = readRecordLines(f, path, func(rec record) error {
 		ts := rec.Timestamp
 		if ts.IsZero() {
-			continue
+			return nil
 		}
 		if !prev.IsZero() {
 			gap := ts.Sub(prev)
@@ -340,7 +328,8 @@ func estimateActiveSpan(path string) time.Duration {
 			}
 		}
 		prev = ts
-	}
+		return nil
+	})
 	return total
 }
 

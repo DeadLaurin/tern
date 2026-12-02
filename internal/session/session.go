@@ -17,6 +17,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -154,8 +155,13 @@ func NewStore(baseDir string) (*Store, error) {
 		return nil, fmt.Errorf("session: resolve base dir: %w", err)
 	}
 	dir := filepath.Join(abs, sessionsDirName)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("session: create sessions dir: %w", err)
+	}
+	// Tighten permissions on pre-existing directories as well: transcripts can
+	// contain untrusted tool output and prompts.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("session: secure sessions dir: %w", err)
 	}
 	return &Store{baseDir: abs, sessionsDir: dir}, nil
 }
@@ -205,28 +211,40 @@ func (s *Store) Create(meta SessionMeta) (*Session, error) {
 		return nil, err
 	}
 	path := s.Path(meta.ID)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("%w: %s", ErrSessionExists, meta.ID)
 		}
 		return nil, fmt.Errorf("session: create %s: %w", path, err)
 	}
+	if err := lockFileExclusive(f); err != nil {
+		f.Close()
+		os.Remove(path)
+		return nil, fmt.Errorf("session: lock %s: %w", path, err)
+	}
 	rec := record{Type: RecordMeta, Timestamp: meta.CreatedAt, Meta: &meta}
 	enc, err := json.Marshal(rec)
 	if err != nil {
+		unlockFile(f)
 		f.Close()
 		os.Remove(path)
 		return nil, err
 	}
 	if _, err := f.Write(append(enc, '\n')); err != nil {
+		unlockFile(f)
 		f.Close()
 		os.Remove(path)
 		return nil, fmt.Errorf("session: write meta: %w", err)
 	}
 	if err := f.Sync(); err != nil {
+		unlockFile(f)
 		f.Close()
 		return nil, fmt.Errorf("session: sync meta: %w", err)
+	}
+	if err := unlockFile(f); err != nil {
+		f.Close()
+		return nil, err
 	}
 	if err := f.Close(); err != nil {
 		return nil, err
@@ -262,6 +280,7 @@ func (s *Store) Open(sessionID string) (*Session, error) {
 		created:     parsed.meta.CreatedAt,
 		updated:     parsed.updated,
 		active:      parsed.active,
+		activeFlags: parsed.activeFlags,
 		usage:       parsed.usage,
 		costUSD:     parsed.costUSD,
 		subagents:   parsed.subagents,
@@ -273,9 +292,27 @@ func (s *Store) Open(sessionID string) (*Session, error) {
 	return sess, nil
 }
 
+// canonicalWorkDir canonicalizes a working directory for equality checks. It
+// resolves the path absolutely and, when possible, follows symlinks so the
+// same directory always compares equal regardless of how it was spelled.
+func canonicalWorkDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	return filepath.Clean(dir)
+}
+
 // Latest finds the most recently updated parent session for workDir. When no
 // session matches workDir it falls back to the newest parent session overall,
-// which is what --continue wants.
+// which is what --continue wants. Use LatestForWorkDir when a cross-directory
+// fallback would be wrong (for example `tern undo`).
 func (s *Store) Latest(workDir string) (*Session, error) {
 	metas, err := s.scanParents()
 	if err != nil {
@@ -284,15 +321,34 @@ func (s *Store) Latest(workDir string) (*Session, error) {
 	if len(metas) == 0 {
 		return nil, ErrSessionNotFound
 	}
-	workDir = strings.TrimSpace(workDir)
-	if workDir != "" {
+	want := canonicalWorkDir(workDir)
+	if want != "" {
 		for _, p := range metas {
-			if p.meta.WorkDir == workDir {
+			if canonicalWorkDir(p.meta.WorkDir) == want {
 				return s.Open(p.meta.ID)
 			}
 		}
 	}
 	return s.Open(metas[0].meta.ID)
+}
+
+// LatestForWorkDir returns the newest parent session whose recorded WorkDir
+// matches workDir (canonicalized). Unlike Latest it never falls back to a
+// session from another directory: when nothing matches it returns
+// ErrSessionNotFound. This is the safe lookup for destructive or
+// workspace-scoped operations.
+func (s *Store) LatestForWorkDir(workDir string) (*Session, error) {
+	metas, err := s.scanParents()
+	if err != nil {
+		return nil, err
+	}
+	want := canonicalWorkDir(workDir)
+	for _, p := range metas {
+		if canonicalWorkDir(p.meta.WorkDir) == want {
+			return s.Open(p.meta.ID)
+		}
+	}
+	return nil, fmt.Errorf("%w: no session for work dir %q", ErrSessionNotFound, workDir)
 }
 
 // List returns parent sessions newest-first. A non-empty query filters on a
@@ -448,6 +504,7 @@ type Session struct {
 	updated time.Time
 
 	active      []provider.Message
+	activeFlags []bool
 	usage       provider.Usage
 	costUSD     float64
 	subagents   []SubagentLink
@@ -504,6 +561,7 @@ func (s *Session) AppendMessageExternal(msg provider.Message, external bool) err
 		return err
 	}
 	s.active = append(s.active, msg)
+	s.activeFlags = append(s.activeFlags, external)
 	s.updated = now
 	return nil
 }
@@ -550,6 +608,7 @@ func (s *Session) AppendCompaction(ev CompactionEvent) error {
 		return err
 	}
 	s.active = applyCompaction(s.active, ev)
+	s.activeFlags = applyCompactionFlags(s.activeFlags, ev)
 	s.compactions = append(s.compactions, ev)
 	s.updated = ev.Timestamp
 	return nil
@@ -671,7 +730,9 @@ func (s *Session) ReplayMessagesWithFlags() ([]provider.Message, []bool) {
 	if err != nil {
 		msgs := make([]provider.Message, len(s.active))
 		copy(msgs, s.active)
-		return msgs, make([]bool, len(s.active))
+		flags := make([]bool, len(s.activeFlags))
+		copy(flags, s.activeFlags)
+		return msgs, flags
 	}
 	msgs := make([]provider.Message, len(parsed.active))
 	copy(msgs, parsed.active)
@@ -681,17 +742,25 @@ func (s *Session) ReplayMessagesWithFlags() ([]provider.Message, []bool) {
 }
 
 // TotalUsage rolls up this session's usage/cost plus every descendant child.
+// Each descendant contributes its own usage exactly once: a depth-2
+// sub-agent is counted through its direct parent, never again at the root.
 func (s *Session) TotalUsage() (provider.Usage, float64) {
 	s.mu.Lock()
 	u := s.usage
 	cost := s.costUSD
+	parentID := s.meta.ID
+	store := s.store
 	s.mu.Unlock()
 
-	children, err := s.ListChildren()
+	children, err := store.directChildIDs(parentID)
 	if err != nil {
 		return u, cost
 	}
-	for _, child := range children {
+	for _, childID := range children {
+		child, err := store.Open(childID)
+		if err != nil {
+			continue
+		}
 		cu, cc := child.TotalUsage()
 		u = addUsage(u, cu)
 		cost += cc
@@ -743,6 +812,37 @@ type parsedFile struct {
 	updated     time.Time
 }
 
+// readRecordLines streams one JSON record per line to fn. A final line that
+// is not newline-terminated and does not parse is treated as a truncated tail
+// from an interrupted append and skipped; corruption anywhere else is an
+// error so real damage is not silently hidden.
+func readRecordLines(r io.Reader, path string, fn func(record) error) error {
+	br := bufio.NewReaderSize(r, 1<<16)
+	for {
+		line, readErr := br.ReadBytes('\n')
+		terminated := len(line) > 0 && line[len(line)-1] == '\n'
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var rec record
+			if err := json.Unmarshal(trimmed, &rec); err != nil {
+				if readErr == io.EOF && !terminated {
+					return nil
+				}
+				return fmt.Errorf("session: decode %s: %w", path, err)
+			}
+			if err := fn(rec); err != nil {
+				return err
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil
+			}
+			return fmt.Errorf("session: read %s: %w", path, readErr)
+		}
+	}
+}
+
 func parseFile(path string) (*parsedFile, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -755,15 +855,7 @@ func parseFile(path string) (*parsedFile, error) {
 
 	info, statErr := f.Stat()
 	p := &parsedFile{}
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<16))
-	for {
-		var rec record
-		if err := dec.Decode(&rec); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, fmt.Errorf("session: decode %s: %w", path, err)
-		}
+	err = readRecordLines(f, path, func(rec record) error {
 		switch rec.Type {
 		case RecordMeta:
 			if rec.Meta != nil {
@@ -815,6 +907,10 @@ func parseFile(path string) (*parsedFile, error) {
 		if rec.Timestamp.After(p.updated) {
 			p.updated = rec.Timestamp
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if p.updated.IsZero() && statErr == nil {
 		p.updated = info.ModTime()
@@ -869,6 +965,60 @@ func addUsage(a, b provider.Usage) provider.Usage {
 // Disk helpers
 // ---------------------------------------------------------------------------
 
+// ensureTerminatedTail repairs a trailing partial JSONL record left by an
+// interrupted append. The next append must never concatenate onto that
+// fragment, or the file would become unparseable. A complete-but-unterminated
+// valid record is simply newline-terminated; an invalid fragment is truncated.
+func ensureTerminatedTail(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+
+	const chunkSize = 64 << 10
+	end := size
+	newlinePos := int64(-1)
+	for end > 0 && newlinePos < 0 {
+		start := end - chunkSize
+		if start < 0 {
+			start = 0
+		}
+		buf := make([]byte, end-start)
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return err
+		}
+		for i := len(buf) - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				newlinePos = start + int64(i)
+				break
+			}
+		}
+		end = start
+	}
+
+	lineStart := newlinePos + 1
+	line := make([]byte, size-lineStart)
+	if _, err := f.ReadAt(line, lineStart); err != nil {
+		return err
+	}
+	if json.Valid(bytes.TrimSpace(line)) {
+		_, err := f.Write([]byte{'\n'})
+		return err
+	}
+	return f.Truncate(lineStart)
+}
+
 // appendRecord appends one JSON line and fsyncs it before returning.
 func appendRecord(path string, rec record) error {
 	b, err := json.Marshal(rec)
@@ -876,17 +1026,32 @@ func appendRecord(path string, rec record) error {
 		return fmt.Errorf("session: marshal record: %w", err)
 	}
 	b = append(b, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("session: open append %s: %w", path, err)
 	}
+	if err := lockFileExclusive(f); err != nil {
+		f.Close()
+		return fmt.Errorf("session: lock %s: %w", path, err)
+	}
+	if err := ensureTerminatedTail(f); err != nil {
+		unlockFile(f)
+		f.Close()
+		return fmt.Errorf("session: repair %s: %w", path, err)
+	}
 	if _, err := f.Write(b); err != nil {
+		unlockFile(f)
 		f.Close()
 		return fmt.Errorf("session: append %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
+		unlockFile(f)
 		f.Close()
 		return fmt.Errorf("session: sync %s: %w", path, err)
+	}
+	if err := unlockFile(f); err != nil {
+		f.Close()
+		return fmt.Errorf("session: unlock %s: %w", path, err)
 	}
 	return f.Close()
 }
@@ -1047,6 +1212,26 @@ func (s *Store) scanParents() ([]scannedSession, error) {
 	return out, nil
 }
 
+// directChildIDs returns only the immediate child transcripts of parentID.
+// childIDs also returns deeper descendants (their filenames share the same
+// prefix), so rolling those up recursively would double-count depth-2+ agents.
+func (s *Store) directChildIDs(parentID string) ([]string, error) {
+	ids, err := s.childIDs(parentID)
+	if err != nil {
+		return nil, err
+	}
+	prefix := parentID + subMarker
+	out := ids[:0]
+	for _, id := range ids {
+		rest := strings.TrimPrefix(id, prefix)
+		if rest == id || strings.Contains(rest, subMarker) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
 // childIDs returns the child session ids belonging to parentID.
 func (s *Store) childIDs(parentID string) ([]string, error) {
 	entries, err := os.ReadDir(s.sessionsDir)
@@ -1085,22 +1270,25 @@ func copyTranscript(src, dst string, transform func(SessionMeta) SessionMeta) er
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("session: create %s: %w", dst, err)
 	}
+	if err := lockFileExclusive(out); err != nil {
+		out.Close()
+		return fmt.Errorf("session: lock %s: %w", dst, err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			unlockFile(out)
+			out.Close()
+		}
+	}()
 
 	w := bufio.NewWriter(out)
-	dec := json.NewDecoder(bufio.NewReaderSize(in, 1<<16))
 	wroteMeta := false
-	for {
-		var rec record
-		if err := dec.Decode(&rec); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return fmt.Errorf("session: decode %s: %w", src, err)
-		}
+	err = readRecordLines(in, src, func(rec record) error {
 		if rec.Type == RecordMeta && rec.Meta != nil {
 			meta := transform(*rec.Meta)
 			rec.Meta = &meta
@@ -1111,9 +1299,11 @@ func copyTranscript(src, dst string, transform func(SessionMeta) SessionMeta) er
 		if err != nil {
 			return err
 		}
-		if _, err := w.Write(append(line, '\n')); err != nil {
-			return err
-		}
+		_, err = w.Write(append(line, '\n'))
+		return err
+	})
+	if err != nil {
+		return err
 	}
 	if !wroteMeta {
 		return fmt.Errorf("%w: %s", ErrInvalidMeta, src)
@@ -1124,5 +1314,9 @@ func copyTranscript(src, dst string, transform func(SessionMeta) SessionMeta) er
 	if err := out.Sync(); err != nil {
 		return err
 	}
+	if err := unlockFile(out); err != nil {
+		return err
+	}
+	closed = true
 	return out.Close()
 }

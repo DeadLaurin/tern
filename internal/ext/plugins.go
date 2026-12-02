@@ -5,8 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 )
+
+var pluginNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // ScaffoldPlugin creates a ready-to-run plugin directory at
 // <parentDir>/<name>/ containing plugin.toml, tool.sh and README.md.
@@ -73,13 +77,16 @@ func validatePluginName(name string) error {
 	if err := validateExtensionName(name); err != nil {
 		return fmt.Errorf("ext: invalid plugin name %q: names must be a single directory name without path separators", name)
 	}
+	if !pluginNameRe.MatchString(name) {
+		return fmt.Errorf("ext: invalid plugin name %q: must match ^[a-z0-9][a-z0-9_-]*$", name)
+	}
 	return nil
 }
 
 func scaffoldManifest(name, description string) string {
-	return fmt.Sprintf(`name = %q
+	return fmt.Sprintf(`name = %s
 version = "0.1.0"
-description = %q
+description = %s
 enabled = true
 
 [[tools]]
@@ -112,7 +119,7 @@ parameters = '{"type":"object","properties":{"name":{"type":"string","descriptio
 # name = "remote"
 # transport = "http"
 # url = "https://example.com/mcp"
-`, name, description, name)
+`, strconv.Quote(name), strconv.Quote(description), name)
 }
 
 func scaffoldToolScript(name string) string {

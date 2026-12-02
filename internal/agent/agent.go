@@ -30,6 +30,11 @@ import (
 	"github.com/tern-agent/tern/internal/tools"
 )
 
+// maxToolCallIndex bounds provider-supplied tool-call indices. A real turn is
+// never close to this many concurrent calls; the limit only protects against
+// malformed or hostile streams.
+const maxToolCallIndex = 1024
+
 // StopReason explains why a turn ended.
 type StopReason string
 
@@ -59,21 +64,21 @@ type ApprovalRequest struct {
 
 // TurnResult summarizes a completed RunTurn call.
 type TurnResult struct {
-	Turn         int            `json:"turn"`
-	Text         string         `json:"text,omitempty"`
-	Reasoning    string         `json:"reasoning,omitempty"`
-	Steps        int            `json:"steps"`
-	ToolCalls    int            `json:"tool_calls"`
-	Usage        provider.Usage `json:"usage"`
-	CostUSD      float64        `json:"cost_usd"`
+	Turn          int            `json:"turn"`
+	Text          string         `json:"text,omitempty"`
+	Reasoning     string         `json:"reasoning,omitempty"`
+	Steps         int            `json:"steps"`
+	ToolCalls     int            `json:"tool_calls"`
+	Usage         provider.Usage `json:"usage"`
+	CostUSD       float64        `json:"cost_usd"`
 	TotalUsage    provider.Usage `json:"total_usage"`
 	TotalCostUSD  float64        `json:"total_cost_usd"`
 	CacheHitRate  float64        `json:"cache_hit_rate"`
 	ContextTokens int            `json:"context_tokens,omitempty"`
 	Compacted     bool           `json:"compacted,omitempty"`
-	StopReason   StopReason     `json:"stop_reason"`
-	DurationMs   int64          `json:"duration_ms,omitempty"`
-	TokensPerSec float64        `json:"tokens_per_sec,omitempty"`
+	StopReason    StopReason     `json:"stop_reason"`
+	DurationMs    int64          `json:"duration_ms,omitempty"`
+	TokensPerSec  float64        `json:"tokens_per_sec,omitempty"`
 
 	// streamDuration accumulates provider stream time for this turn. It is
 	// unexported because DurationMs is the serialized representation.
@@ -120,7 +125,17 @@ type Agent struct {
 	OnApprove    func(ctx context.Context, req ApprovalRequest) (bool, error)
 	OnAskUser    func(ctx context.Context, question string, opts []string) (string, error)
 
+	// runMu serializes whole turns and compaction. Configuration and read
+	// state use their own locks below so callers never block behind a running
+	// turn (in particular, never behind an interactive approval prompt).
 	runMu sync.Mutex
+
+	// cfgMu guards configuration fields (Config, Provider, Permissions) that
+	// may be changed while a turn is running.
+	cfgMu sync.RWMutex
+	// stateMu guards mutable conversation state that readers such as
+	// ContextTokens and History may inspect concurrently with a turn.
+	stateMu sync.RWMutex
 
 	// steerMu guards pendingSteers and stepCancel so Steer can be called
 	// concurrently from any goroutine while RunTurn holds runMu, immediately
@@ -129,6 +144,7 @@ type Agent struct {
 	pendingSteers []string
 	stepCancel    context.CancelFunc
 
+	initOnce    sync.Once
 	initialized bool
 	// defaultPrompt records that SystemPrompt came from tern's built-in
 	// default rather than from the caller. Only then is model-specific
@@ -183,12 +199,13 @@ func New(opts Options) *Agent {
 }
 
 // ensureInit fills defaults and restores history from the session. It is
-// idempotent and must be called with a.runMu held (or before the agent is
-// shared).
+// idempotent and safe to call concurrently; initialization itself only runs
+// once.
 func (a *Agent) ensureInit() {
-	if a.initialized {
-		return
-	}
+	a.initOnce.Do(a.init)
+}
+
+func (a *Agent) init() {
 	a.initialized = true
 
 	if a.Config == nil {
@@ -258,44 +275,127 @@ func (a *Agent) ensureInit() {
 // TotalUsage returns cumulative token usage and estimated cost for the
 // session, including compaction calls.
 func (a *Agent) TotalUsage() (provider.Usage, float64) {
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
 	a.ensureInit()
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
 	return a.totalUsage, a.totalCost
 }
 
 // History returns a copy of the active history.
 func (a *Agent) History() []provider.Message {
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
 	a.ensureInit()
-	return append([]provider.Message(nil), a.history...)
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return cloneMessages(a.history)
 }
 
 // SetModel switches the model used for subsequent provider requests.
 func (a *Agent) SetModel(model string) {
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
 	a.ensureInit()
+	a.cfgMu.Lock()
 	a.Config.Model = model
+	a.cfgMu.Unlock()
 	a.refreshDefaultPrompt()
+}
+
+// Model returns the configured model name.
+func (a *Agent) Model() string {
+	a.ensureInit()
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	if a.Config == nil {
+		return ""
+	}
+	return a.Config.Model
 }
 
 // SetReasoningEffort updates the reasoning effort sent with provider requests.
 // An empty effort clears the setting.
 func (a *Agent) SetReasoningEffort(effort string) {
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
 	a.ensureInit()
+	a.cfgMu.Lock()
 	a.Config.ReasoningEffort = effort
+	a.cfgMu.Unlock()
 }
 
 // ReasoningEffort returns the configured reasoning effort.
 func (a *Agent) ReasoningEffort() string {
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
 	a.ensureInit()
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
 	return a.Config.ReasoningEffort
+}
+
+// SetPermission replaces the permission evaluator used for subsequent tool
+// calls. It is safe to call while a turn is running.
+func (a *Agent) SetPermission(p *permission.Evaluator) {
+	a.ensureInit()
+	a.cfgMu.Lock()
+	a.Permissions = p
+	a.cfgMu.Unlock()
+}
+
+// SetProvider replaces the model provider used for subsequent requests. A
+// running turn finishes with its current provider.
+func (a *Agent) SetProvider(p provider.Provider) {
+	a.ensureInit()
+	a.cfgMu.Lock()
+	a.Provider = p
+	a.cfgMu.Unlock()
+}
+
+// IsRunning reports whether a turn is currently executing.
+func (a *Agent) IsRunning() bool { return a.InTurn() }
+
+// InTurn reports whether a turn is currently executing.
+func (a *Agent) InTurn() bool {
+	a.ensureInit()
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.inTurn
+}
+
+// cloneMessages returns a deep-enough copy of history for callers that only
+// read message fields. ToolCalls, Parts and reasoning bytes are copied so a
+// concurrent append cannot mutate the returned slice's backing data.
+func cloneMessages(in []provider.Message) []provider.Message {
+	out := make([]provider.Message, len(in))
+	copy(out, in)
+	for i := range out {
+		if in[i].Parts != nil {
+			out[i].Parts = append([]provider.ContentPart(nil), in[i].Parts...)
+		}
+		if in[i].ToolCalls != nil {
+			out[i].ToolCalls = append([]provider.ToolCall(nil), in[i].ToolCalls...)
+		}
+	}
+	return out
+}
+
+// configSnapshot returns a copy of the current configuration. The maps inside
+// are shared read-only with the original.
+func (a *Agent) configSnapshot() config.Config {
+	a.ensureInit()
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	if a.Config == nil {
+		return config.Config{}
+	}
+	return *a.Config
+}
+
+func (a *Agent) provider() provider.Provider {
+	a.ensureInit()
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.Provider
+}
+
+func (a *Agent) permissions() *permission.Evaluator {
+	a.ensureInit()
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.Permissions
 }
 
 // SwitchSession makes sess the active session. It replaces the in-memory
@@ -309,21 +409,29 @@ func (a *Agent) SwitchSession(sess *session.Session) {
 	a.ensureInit()
 
 	a.clearSteersLocked()
-	a.resetContextTracking()
 	a.Session = sess
+
 	if sess == nil {
+		a.stateMu.Lock()
 		a.history = nil
 		a.totalUsage = provider.Usage{}
 		a.totalCost = 0
 		a.turn = 0
 		a.firstUserSent = false
+		a.resetContextTrackingLocked()
+		a.stateMu.Unlock()
 		return
 	}
 
-	a.history = sess.ReplayMessages()
-	a.totalUsage, a.totalCost = sess.TotalUsage()
-	a.turn = countUserMessages(a.history)
+	history := sess.ReplayMessages()
+	totalUsage, totalCost := sess.TotalUsage()
+	a.stateMu.Lock()
+	a.history = history
+	a.totalUsage, a.totalCost = totalUsage, totalCost
+	a.turn = countUserMessages(history)
 	a.firstUserSent = a.turn > 0
+	a.resetContextTrackingLocked()
+	a.stateMu.Unlock()
 }
 
 // Steer queues a mid-turn steering message for the active turn and immediately
@@ -404,7 +512,8 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if a.Provider == nil {
+	providerImpl := a.provider()
+	if providerImpl == nil {
 		err := errors.New("agent: no provider configured")
 		a.emit(Event{Type: EventError, Message: err.Error()})
 		return nil, err
@@ -413,24 +522,33 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 		return nil, err
 	}
 
+	// Drop steers that were queued while no turn was running; they must never
+	// leak into this or a later turn.
+	a.clearSteersLocked()
+
+	cfg := a.configSnapshot()
+
 	// Validate image attachments against the model's static capabilities.
 	if hasImageParts(attachments) {
-		caps := a.Provider.ModelInfo(a.Config.Model)
+		caps := providerImpl.ModelInfo(cfg.Model)
 		if !caps.SupportsVision {
-			err := fmt.Errorf("agent: model %q does not support image attachments (vision is disabled for this model)", a.Config.Model)
+			err := fmt.Errorf("agent: model %q does not support image attachments (vision is disabled for this model)", cfg.Model)
 			a.emit(Event{Type: EventError, Message: err.Error()})
 			return nil, err
 		}
 	}
 
+	a.stateMu.Lock()
 	firstTurn := !a.firstUserSent
 	a.turn++
 	turn := a.turn
 	startUsage := a.totalUsage
 	startCost := a.totalCost
+	a.firstUserSent = true
+	a.inTurn = true
+	a.stateMu.Unlock()
 
 	text := composeUserMessage(a, userInput, attachments, firstTurn)
-	a.firstUserSent = true
 	userMsg := provider.Message{Role: provider.RoleUser, Content: text}
 	if len(attachments) > 0 {
 		parts := make([]provider.ContentPart, 0, len(attachments)+1)
@@ -445,18 +563,19 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 	}
 
 	res := &TurnResult{Turn: turn, StopReason: StopComplete}
-	a.inTurn = true
 	a.emit(Event{Type: EventTurnStart, Turn: turn, Message: "turn started"})
 
-	maxSteps := a.Config.MaxSteps
+	maxSteps := cfg.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = config.DefaultMaxSteps
 	}
-	if a.Permissions != nil && a.Permissions.Mode() == permission.ModeYolo && (a.Config.MaxSteps <= 0 || a.Config.MaxSteps == config.DefaultMaxSteps) {
+	if perms := a.permissions(); perms != nil && perms.Mode() == permission.ModeYolo && (cfg.MaxSteps <= 0 || cfg.MaxSteps == config.DefaultMaxSteps) {
 		maxSteps = 1000
 	}
 	steps := 0
 	compacted := false
+	lastAutoCompactTokens := 0
+	autoCompactDisabled := false
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -469,6 +588,13 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 		}
 		steps++
 
+		// A steer that arrived while compaction ran or before the step cancel
+		// hook was installed must be incorporated before building the request.
+		if a.drainSteers(turn, steps) && ctx.Err() != nil {
+			res.Compacted = compacted
+			return a.finishTurn(res, turn, startUsage, startCost, StopCancelled, ctx.Err())
+		}
+
 		req := a.buildRequest()
 		a.cacheDebug(req, steps)
 
@@ -480,8 +606,9 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 			stepCancel()
 			// If Steer() interrupted the stream while the parent turn context
 			// is still alive, preserve any partial text, inject the steering
-			// message, and immediately pivot to the next step.
-			if ctx.Err() == nil && a.PendingSteers() > 0 {
+			// message, and immediately pivot to the next step. A genuine
+			// provider error with a steer pending must not be swallowed.
+			if ctx.Err() == nil && stepCtx.Err() != nil && a.PendingSteers() > 0 && errors.Is(err, context.Canceled) {
 				if sr != nil && (sr.Text != "" || sr.Reasoning != "") {
 					partial := provider.Message{
 						Role:             provider.RoleAssistant,
@@ -503,6 +630,10 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 					continue
 				}
 			}
+			if ctx.Err() != nil {
+				res.Compacted = compacted
+				return a.finishTurn(res, turn, startUsage, startCost, StopCancelled, ctx.Err())
+			}
 			res.Compacted = compacted || errors.Is(err, provider.ErrContextTooLong)
 			return a.finishTurn(res, turn, startUsage, startCost, StopError, err)
 		}
@@ -513,10 +644,12 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 		res.textDuration += sr.TextDuration
 		res.textTokens += sr.TextTokens
 		if sr.Usage.TotalTokens > 0 || sr.Usage.PromptTokens > 0 || sr.Usage.CompletionTokens > 0 {
+			a.stateMu.Lock()
 			a.lastPromptTokens = sr.Usage.PromptTokens
 			a.lastCompletionTokens = sr.Usage.CompletionTokens
 			a.lastReasoningTokens = sr.Usage.ReasoningTokens
 			a.pendingContextChars = 0
+			a.stateMu.Unlock()
 		}
 
 		assistant := provider.Message{
@@ -538,7 +671,10 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 
 		// Budget is checked before tools run. Any pending calls get explicit
 		// "not executed" tool results so the transcript stays valid.
-		if a.Config.MaxCostUSD > 0 && a.totalCost >= a.Config.MaxCostUSD {
+		a.stateMu.RLock()
+		currentCost := a.totalCost
+		a.stateMu.RUnlock()
+		if cfg.MaxCostUSD > 0 && currentCost >= cfg.MaxCostUSD {
 			a.setStepCancel(nil)
 			stepCancel()
 			a.appendSkippedToolResults(turn, steps, sr.ToolCalls, "cost budget exceeded")
@@ -551,7 +687,10 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 			stepCancel()
 			// A steer that arrived while the final answer streamed in keeps
 			// the turn going so the model can respond to it immediately.
-			budgetExceeded := a.Config.MaxCostUSD > 0 && a.totalCost >= a.Config.MaxCostUSD
+			a.stateMu.RLock()
+			currentCost = a.totalCost
+			a.stateMu.RUnlock()
+			budgetExceeded := cfg.MaxCostUSD > 0 && currentCost >= cfg.MaxCostUSD
 			if a.drainSteers(turn, steps) && steps < maxSteps && ctx.Err() == nil && !budgetExceeded {
 				continue
 			}
@@ -578,12 +717,33 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 		a.drainSteers(turn, steps)
 
 		// Auto compaction is checked after the tool batch, before the next
-		// model request.
-		if a.shouldAutoCompact() {
+		// model request. Remember how much it reduced so a turn whose context
+		// cannot shrink further does not compact on every single step.
+		if !autoCompactDisabled && a.shouldAutoCompact() {
+			tokensBefore := a.ContextTokens()
+			if lastAutoCompactTokens > 0 {
+				window := a.contextWindow()
+				margin := window / 50
+				if margin < 1000 {
+					margin = 1000
+				}
+				if tokensBefore < lastAutoCompactTokens+margin {
+					// The previous compaction already reduced this turn as far
+					// as it can; wait until the context grows meaningfully.
+					continue
+				}
+			}
 			if _, cerr := a.compactInternal(ctx, "automatic compaction: context threshold reached", "auto"); cerr != nil {
 				a.emit(Event{Type: EventError, Turn: turn, Step: steps, Message: "auto compaction failed: " + cerr.Error()})
 			} else {
 				compacted = true
+				tokensAfter := a.ContextTokens()
+				lastAutoCompactTokens = tokensAfter
+				if tokensBefore <= 0 || tokensAfter >= tokensBefore || float64(tokensAfter) > float64(tokensBefore)*0.95 {
+					// Compaction could not meaningfully shrink this turn.
+					// Retrying every step would only burn summarizer calls.
+					autoCompactDisabled = true
+				}
 			}
 		}
 	}
@@ -592,13 +752,21 @@ func (a *Agent) RunTurn(ctx context.Context, userInput string, attachments []pro
 // finishTurn records the stop reason and emits turn_end (and an error event
 // when err is non-nil).
 func (a *Agent) finishTurn(res *TurnResult, turn int, startUsage provider.Usage, startCost float64, reason StopReason, err error) (*TurnResult, error) {
+	a.stateMu.Lock()
 	a.inTurn = false
+	totalUsage, totalCost := a.totalUsage, a.totalCost
+	a.stateMu.Unlock()
+	// Any steer that was not drained belongs to no active step; dropping it
+	// here guarantees it can never leak into the next turn.
+	a.clearSteersLocked()
+	a.setStepCancel(nil)
+
 	res.StopReason = reason
-	res.Usage = usageDiff(a.totalUsage, startUsage)
-	res.CostUSD = a.totalCost - startCost
-	res.TotalUsage = a.totalUsage
-	res.TotalCostUSD = a.totalCost
-	res.CacheHitRate = cacheHitRate(a.totalUsage)
+	res.Usage = usageDiff(totalUsage, startUsage)
+	res.CostUSD = totalCost - startCost
+	res.TotalUsage = totalUsage
+	res.TotalCostUSD = totalCost
+	res.CacheHitRate = cacheHitRate(totalUsage)
 	res.ContextTokens = a.ContextTokens()
 	res.DurationMs = durationMillis(res.streamDuration)
 	if res.DurationMs == 0 && (res.Usage.TotalTokens > 0 || res.Usage.PromptTokens > 0 || res.Usage.CompletionTokens > 0) {
@@ -611,18 +779,21 @@ func (a *Agent) finishTurn(res *TurnResult, turn int, startUsage provider.Usage,
 	}
 	usage := res.Usage
 	a.emit(Event{
-		Type:         EventTurnEnd,
-		Turn:         turn,
-		Reason:       string(reason),
-		Usage:        &usage,
+		Type:          EventTurnEnd,
+		Turn:          turn,
+		Reason:        string(reason),
+		Usage:         &usage,
 		CostUSD:       res.CostUSD,
 		TotalCostUSD:  res.TotalCostUSD,
 		CacheHitRate:  res.CacheHitRate,
 		ContextTokens: res.ContextTokens,
 		DurationMs:    res.DurationMs,
-		TokensPerSec: res.TokensPerSec,
-		Message:      res.Text,
+		TokensPerSec:  res.TokensPerSec,
+		Message:       res.Text,
 	})
+	// Event handlers may attempt to steer in response to turn_end; there is no
+	// active turn left to receive such a message.
+	a.clearSteersLocked()
 	if err != nil {
 		return res, err
 	}
@@ -724,7 +895,11 @@ func (a *Agent) streamWithRetry(ctx context.Context, req provider.ChatRequest, t
 // streamOnce performs one provider stream and emits live deltas and usage.
 func (a *Agent) streamOnce(ctx context.Context, req provider.ChatRequest, turn, step int) (*streamResult, error) {
 	start := time.Now()
-	ch, err := a.Provider.Stream(ctx, req)
+	prov := a.provider()
+	if prov == nil {
+		return nil, errors.New("agent: no provider configured")
+	}
+	ch, err := prov.Stream(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -756,6 +931,12 @@ func (a *Agent) streamOnce(ctx context.Context, req provider.ChatRequest, turn, 
 			sr.Text += ev.Text
 			a.emit(Event{Type: EventTextDelta, Turn: turn, Step: step, Text: ev.Text})
 		case provider.EventToolCallDelta:
+			// Defensive bound: a buggy or hostile provider must never be able
+			// to make us allocate an unbounded call slice or panic on a
+			// negative index.
+			if ev.ToolCallIndex < 0 || ev.ToolCallIndex >= maxToolCallIndex {
+				continue
+			}
 			for len(calls) <= ev.ToolCallIndex {
 				calls = append(calls, &provider.ToolCall{Type: "function"})
 			}
@@ -800,14 +981,19 @@ func (a *Agent) streamOnce(ctx context.Context, req provider.ChatRequest, turn, 
 
 // buildRequest constructs the deterministic chat request.
 func (a *Agent) buildRequest() provider.ChatRequest {
-	messages := make([]provider.Message, 0, len(a.history)+1)
+	a.stateMu.RLock()
+	history := cloneMessages(a.history)
+	a.stateMu.RUnlock()
+
+	cfg := a.configSnapshot()
+	messages := make([]provider.Message, 0, len(history)+1)
 	messages = append(messages, provider.Message{Role: provider.RoleSystem, Content: a.systemPrompt()})
-	messages = append(messages, provider.PrepareMessagesForRequest(a.history)...)
+	messages = append(messages, provider.PrepareMessagesForRequest(history)...)
 	return provider.ChatRequest{
-		Model:           a.Config.Model,
+		Model:           cfg.Model,
 		Messages:        messages,
 		Tools:           a.Registry.ToolDefs(),
-		ReasoningEffort: a.Config.ReasoningEffort,
+		ReasoningEffort: cfg.ReasoningEffort,
 		Stream:          true,
 	}
 }
@@ -825,26 +1011,32 @@ func (a *Agent) systemPrompt() string {
 		return text
 	}
 
+	// Resolve the model before taking promptMu so lock ordering stays
+	// cfgMu -> promptMu everywhere and can never invert.
+	text = a.buildDefaultPrompt()
 	a.promptMu.Lock()
-	defer a.promptMu.Unlock()
 	if !a.promptReady {
-		a.promptText = a.buildDefaultPrompt()
+		a.promptText = text
 		a.promptReady = true
 	}
-	return a.promptText
+	text = a.promptText
+	a.promptMu.Unlock()
+	return text
 }
 
 // buildDefaultPrompt is the uncached form of the default system prompt.
 func (a *Agent) buildDefaultPrompt() string {
+	a.cfgMu.RLock()
 	model := ""
 	if a.Config != nil {
 		model = a.Config.Model
 	}
+	a.cfgMu.RUnlock()
 	return effectiveDefaultSystemPrompt(model)
 }
 
 // refreshDefaultPrompt recomputes the cached default system prompt for the
-// current model. Callers must hold runMu (or own the agent exclusively).
+// current model.
 func (a *Agent) refreshDefaultPrompt() {
 	text := a.buildDefaultPrompt()
 	a.promptMu.Lock()
@@ -855,12 +1047,14 @@ func (a *Agent) refreshDefaultPrompt() {
 
 // cacheDebug computes prefix hashes and warns about unexpected divergence.
 func (a *Agent) cacheDebug(req provider.ChatRequest, step int) {
-	if !a.Config.DebugCache {
+	cfg := a.configSnapshot()
+	if !cfg.DebugCache {
 		return
 	}
 	prefix, _ := provider.PrefixHash(req)
 	sysTools, _ := provider.SystemToolsHash(req)
 
+	a.stateMu.Lock()
 	warning := ""
 	if a.lastSystemToolsHash != "" && sysTools != a.lastSystemToolsHash {
 		warning = "system prompt or tool definitions changed unexpectedly; cache prefix was invalidated"
@@ -870,54 +1064,63 @@ func (a *Agent) cacheDebug(req provider.ChatRequest, step int) {
 			warning = "request prefix diverged from the previous step"
 		}
 	}
+	a.lastPrefixHash = prefix
+	a.lastSystemToolsHash = sysTools
+	a.lastReqMessages = append([]provider.Message(nil), req.Messages...)
+	turn := a.turn
+	hitRate := cacheHitRate(a.totalUsage)
+	a.stateMu.Unlock()
+
 	a.emit(Event{
 		Type:            EventCacheDebug,
-		Turn:            a.turn,
+		Turn:            turn,
 		Step:            step,
 		PrefixHash:      prefix,
 		SystemToolsHash: sysTools,
-		CacheHitRate:    cacheHitRate(a.totalUsage),
+		CacheHitRate:    hitRate,
 		Message:         warning,
 	})
 	if warning != "" {
 		a.emit(Event{
 			Type:    EventError,
-			Turn:    a.turn,
+			Turn:    turn,
 			Step:    step,
 			Reason:  "cache_prefix_diverged",
 			Message: "cache warning: " + warning,
 		})
 	}
-	a.lastPrefixHash = prefix
-	a.lastSystemToolsHash = sysTools
-	a.lastReqMessages = append([]provider.Message(nil), req.Messages...)
 }
 
 // recordUsage accumulates accounting and emits a live usage event.
 func (a *Agent) recordUsage(req provider.ChatRequest, u provider.Usage, turn, step int, elapsed time.Duration, speed float64) {
 	cost := a.costForUsage(u, time.Now())
-	a.addUsage(u, cost)
+	a.stateMu.Lock()
+	a.totalUsage = addUsage(a.totalUsage, u)
+	a.totalCost += cost
 	a.lastPromptTokens = u.PromptTokens
 	a.lastCompletionTokens = u.CompletionTokens
 	a.lastReasoningTokens = u.ReasoningTokens
 	a.pendingContextChars = 0
+	totalCost := a.totalCost
+	totalUsage := a.totalUsage
+	a.stateMu.Unlock()
 
 	prefix, _ := provider.PrefixHash(req)
-	if a.Session != nil {
-		_ = a.Session.AppendUsageWithDuration(u, cost, prefix, elapsed)
+	if sess := a.Session; sess != nil {
+		_ = sess.AppendUsageWithDuration(u, cost, prefix, elapsed)
 	}
 	usage := u
 	a.emit(Event{
-		Type:         EventUsage,
-		Turn:         turn,
-		Step:         step,
-		Usage:        &usage,
+		Type:          EventUsage,
+		Turn:          turn,
+		Step:          step,
+		Usage:         &usage,
 		CostUSD:       cost,
-		TotalCostUSD:  a.totalCost,
-		CacheHitRate:  cacheHitRate(a.totalUsage),
+		TotalCostUSD:  totalCost,
+		CacheHitRate:  cacheHitRate(totalUsage),
 		ContextTokens: a.ContextTokens(),
 		DurationMs:    durationMillis(elapsed),
-		TokensPerSec: speed,
+		TokensPerSec:  speed,
 	})
 }
 
@@ -951,9 +1154,28 @@ type toolOutcome struct {
 // runToolBatch evaluates permissions and hooks, executes tools in deterministic
 // order, and appends every tool result to the transcript.
 func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provider.ToolCall) {
+	cfg := a.configSnapshot()
+	perms := a.permissions()
+	onApprove := a.OnApprove
+	hooks := a.Hooks
 	prepared := make([]preparedCall, len(calls))
 	for i, call := range calls {
 		prepared[i].call = call
+		// A steer or cancellation that arrived while an earlier approval was
+		// pending must never produce ghost approval prompts for the rest of
+		// the batch.
+		if ctx.Err() != nil || a.PendingSteers() > 0 {
+			reason := "skipped: cancelled"
+			if a.PendingSteers() > 0 {
+				reason = "skipped: interrupted by user steer"
+			}
+			for k := i; k < len(prepared); k++ {
+				prepared[k].ready = false
+				prepared[k].blocked = tools.Result{Output: reason, IsError: true}
+			}
+			break
+		}
+
 		tool, ok := a.Registry.Get(call.Function.Name)
 		if !ok {
 			prepared[i].blocked = tools.Result{
@@ -966,10 +1188,10 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 
 		args := json.RawMessage(call.Function.Arguments)
 		path := extractPath(args)
-		command := extractCommand(args)
-		decision := a.Permissions.Check(permission.CheckRequest{
+		command, isReadOnly := toolPermissionArgs(call.Function.Name, args, tool.IsReadOnly())
+		decision := perms.Check(permission.CheckRequest{
 			ToolName:   call.Function.Name,
-			IsReadOnly: tool.IsReadOnly(),
+			IsReadOnly: isReadOnly,
 			IsWeb:      tool.IsWeb(),
 			Path:       path,
 			Command:    command,
@@ -984,12 +1206,25 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 			}
 			continue
 		case decision.IsAsk():
-			if a.OnApprove == nil {
+			if onApprove == nil {
 				prepared[i].blocked = tools.Result{
 					Output:  "permission required but no interactive approver is available: " + decision.Reason,
 					IsError: true,
 				}
 				continue
+			}
+			// Re-check immediately before prompting: the previous approval
+			// may have taken long enough for a steer to arrive.
+			if ctx.Err() != nil || a.PendingSteers() > 0 {
+				reason := "skipped: cancelled"
+				if a.PendingSteers() > 0 {
+					reason = "skipped: interrupted by user steer"
+				}
+				for k := i; k < len(prepared); k++ {
+					prepared[k].ready = false
+					prepared[k].blocked = tools.Result{Output: reason, IsError: true}
+				}
+				break
 			}
 			approval := ApprovalRequest{
 				ToolName:  call.Function.Name,
@@ -998,15 +1233,15 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 				Path:      path,
 				Command:   command,
 				IsWeb:     tool.IsWeb(),
-				ReadOnly:  tool.IsReadOnly(),
+				ReadOnly:  isReadOnly,
 				SessionID: a.sessionID(),
 				Turn:      turn,
 				Step:      step,
 			}
-			if !tool.IsReadOnly() {
+			if !isReadOnly {
 				approval.Diff = a.diffPreview(call.Function.Name, args)
 			}
-			allowed, err := a.OnApprove(ctx, approval)
+			allowed, err := onApprove(ctx, approval)
 			if err != nil {
 				prepared[i].blocked = tools.Result{
 					Output:  "approval failed: " + err.Error(),
@@ -1023,8 +1258,8 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 			}
 		}
 
-		if a.Hooks != nil {
-			hr, err := a.Hooks.RunBeforeTool(ctx, call.Function.Name, args)
+		if hooks != nil {
+			hr, err := hooks.RunBeforeTool(ctx, call.Function.Name, args)
 			if err != nil || !hr.Allow {
 				msg := strings.TrimSpace(hr.Message)
 				if msg == "" && err != nil {
@@ -1056,7 +1291,7 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 
 	env := tools.ExecEnv{
 		WorkDir:      a.WorkDir,
-		Shell:        a.Config.Shell,
+		Shell:        cfg.Shell,
 		OutputCap:    a.OutputCap,
 		AskUser:      a.OnAskUser,
 		OnTodoUpdate: func(items []tools.TodoItem) {},
@@ -1071,7 +1306,7 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 			i++
 			continue
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || a.PendingSteers() > 0 {
 			reason := "skipped: cancelled"
 			if a.PendingSteers() > 0 {
 				reason = "skipped: interrupted by user steer"
@@ -1107,7 +1342,10 @@ func (a *Agent) runToolBatch(ctx context.Context, turn, step int, calls []provid
 		i++
 	}
 
-	if snap != nil {
+	// A turn that only ran bash/todo/task calls may never have recorded a
+	// file. Committing an empty checkpoint would make /undo pop it and leave
+	// the previous real edit untouched, so skip empty snapshots entirely.
+	if snap != nil && len(snap.Records) > 0 {
 		if err := a.Checkpoints.CommitTurn(snap); err != nil {
 			a.emit(Event{Type: EventError, Turn: turn, Step: step, Message: "checkpoint commit failed: " + err.Error()})
 		}
@@ -1214,12 +1452,14 @@ func (a *Agent) appendSkippedToolResults(turn, step int, calls []provider.ToolCa
 
 // appendMessage appends to the in-memory history and persists it.
 func (a *Agent) appendMessage(msg provider.Message, external bool) error {
+	a.stateMu.Lock()
 	a.history = append(a.history, msg)
 	if a.lastPromptTokens > 0 && (msg.Role == provider.RoleUser || msg.Role == provider.RoleTool) {
 		a.pendingContextChars += messageChars(msg)
 	}
-	if a.Session != nil {
-		if err := a.Session.AppendMessageExternal(msg, external); err != nil {
+	a.stateMu.Unlock()
+	if sess := a.Session; sess != nil {
+		if err := sess.AppendMessageExternal(msg, external); err != nil {
 			return fmt.Errorf("agent: persist message: %w", err)
 		}
 	}
@@ -1298,6 +1538,7 @@ func (a *Agent) emit(ev Event) {
 }
 
 func (a *Agent) costForUsage(u provider.Usage, now time.Time) float64 {
+	cfg := a.configSnapshot()
 	miss := u.PromptCacheMissTokens
 	if miss == 0 {
 		miss = u.PromptTokens - u.PromptCacheHitTokens
@@ -1305,12 +1546,17 @@ func (a *Agent) costForUsage(u provider.Usage, now time.Time) float64 {
 			miss = 0
 		}
 	}
-	return a.Config.EstimateCost(a.Config.Model, u.PromptCacheHitTokens, miss, u.CompletionTokens, now)
+	if cfg.Pricing == nil {
+		return 0
+	}
+	return cfg.EstimateCost(cfg.Model, u.PromptCacheHitTokens, miss, u.CompletionTokens, now)
 }
 
 func (a *Agent) addUsage(u provider.Usage, cost float64) {
+	a.stateMu.Lock()
 	a.totalUsage = addUsage(a.totalUsage, u)
 	a.totalCost += cost
+	a.stateMu.Unlock()
 }
 
 func addUsage(a, b provider.Usage) provider.Usage {
@@ -1347,6 +1593,12 @@ func cacheHitRate(u provider.Usage) float64 {
 }
 
 func (a *Agent) resetContextTracking() {
+	a.stateMu.Lock()
+	a.resetContextTrackingLocked()
+	a.stateMu.Unlock()
+}
+
+func (a *Agent) resetContextTrackingLocked() {
 	a.lastPromptTokens = 0
 	a.lastCompletionTokens = 0
 	a.lastReasoningTokens = 0
@@ -1354,19 +1606,31 @@ func (a *Agent) resetContextTracking() {
 	a.inTurn = false
 }
 
-func (a *Agent) shouldAutoCompact() bool {
-	if a.Provider == nil {
-		return false
+func (a *Agent) contextWindow() int {
+	cfg := a.configSnapshot()
+	prov := a.provider()
+	window := 0
+	if prov != nil {
+		if caps := prov.ModelInfo(cfg.Model); caps.ContextWindow > 0 {
+			window = caps.ContextWindow
+		}
 	}
-	threshold := a.Config.AutoCompactThreshold
-	if threshold <= 0 {
-		threshold = config.DefaultAutoCompactThreshold
-	}
-	caps := a.Provider.ModelInfo(a.Config.Model)
-	window := caps.ContextWindow
 	if window <= 0 {
 		window = provider.DefaultContextWindow
 	}
+	return window
+}
+
+func (a *Agent) shouldAutoCompact() bool {
+	if a.provider() == nil {
+		return false
+	}
+	cfg := a.configSnapshot()
+	threshold := cfg.AutoCompactThreshold
+	if threshold <= 0 {
+		threshold = config.DefaultAutoCompactThreshold
+	}
+	window := a.contextWindow()
 	tokens := a.ContextTokens()
 	if estimated := a.estimateTokens(); estimated > tokens {
 		tokens = estimated
@@ -1380,7 +1644,10 @@ func (a *Agent) shouldAutoCompact() bool {
 // user/tool message deltas. Sub-agent token usage is never included here
 // because each sub-agent has its own independent context window.
 func (a *Agent) ContextTokens() int {
-	if a.lastPromptTokens > 0 {
+	a.ensureInit()
+	a.stateMu.RLock()
+	lastPrompt := a.lastPromptTokens
+	if lastPrompt > 0 {
 		retained := a.lastCompletionTokens
 		if !a.inTurn && a.lastReasoningTokens > 0 {
 			retained -= a.lastReasoningTokens
@@ -1388,14 +1655,26 @@ func (a *Agent) ContextTokens() int {
 				retained = 0
 			}
 		}
-		return a.lastPromptTokens + retained + a.pendingContextChars/4
+		pending := a.pendingContextChars
+		a.stateMu.RUnlock()
+		return lastPrompt + retained + pending/4
 	}
-	return a.estimateTokens()
+	history := cloneMessages(a.history)
+	a.stateMu.RUnlock()
+	return a.estimateTokensFor(history)
 }
 
 func (a *Agent) estimateTokens() int {
+	a.ensureInit()
+	a.stateMu.RLock()
+	history := cloneMessages(a.history)
+	a.stateMu.RUnlock()
+	return a.estimateTokensFor(history)
+}
+
+func (a *Agent) estimateTokensFor(history []provider.Message) int {
 	chars := len(a.systemPrompt())
-	for _, msg := range provider.PrepareMessagesForRequest(a.history) {
+	for _, msg := range provider.PrepareMessagesForRequest(history) {
 		chars += messageChars(msg)
 	}
 	for _, def := range a.Registry.ToolDefs() {
@@ -1448,6 +1727,8 @@ type genericToolArgs struct {
 	Path     string `json:"path"`
 	FilePath string `json:"file_path"`
 	Command  string `json:"command"`
+	Action   string `json:"action"`
+	JobID    string `json:"job_id"`
 }
 
 func parseGenericArgs(raw json.RawMessage) genericToolArgs {
@@ -1468,6 +1749,27 @@ func extractPath(raw json.RawMessage) string {
 
 func extractCommand(raw json.RawMessage) string {
 	return parseGenericArgs(raw).Command
+}
+
+// toolPermissionArgs returns the command and read-only status used for the
+// permission check. For bash the action matters: a kill (or unknown action)
+// must never inherit the read-only status of an unrelated command string
+// carried in the same arguments object.
+func toolPermissionArgs(toolName string, raw json.RawMessage, baseReadOnly bool) (string, bool) {
+	args := parseGenericArgs(raw)
+	if toolName != tools.ToolBash {
+		return args.Command, baseReadOnly
+	}
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "", "run":
+		return args.Command, permission.IsReadOnlyBashCommand(args.Command)
+	case "poll":
+		return "", true
+	default:
+		// kill and anything unknown are mutating, and their embedded command
+		// (if any) must not be mistaken for a read-only inspection.
+		return "", false
+	}
 }
 
 func (a *Agent) absPath(path string) string {

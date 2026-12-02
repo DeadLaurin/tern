@@ -44,7 +44,9 @@ func openLatestSessionCheckpoints(workDir string) (*session.Session, *checkpoint
 	if err != nil {
 		return nil, nil, err
 	}
-	sess, err := store.Latest(workDir)
+	// Never fall back to a session from a different directory: undo is
+	// destructive and must only touch the current workspace.
+	sess, err := store.LatestForWorkDir(workDir)
 	if err != nil {
 		return nil, nil, err
 	}

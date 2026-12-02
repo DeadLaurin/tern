@@ -13,12 +13,15 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // Default values for Config fields.
@@ -230,7 +233,18 @@ func Load(opts LoadOptions) (*Config, error) {
 	globalPath := filepath.Join(configDir, "config.toml")
 	projectPath := filepath.Join(workDir, ".tern", "config.toml")
 	globalRaw := readRawConfig(globalPath)
-	projectRaw := readRawConfig(projectPath)
+
+	// Project configuration can execute code, change network endpoints, and
+	// weaken security settings. It is therefore only honoured for workspaces the
+	// user has explicitly trusted, and only while its manifest is unchanged.
+	trustedWorkspace, trustErr := isWorkspaceTrustedIn(configDir, workDir)
+	if trustErr != nil {
+		trustedWorkspace = false
+	}
+	projectRaw := rawConfig{}
+	if trustedWorkspace {
+		projectRaw = readProjectRawConfig(workDir, projectPath)
+	}
 	if globalRaw.Provider != nil {
 		providerPrecedence = 1
 	}
@@ -247,7 +261,11 @@ func Load(opts LoadOptions) (*Config, error) {
 	if err := decodeInto(cfg, globalPath); err != nil {
 		return nil, err
 	}
-	if err := decodeInto(cfg, projectPath); err != nil {
+	if trustedWorkspace {
+		if err := decodeProjectInto(cfg, projectPath, false); err != nil {
+			return nil, err
+		}
+	} else if err := decodeProjectInto(cfg, projectPath, true); err != nil {
 		return nil, err
 	}
 
@@ -274,7 +292,7 @@ func Load(opts LoadOptions) (*Config, error) {
 		cfg.Provider = InferProviderFromBaseURL(cfg.BaseURL)
 	}
 	if preset, ok := LookupProvider(cfg.Provider); ok {
-		if baseURLPrecedence < providerPrecedence || cfg.BaseURL == DefaultBaseURL {
+		if baseURLPrecedence == 0 || baseURLPrecedence < providerPrecedence {
 			cfg.BaseURL = preset.BaseURL
 		}
 		if cfg.Model == DefaultModel && preset.Name != "deepseek" {
@@ -282,9 +300,26 @@ func Load(opts LoadOptions) (*Config, error) {
 		}
 	}
 
-	key, err := LoadAPIKeyForProvider(configDir, cfg.Provider)
-	if err != nil {
-		return nil, err
+	// Never attach a provider's environment/stored credentials to a custom or
+	// look-alike host. Presets own their keys; a base URL that does not match the
+	// preset's canonical host must not receive them.
+	key := ""
+	if preset, ok := LookupProvider(cfg.Provider); ok {
+		if BaseURLMatchesPreset(preset.Name, cfg.BaseURL) {
+			loadedKey, loadErr := LoadAPIKeyForProvider(configDir, cfg.Provider)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			key = loadedKey
+		}
+	} else {
+		// Custom providers may still use the explicit generic key
+		// (TERN_API_KEY) or a credentials entry stored under their own name.
+		loadedKey, loadErr := LoadAPIKeyForProvider(configDir, cfg.Provider)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		key = loadedKey
 	}
 	cfg.APIKey = key
 
@@ -313,17 +348,102 @@ func readRawConfig(path string) rawConfig {
 	return raw
 }
 
+// readProjectRawConfig is readRawConfig for an (already trusted) workspace
+// project config. It refuses escaping symlinks and non-regular files so a
+// changed symlink cannot influence precedence.
+func readProjectRawConfig(workDir, path string) rawConfig {
+	var raw rawConfig
+	data, _, err := safepath.ReadWorkspaceFileCapped(workDir, path, 256*1024, false, false)
+	if err != nil {
+		return raw
+	}
+	_, _ = toml.Decode(string(data), &raw)
+	return raw
+}
+
 // decodeInto decodes a TOML file into cfg, leaving fields absent from the file
 // untouched. A missing file is not an error.
 func decodeInto(cfg *Config, path string) error {
-	if _, err := os.Stat(path); err != nil {
+	data, err := os.ReadFile(path)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("config: stat %s: %w", path, err)
+		return fmt.Errorf("config: read %s: %w", path, err)
 	}
-	if _, err := toml.DecodeFile(path, cfg); err != nil {
+	if _, err := toml.Decode(string(data), cfg); err != nil {
 		return fmt.Errorf("config: decode %s: %w", path, err)
+	}
+	return nil
+}
+
+// projectSafeConfig is the allowlist of non-sensitive fields an untrusted
+// project .tern/config.toml may set. Network, credential, execution, and
+// security fields are deliberately absent.
+type projectSafeConfig struct {
+	Model                *string  `toml:"model"`
+	ReasoningEffort      *string  `toml:"reasoning_effort"`
+	MaxSteps             *int     `toml:"max_steps"`
+	MaxAgents            *int     `toml:"max_agents"`
+	MaxAgentDepth        *int     `toml:"max_agent_depth"`
+	AutoCompactThreshold *float64 `toml:"auto_compact_threshold"`
+	DebugCache           *bool    `toml:"debug_cache"`
+}
+
+// decodeProjectInto reads a project config through the workspace-safe reader
+// (rejecting escaping symlinks, non-regular files, and oversized files) and
+// applies either the full config (trusted) or only the safe allowlist.
+func decodeProjectInto(cfg *Config, path string, restricted bool) error {
+	workDir := filepath.Dir(filepath.Dir(path))
+	data, _, err := safepath.ReadWorkspaceFileCapped(workDir, path, 256*1024, false, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if restricted && (errors.Is(err, safepath.ErrOutsideWorkspace) ||
+			errors.Is(err, safepath.ErrSymlinkEscape) ||
+			errors.Is(err, safepath.ErrNotRegularFile) ||
+			errors.Is(err, safepath.ErrFileTooLarge)) {
+			// Untrusted project config that is unsafe to read is ignored entirely.
+			return nil
+		}
+		if errors.Is(err, safepath.ErrOutsideWorkspace) || errors.Is(err, safepath.ErrSymlinkEscape) {
+			// Even for a trusted workspace, an escaping config symlink is ignored.
+			return nil
+		}
+		return fmt.Errorf("config: read %s: %w", path, err)
+	}
+	if !restricted {
+		if _, err := toml.Decode(string(data), cfg); err != nil {
+			return fmt.Errorf("config: decode %s: %w", path, err)
+		}
+		return nil
+	}
+
+	var safe projectSafeConfig
+	if _, err := toml.Decode(string(data), &safe); err != nil {
+		return fmt.Errorf("config: decode %s: %w", path, err)
+	}
+	if safe.Model != nil {
+		cfg.Model = *safe.Model
+	}
+	if safe.ReasoningEffort != nil {
+		cfg.ReasoningEffort = *safe.ReasoningEffort
+	}
+	if safe.MaxSteps != nil {
+		cfg.MaxSteps = *safe.MaxSteps
+	}
+	if safe.MaxAgents != nil {
+		cfg.MaxAgents = *safe.MaxAgents
+	}
+	if safe.MaxAgentDepth != nil {
+		cfg.MaxAgentDepth = *safe.MaxAgentDepth
+	}
+	if safe.AutoCompactThreshold != nil {
+		cfg.AutoCompactThreshold = *safe.AutoCompactThreshold
+	}
+	if safe.DebugCache != nil {
+		cfg.DebugCache = *safe.DebugCache
 	}
 	return nil
 }
@@ -555,6 +675,9 @@ func (c *Config) Validate() error {
 	if c.MaxSteps <= 0 {
 		return fmt.Errorf("config: max_steps must be greater than 0, got %d", c.MaxSteps)
 	}
+	if math.IsNaN(c.MaxCostUSD) || math.IsInf(c.MaxCostUSD, 0) {
+		return fmt.Errorf("config: max_cost_usd must be a finite number, got %v", c.MaxCostUSD)
+	}
 	if c.MaxCostUSD < 0 {
 		return fmt.Errorf("config: max_cost_usd must not be negative, got %g", c.MaxCostUSD)
 	}
@@ -563,6 +686,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxAgentDepth < 0 {
 		return fmt.Errorf("config: max_agent_depth must not be negative, got %d", c.MaxAgentDepth)
+	}
+	if math.IsNaN(c.AutoCompactThreshold) || math.IsInf(c.AutoCompactThreshold, 0) {
+		return fmt.Errorf("config: auto_compact_threshold must be a finite number, got %v", c.AutoCompactThreshold)
 	}
 	if c.AutoCompactThreshold <= 0 || c.AutoCompactThreshold > 1 {
 		return fmt.Errorf("config: auto_compact_threshold must be in (0, 1], got %g", c.AutoCompactThreshold)
@@ -582,6 +708,9 @@ func (c *Config) Validate() error {
 			"peak_cache_miss_per_m":     pricing.PeakCacheMissPerM,
 			"peak_output_per_m":         pricing.PeakOutputPerM,
 		} {
+			if math.IsNaN(value) || math.IsInf(value, 0) {
+				return fmt.Errorf("config: pricing.%s.%s must be a finite number, got %v", model, name, value)
+			}
 			if value < 0 {
 				return fmt.Errorf("config: pricing.%s.%s must not be negative, got %g", model, name, value)
 			}

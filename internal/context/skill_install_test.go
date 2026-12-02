@@ -31,8 +31,9 @@ func TestListSkillsAutoDetectsClaudeAndAgentsAndSymlinks(t *testing.T) {
 	writeSkill(filepath.Join(workDir, ".claude", "skills"), "shared", "from-claude")
 	writeSkill(filepath.Join(workDir, ".tern", "skills"), "tern-only", "from-tern")
 
-	// Symlinked skill folder inside .claude/skills (as created by `npx skills add`).
-	extTarget := t.TempDir()
+	// Symlinked skill folder inside .claude/skills whose target stays inside the
+	// workspace (safe). An escaping symlink is rejected by security tests.
+	extTarget := filepath.Join(workDir, "local-skill-target")
 	writeSkill(extTarget, "linked-skill", "via-symlink")
 	if err := os.Symlink(filepath.Join(extTarget, "linked-skill"), filepath.Join(workDir, ".claude", "skills", "linked-skill")); err != nil {
 		t.Skipf("symlink unsupported: %v", err)

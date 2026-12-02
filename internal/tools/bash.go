@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Shell execution defaults.
@@ -124,6 +125,33 @@ func newBoundedBuffer(max int) *boundedBuffer {
 	return &boundedBuffer{max: max}
 }
 
+// runeStartOffset returns the number of leading continuation bytes in p, so
+// slicing at that offset never starts in the middle of a UTF-8 rune.
+func runeStartOffset(p []byte) int {
+	i := 0
+	for i < len(p) && !utf8.RuneStart(p[i]) {
+		i++
+	}
+	return i
+}
+
+// trimIncompleteSuffix drops a trailing partial UTF-8 rune left by a split
+// write so the reported output is always valid text. Invalid bytes elsewhere
+// are preserved rather than silently deleting the whole buffer.
+func trimIncompleteSuffix(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	i := len(b) - 1
+	for i > 0 && !utf8.RuneStart(b[i]) {
+		i--
+	}
+	if !utf8.FullRune(b[i:]) {
+		return b[:i]
+	}
+	return b
+}
+
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -132,14 +160,27 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	if n >= b.max {
-		b.dropped += len(b.buf) + n - b.max
-		b.buf = append(b.buf[:0], p[n-b.max:]...)
+		start := n - b.max
+		start += runeStartOffset(p[start:])
+		if start > n {
+			start = n
+		}
+		b.dropped += len(b.buf) + start
+		b.buf = append(b.buf[:0], p[start:]...)
 		return n, nil
 	}
 	if len(b.buf)+n > b.max {
 		overflow := len(b.buf) + n - b.max
-		b.buf = append(b.buf[:0], b.buf[overflow:]...)
-		b.dropped += overflow
+		start := overflow + runeStartOffset(b.buf[overflow:])
+		b.dropped += start
+		b.buf = append(b.buf[:0], b.buf[start:]...)
+	}
+	if len(b.buf) == 0 {
+		// Do not let the new tail begin in the middle of a rune that was
+		// dropped with the old prefix.
+		skip := runeStartOffset(p)
+		b.dropped += skip
+		p = p[skip:]
 	}
 	b.buf = append(b.buf, p...)
 	return n, nil
@@ -148,7 +189,11 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 func (b *boundedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	s := string(b.buf)
+	buf := b.buf
+	if len(buf) > 0 {
+		buf = buf[runeStartOffset(buf):]
+	}
+	s := string(trimIncompleteSuffix(buf))
 	if b.dropped > 0 {
 		s = fmt.Sprintf("[... %d earlier chars dropped ...]\n%s", b.dropped, s)
 	}
@@ -520,18 +565,21 @@ func (t *BashTool) runForeground(ctx context.Context, env ExecEnv, args bashArgs
 	exitCode := 0
 	var statusMsg string
 	switch {
-	case runCtx.Err() != nil && ctx.Err() == nil:
-		// The timeout fired, not an outer cancellation.
+	case err == nil:
+		// The process exited 0. A context deadline may have fired at the same
+		// instant, but a clean exit wins: never misreport a successful command
+		// as timed out.
+	case ctx.Err() != nil:
+		statusMsg = "command cancelled"
+		exitCode = -1
+	case runCtx.Err() != nil:
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			statusMsg = fmt.Sprintf("command timed out after %ds", timeout)
 		} else {
 			statusMsg = "command cancelled"
 		}
 		exitCode = -1
-	case ctx.Err() != nil:
-		statusMsg = "command cancelled"
-		exitCode = -1
-	case err != nil:
+	default:
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
@@ -541,7 +589,10 @@ func (t *BashTool) runForeground(ctx context.Context, env ExecEnv, args bashArgs
 		}
 	}
 
-	out := output.String()
+	// Truncate the raw command output before appending the status footer so
+	// the footer is always intact (and never truncate the combined result a
+	// second time).
+	out := env.Truncate(output.String())
 	if statusMsg != "" {
 		out = strings.TrimRight(out, "\n")
 		if out != "" {
@@ -550,7 +601,7 @@ func (t *BashTool) runForeground(ctx context.Context, env ExecEnv, args bashArgs
 		out += "(" + statusMsg + ")"
 	}
 	return Result{
-		Output:  env.Truncate(out),
+		Output:  out,
 		IsError: statusMsg != "",
 		Metadata: map[string]any{
 			"exit_code":   exitCode,

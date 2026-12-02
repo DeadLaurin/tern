@@ -59,6 +59,9 @@ type ServerConfig struct {
 	// URL and Headers configure an HTTP server.
 	URL     string
 	Headers map[string]string
+	// HTTPClient optionally supplies the client used by the HTTP transport
+	// (e.g. an SSRF-safe client). Nil uses a default client.
+	HTTPClient *http.Client
 	// Timeout bounds each request. Zero means 30s.
 	Timeout time.Duration
 }
@@ -409,6 +412,11 @@ type stdioTransport struct {
 	callMu    sync.Mutex
 	closeOnce sync.Once
 	closeErr  error
+
+	// waitCh is closed by the single reaper goroutine after cmd.Wait returns,
+	// so every process is reaped exactly once and never left as a zombie.
+	waitCh  chan struct{}
+	waitErr error
 }
 
 func newStdioTransport(cfg ServerConfig) (transport, error) {
@@ -424,18 +432,28 @@ func newStdioTransport(cfg ServerConfig) (transport, error) {
 	}
 	stderr := &lockedBuffer{max: maxHookOutput}
 	cmd.Stderr = stderr
-	// Bound Wait if the child cannot be reaped promptly.
+	// Put the server in its own process group so grandchildren that inherit
+	// stdout can be killed alongside it, and bound Wait if pipes stay open.
+	setProcessGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("ext: mcp %q: start %q: %w", cfg.Name, cfg.Command, err)
 	}
-	return &stdioTransport{
+	t := &stdioTransport{
 		cfg:    cfg,
 		cmd:    cmd,
 		stdin:  stdin,
 		stdout: bufio.NewReaderSize(stdout, 256<<10),
 		stderr: stderr,
-	}, nil
+		waitCh: make(chan struct{}),
+	}
+	// Reap the child exactly once, in the background, so Close and timeouts
+	// never race to call Wait and killed processes are not left as zombies.
+	go func() {
+		t.waitErr = cmd.Wait()
+		close(t.waitCh)
+	}()
+	return t, nil
 }
 
 func (t *stdioTransport) Call(ctx context.Context, req *rpcRequest) (*rpcResponse, error) {
@@ -546,22 +564,22 @@ func (t *stdioTransport) parseAndHandle(line []byte, wantID string) (*rpcRespons
 }
 
 func (t *stdioTransport) kill() {
-	if t.cmd != nil && t.cmd.Process != nil {
-		_ = t.cmd.Process.Kill()
-	}
+	killProcessGroup(t.cmd)
 }
 
 func (t *stdioTransport) Close() error {
 	t.closeOnce.Do(func() {
 		_ = t.stdin.Close()
-		done := make(chan error, 1)
-		go func() { done <- t.cmd.Wait() }()
 		select {
-		case t.closeErr = <-done:
+		case <-t.waitCh:
+			// The server exited on its own after stdin closed.
 		case <-time.After(2 * time.Second):
+			// Kill the whole process group so descendants holding stdout are
+			// terminated too; the reaper then unblocks and reaps the child.
 			t.kill()
-			t.closeErr = <-done
+			<-t.waitCh
 		}
+		t.closeErr = t.waitErr
 		// A killed process surfaces as an ExitError; that is expected.
 		var exitErr *exec.ExitError
 		if errors.As(t.closeErr, &exitErr) {
@@ -588,13 +606,14 @@ type httpTransport struct {
 }
 
 func newHTTPTransport(cfg ServerConfig) (transport, error) {
-	return &httpTransport{
-		cfg: cfg,
-		client: &http.Client{
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{
 			// Request deadlines are enforced via context.
 			Timeout: 0,
-		},
-	}, nil
+		}
+	}
+	return &httpTransport{cfg: cfg, client: client}, nil
 }
 
 func (t *httpTransport) Call(ctx context.Context, req *rpcRequest) (*rpcResponse, error) {
@@ -811,11 +830,12 @@ type MCPStatus struct {
 // Manager owns multiple MCP servers and exposes their tools under stable,
 // deterministic names.
 type Manager struct {
-	mu      sync.RWMutex
-	order   []string
-	cfgs    map[string]ServerConfig
-	clients map[string]*Client
-	status  map[string]*MCPStatus
+	mu         sync.RWMutex
+	order      []string
+	cfgs       map[string]ServerConfig
+	clients    map[string]*Client
+	status     map[string]*MCPStatus
+	httpClient *http.Client
 }
 
 // NewManager returns a Manager for the given server configs. Configs are
@@ -830,6 +850,15 @@ func NewManager(cfgs ...ServerConfig) *Manager {
 		m.Add(cfg)
 	}
 	return m
+}
+
+// SetHTTPClient configures the HTTP client used for HTTP MCP servers that do
+// not set ServerConfig.HTTPClient themselves. This lets callers wire in an
+// SSRF-safe client. It applies to servers connected after the call.
+func (m *Manager) SetHTTPClient(client *http.Client) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.httpClient = client
 }
 
 // Add registers (or replaces) a server config. Replacing a connected server
@@ -875,6 +904,7 @@ func (m *Manager) Connect(ctx context.Context) error {
 	for _, name := range order {
 		cfgs = append(cfgs, m.cfgs[name])
 	}
+	httpClient := m.httpClient
 	m.mu.RUnlock()
 
 	var errs []error
@@ -883,6 +913,9 @@ func (m *Manager) Connect(ctx context.Context) error {
 			return errors.Join(append(errs, err)...)
 		}
 		name := cfg.Name
+		if cfg.Transport == TransportHTTP && cfg.HTTPClient == nil {
+			cfg.HTTPClient = httpClient
+		}
 
 		m.mu.Lock()
 		client := m.clients[name]

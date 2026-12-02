@@ -93,7 +93,7 @@ func (c *DeepSeekClient) ListModels(ctx context.Context) ([]RemoteModel, error) 
 
 	httpClient := c.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 12 * time.Second}
+		httpClient = newProviderHTTPClient(12 * time.Second)
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {

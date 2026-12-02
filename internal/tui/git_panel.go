@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -17,18 +16,22 @@ type gitStatusMsg struct {
 	gh            integrations.GitHubStatus
 	cf            integrations.CloudflareStatus
 	includeRemote bool
+	report        bool
 }
 
 type gitDiffMsg struct {
 	path string
 	diff string
 	err  error
+	seq  uint64
 }
 
 type gitActionMsg struct {
-	text       string
-	err        error
-	refreshGit bool
+	text        string
+	err         error
+	refreshGit  bool
+	clearCommit bool
+	clearPR     bool
 }
 
 type gitAIMsgResult struct {
@@ -42,6 +45,7 @@ type gitModalState struct {
 	diffLines   []string
 	diffScroll  int
 	diffLoading bool
+	diffSeq     uint64
 
 	commitFocus bool
 	commitInput []rune
@@ -58,12 +62,9 @@ func (m *Model) fetchGitStatusCmd(includeRemote bool) tea.Cmd {
 	if workDir == "" {
 		return nil
 	}
-	baseCtx := m.baseCtx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
+	ctx := m.commandContext()
 	return func() tea.Msg {
-		gitSt := integrations.Status(baseCtx, workDir)
+		gitSt := integrations.Status(ctx, workDir)
 		var ghSt integrations.GitHubStatus
 		var cfSt integrations.CloudflareStatus
 		if includeRemote {
@@ -71,16 +72,16 @@ func (m *Model) fetchGitStatusCmd(includeRemote bool) tea.Cmd {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				ghSt = integrations.GetGitHubStatus(baseCtx, workDir, gitSt.RepoSlug)
+				ghSt = integrations.GetGitHubStatus(ctx, workDir, gitSt.RepoSlug)
 			}()
 			go func() {
 				defer wg.Done()
-				cfSt = integrations.DetectCloudflare(baseCtx, workDir)
+				cfSt = integrations.DetectCloudflare(ctx, workDir)
 			}()
 			wg.Wait()
 		} else {
 			ghSt = integrations.GitHubStatus{Repo: gitSt.RepoSlug}
-			cfSt = integrations.DetectCloudflare(baseCtx, workDir)
+			cfSt = integrations.DetectCloudflare(ctx, workDir)
 		}
 		return gitStatusMsg{
 			git:           gitSt,
@@ -91,18 +92,15 @@ func (m *Model) fetchGitStatusCmd(includeRemote bool) tea.Cmd {
 	}
 }
 
-func (m *Model) fetchGitDiffCmd(path string, staged bool) tea.Cmd {
+func (m *Model) fetchGitDiffCmd(path string, staged bool, seq uint64) tea.Cmd {
 	workDir := strings.TrimSpace(m.opts.WorkDir)
 	if workDir == "" {
 		return nil
 	}
-	baseCtx := m.baseCtx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
+	ctx := m.commandContext()
 	return func() tea.Msg {
-		diff, err := integrations.Diff(baseCtx, workDir, path, staged)
-		return gitDiffMsg{path: path, diff: diff, err: err}
+		diff, err := integrations.Diff(ctx, workDir, path, staged)
+		return gitDiffMsg{path: path, diff: diff, err: err, seq: seq}
 	}
 }
 
@@ -148,6 +146,8 @@ func (m *Model) clampGitFileIndex() {
 
 func (m *Model) loadSelectedGitDiff() tea.Cmd {
 	if len(m.gitStatus.Files) == 0 {
+		m.gitDiffSeq++
+		m.gitModal.diffSeq = m.gitDiffSeq
 		m.gitModal.diffPath = ""
 		m.gitModal.diffLines = nil
 		m.gitModal.diffLoading = false
@@ -155,10 +155,12 @@ func (m *Model) loadSelectedGitDiff() tea.Cmd {
 	}
 	m.clampGitFileIndex()
 	f := m.gitStatus.Files[m.gitModal.fileIndex]
+	m.gitDiffSeq++
+	m.gitModal.diffSeq = m.gitDiffSeq
 	m.gitModal.diffPath = f.Path
 	m.gitModal.diffLoading = true
 	m.gitModal.diffScroll = 0
-	return m.fetchGitDiffCmd(f.Path, f.Staged)
+	return m.fetchGitDiffCmd(f.Path, f.Staged, m.gitModal.diffSeq)
 }
 
 func (m *Model) handleGitStatusMsg(msg gitStatusMsg) tea.Cmd {
@@ -172,9 +174,33 @@ func (m *Model) handleGitStatusMsg(msg gitStatusMsg) tea.Cmd {
 	m.cfStatus = msg.cf
 	m.dirty = true
 
+	if msg.report {
+		if !msg.git.IsRepo {
+			m.addInfo("Not inside a git repository.")
+		} else {
+			var b strings.Builder
+			fmt.Fprintf(&b, "Branch: %s", msg.git.Branch)
+			if msg.git.Ahead > 0 {
+				fmt.Fprintf(&b, " ↑%d", msg.git.Ahead)
+			}
+			if msg.git.Behind > 0 {
+				fmt.Fprintf(&b, " ↓%d", msg.git.Behind)
+			}
+			if len(msg.git.Files) == 0 {
+				b.WriteString("\nWorking tree clean.")
+			} else {
+				for _, f := range msg.git.Files {
+					fmt.Fprintf(&b, "\n  %s %s (+%d -%d)", f.Status, f.Path, f.Added, f.Removed)
+				}
+			}
+			m.addInfo(b.String())
+		}
+	}
 	if m.activeModal == modalGit {
 		m.clampGitFileIndex()
 		if len(m.gitStatus.Files) == 0 {
+			m.gitDiffSeq++
+			m.gitModal.diffSeq = m.gitDiffSeq
 			m.gitModal.diffPath = ""
 			m.gitModal.diffLines = nil
 			m.gitModal.diffLoading = false
@@ -186,6 +212,14 @@ func (m *Model) handleGitStatusMsg(msg gitStatusMsg) tea.Cmd {
 }
 
 func (m *Model) handleGitDiffMsg(msg gitDiffMsg) {
+	if msg.path != "" && m.gitModal.diffPath != "" && msg.path != m.gitModal.diffPath {
+		return
+	}
+	if msg.seq != 0 && msg.seq != m.gitModal.diffSeq {
+		// A late response for a previously selected file must not overwrite the
+		// diff of the file selected afterwards.
+		return
+	}
 	m.gitModal.diffLoading = false
 	if msg.err != nil {
 		m.gitModal.diffLines = []string{"Error loading diff: " + msg.err.Error()}
@@ -209,6 +243,14 @@ func (m *Model) handleGitActionMsg(msg gitActionMsg) tea.Cmd {
 	} else {
 		m.gitModal.feedback = msg.text
 		m.gitModal.isErr = false
+		if msg.clearCommit {
+			m.gitModal.commitInput = nil
+			m.gitModal.commitFocus = false
+		}
+		if msg.clearPR {
+			m.gitModal.prInput = nil
+			m.gitModal.prFocus = false
+		}
 		if strings.TrimSpace(msg.text) != "" {
 			m.addInfo(msg.text)
 		}
@@ -250,16 +292,20 @@ func (m *Model) handleGitModalKey(msg tea.KeyMsg) tea.Cmd {
 				m.dirty = true
 				return nil
 			}
-			m.gitModal.prFocus = false
-			m.gitModal.prInput = nil
+			if m.gitModal.busy {
+				m.gitModal.feedback = "A git operation is already in progress…"
+				m.gitModal.isErr = true
+				m.dirty = true
+				return nil
+			}
 			m.gitModal.busy = true
 			m.gitModal.feedback = "Creating GitHub PR…"
 			m.gitModal.isErr = false
 			m.dirty = true
 			workDir := m.opts.WorkDir
 			return func() tea.Msg {
-				url, err := integrations.CreatePR(context.Background(), workDir, title, "", "", false)
-				return gitActionMsg{text: "Created PR: " + url, err: err, refreshGit: true}
+				url, err := integrations.CreatePR(m.commandContext(), workDir, title, "", "", false)
+				return gitActionMsg{text: "Created PR: " + url, err: err, refreshGit: true, clearPR: err == nil}
 			}
 		case tea.KeyBackspace:
 			if len(m.gitModal.prInput) > 0 {
@@ -389,19 +435,38 @@ func (m *Model) handleGitModalKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// beginGitWrite guards mutating git operations so two writes never run at once.
+func (m *Model) beginGitWrite(feedback string) bool {
+	if m.gitModal.busy {
+		m.gitModal.feedback = "A git operation is already in progress…"
+		m.gitModal.isErr = true
+		m.dirty = true
+		return false
+	}
+	m.gitModal.busy = true
+	m.gitModal.feedback = feedback
+	m.gitModal.isErr = false
+	m.dirty = true
+	return true
+}
+
 func (m *Model) toggleSelectedFileStageCmd() tea.Cmd {
 	if len(m.gitStatus.Files) == 0 {
+		return nil
+	}
+	if !m.beginGitWrite("Updating staged state…") {
 		return nil
 	}
 	m.clampGitFileIndex()
 	f := m.gitStatus.Files[m.gitModal.fileIndex]
 	workDir := m.opts.WorkDir
+	ctx := m.commandContext()
 	return func() tea.Msg {
 		var err error
 		if f.Staged {
-			err = integrations.Unstage(context.Background(), workDir, f.Path)
+			err = integrations.Unstage(ctx, workDir, f.Path)
 		} else {
-			err = integrations.Stage(context.Background(), workDir, f.Path)
+			err = integrations.Stage(ctx, workDir, f.Path)
 		}
 		label := "Staged " + f.Path
 		if f.Staged {
@@ -412,14 +477,18 @@ func (m *Model) toggleSelectedFileStageCmd() tea.Cmd {
 }
 
 func (m *Model) stageAllCmd(stage bool) tea.Cmd {
+	if !m.beginGitWrite("Updating staged files…") {
+		return nil
+	}
 	workDir := m.opts.WorkDir
+	ctx := m.commandContext()
 	return func() tea.Msg {
 		var err error
 		label := "Staged all changes"
 		if stage {
-			err = integrations.Stage(context.Background(), workDir)
+			err = integrations.Stage(ctx, workDir)
 		} else {
-			err = integrations.Unstage(context.Background(), workDir)
+			err = integrations.Unstage(ctx, workDir)
 			label = "Unstaged all changes"
 		}
 		return gitActionMsg{text: label, err: err, refreshGit: true}
@@ -427,13 +496,9 @@ func (m *Model) stageAllCmd(stage bool) tea.Cmd {
 }
 
 func (m *Model) draftGitCommitMsgCmd() tea.Cmd {
-	if m.gitModal.busy {
+	if !m.beginGitWrite("Drafting commit message with AI…") {
 		return nil
 	}
-	m.gitModal.busy = true
-	m.gitModal.feedback = "Drafting commit message with AI…"
-	m.gitModal.isErr = false
-	m.dirty = true
 	workDir := m.opts.WorkDir
 	var prov provider.Provider
 	var model string
@@ -444,7 +509,7 @@ func (m *Model) draftGitCommitMsgCmd() tea.Cmd {
 		model = m.opts.Config.Model
 	}
 	return func() tea.Msg {
-		msg, err := integrations.DraftCommitMessage(context.Background(), workDir, prov, model)
+		msg, err := integrations.DraftCommitMessage(m.commandContext(), workDir, prov, model)
 		return gitAIMsgResult{message: msg, err: err}
 	}
 }
@@ -458,28 +523,25 @@ func (m *Model) runGitCommitCmd(push bool) tea.Cmd {
 		m.dirty = true
 		return nil
 	}
-	stageAll := m.gitStatus.StagedCount == 0 && len(m.gitStatus.Files) > 0
-	m.gitModal.busy = true
+	if !m.beginGitWrite("Committing…") {
+		return nil
+	}
 	if push {
 		m.gitModal.feedback = "Committing & pushing…"
-	} else {
-		m.gitModal.feedback = "Committing…"
 	}
-	m.gitModal.isErr = false
-	m.gitModal.commitInput = nil
-	m.gitModal.commitFocus = false
-	m.dirty = true
+	stageAll := m.gitStatus.StagedCount == 0 && len(m.gitStatus.Files) > 0
 
 	workDir := m.opts.WorkDir
+	ctx := m.commandContext()
 	return func() tea.Msg {
 		var (
 			res integrations.CommitResult
 			err error
 		)
 		if push {
-			res, err = integrations.CommitAndPush(context.Background(), workDir, msg, stageAll)
+			res, err = integrations.CommitAndPush(ctx, workDir, msg, stageAll)
 		} else {
-			res, err = integrations.Commit(context.Background(), workDir, msg, stageAll)
+			res, err = integrations.Commit(ctx, workDir, msg, stageAll)
 		}
 		if err != nil {
 			return gitActionMsg{text: "Git commit", err: err, refreshGit: true}
@@ -488,35 +550,36 @@ func (m *Model) runGitCommitCmd(push bool) tea.Cmd {
 		if res.Pushed {
 			summary = fmt.Sprintf("Committed & pushed %s: %s", res.SHA, msg)
 		}
-		return gitActionMsg{text: summary, refreshGit: true}
+		return gitActionMsg{text: summary, refreshGit: true, clearCommit: true}
 	}
 }
 
 func (m *Model) runGitPushCmd() tea.Cmd {
-	m.gitModal.busy = true
-	m.gitModal.feedback = "Pushing…"
-	m.gitModal.isErr = false
-	m.dirty = true
+	if !m.beginGitWrite("Pushing…") {
+		return nil
+	}
 	workDir := m.opts.WorkDir
+	ctx := m.commandContext()
 	return func() tea.Msg {
-		out, err := integrations.Push(context.Background(), workDir)
+		out, err := integrations.Push(ctx, workDir)
 		return gitActionMsg{text: "Git push: " + out, err: err, refreshGit: true}
 	}
 }
 
 func (m *Model) runCloudflareDeployCmd() tea.Cmd {
-	m.gitModal.busy = true
-	m.gitModal.feedback = "Deploying to Cloudflare…"
-	m.gitModal.isErr = false
-	m.dirty = true
+	if !m.beginGitWrite("Deploying to Cloudflare…") {
+		return nil
+	}
 	workDir := m.opts.WorkDir
+	ctx := m.commandContext()
 	return func() tea.Msg {
-		out, err := integrations.DeployCloudflare(context.Background(), workDir)
+		out, err := integrations.DeployCloudflare(ctx, workDir)
 		return gitActionMsg{text: "Cloudflare deploy:\n" + out, err: err, refreshGit: true}
 	}
 }
 
 func (m *Model) gitModalView() string {
+	m.modalRows = nil
 	boxW := clampInt(m.width-8, 56, 108)
 	innerW := maxInt(40, boxW-6)
 
@@ -576,6 +639,7 @@ func (m *Model) gitModalView() string {
 				row += strings.Repeat(" ", pad)
 			}
 			row += stats
+			m.addModalRow(len(lines), i)
 			if i == m.gitModal.fileIndex && !m.gitModal.commitFocus && !m.gitModal.prFocus {
 				lines = append(lines, m.st.paint(m.st.selected, truncateCell(row, innerW)))
 			} else {
@@ -658,29 +722,10 @@ func (m *Model) cmdGit(args string) tea.Cmd {
 
 	switch sub {
 	case "status":
-		st := integrations.Status(context.Background(), workDir)
-		m.gitStatus = st
-		if !st.IsRepo {
-			m.addInfo("Not inside a git repository.")
-			return nil
+		ctx := m.commandContext()
+		return func() tea.Msg {
+			return gitStatusMsg{git: integrations.Status(ctx, workDir), report: true}
 		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "Branch: %s", st.Branch)
-		if st.Ahead > 0 {
-			fmt.Fprintf(&b, " ↑%d", st.Ahead)
-		}
-		if st.Behind > 0 {
-			fmt.Fprintf(&b, " ↓%d", st.Behind)
-		}
-		if len(st.Files) == 0 {
-			b.WriteString("\nWorking tree clean.")
-		} else {
-			for _, f := range st.Files {
-				fmt.Fprintf(&b, "\n  %s %s (+%d -%d)", f.Status, f.Path, f.Added, f.Removed)
-			}
-		}
-		m.addInfo(b.String())
-		return nil
 	case "diff":
 		return m.openGitModal(rest, false)
 	case "push":
@@ -704,7 +749,7 @@ func (m *Model) cmdGitHub(args string) tea.Cmd {
 	}
 	workDir := m.opts.WorkDir
 	return func() tea.Msg {
-		ctx := context.Background()
+		ctx := m.commandContext()
 		switch sub {
 		case "prs", "pr":
 			if sub == "pr" && len(fields) > 1 {
@@ -769,7 +814,7 @@ func (m *Model) cmdCloudflare(args string) tea.Cmd {
 	}
 	workDir := m.opts.WorkDir
 	return func() tea.Msg {
-		st := integrations.DetectCloudflare(context.Background(), workDir)
+		st := integrations.DetectCloudflare(m.commandContext(), workDir)
 		return gitActionMsg{text: integrations.FormatCloudflareSummary(st)}
 	}
 }

@@ -167,25 +167,46 @@ func BuildRuntime(opts RuntimeOptions) (*Runtime, error) {
 		return nil, err
 	}
 
-	// Hooks and MCP servers are optional extensions. Broken extension files
-	// are reported as warnings rather than preventing the session from
-	// starting.
-	extensions, extWarnings := ext.DiscoverExtensions(workDir, configDir)
+	// Hooks, plugins and MCP servers are optional extensions. Broken
+	// extension files are reported as warnings rather than preventing the
+	// session from starting.
+	//
+	// Project-local .tern/ configuration is executable code (plugin commands,
+	// hooks, MCP servers). It is only loaded when the workspace has been
+	// explicitly trusted, so merely cloning a repository cannot run arbitrary
+	// commands. Global user-level configuration always loads.
+	projectExtensionsDir := workDir
+	trusted, trustErr := config.IsWorkspaceTrusted(workDir)
+	if trustErr != nil {
+		rt.Warnings = append(rt.Warnings, "workspace trust: "+trustErr.Error())
+		trusted = false
+	}
+	if !trusted && config.HasProjectExtensions(workDir) {
+		projectExtensionsDir = ""
+		rt.Warnings = append(rt.Warnings, fmt.Sprintf(
+			"workspace %s is not trusted: skipping project .tern plugins, hooks, and MCP servers (run \"tern trust\" to enable them)",
+			workDir))
+	}
+
+	extensions, extWarnings := ext.DiscoverExtensions(projectExtensionsDir, configDir)
 	rt.Warnings = append(rt.Warnings, extWarnings...)
 	rt.Extensions = extensions
 	extSet := ext.NewExtensionSet(extensions)
 
-	hookConfigs, hookWarnings := loadHookConfigs(configDir, workDir)
+	hookConfigs, hookWarnings := loadHookConfigs(configDir, projectExtensionsDir)
 	rt.Warnings = append(rt.Warnings, hookWarnings...)
 	// Extension hooks run after hooks.toml hooks for each event.
 	hookConfigs = append(hookConfigs, extSet.Hooks()...)
 	rt.Hooks = ext.NewRunner(hookConfigs...)
 
-	mcpConfigs, mcpWarnings := loadMCPConfigs(configDir, workDir)
+	mcpConfigs, mcpWarnings := loadMCPConfigs(configDir, projectExtensionsDir)
 	rt.Warnings = append(rt.Warnings, mcpWarnings...)
 	// Extension MCP servers are appended after mcp.toml servers.
 	mcpConfigs = append(mcpConfigs, extSet.MCPServers()...)
 	rt.MCP = ext.NewManager(mcpConfigs...)
+	// HTTP MCP transports must never be able to reach loopback, private or
+	// metadata addresses.
+	rt.MCP.SetHTTPClient(web.NewSafeHTTPClient(30 * time.Second))
 
 	// Tool registry: built-ins plus web tools, MCP tools and the task tool.
 	rt.Registry = tools.NewEmptyRegistry()
@@ -204,9 +225,20 @@ func BuildRuntime(opts RuntimeOptions) (*Runtime, error) {
 	rt.Registry.Register(agent.NewWebFetchTool(web.FetchOptions{}))
 
 	// Extension tools are namespaced (ext_*) and always report untrusted
-	// output.
+	// output. Only global (user-owned) plugins may declare read-only tools:
+	// project plugins are never allowed to bypass ask/plan approval just by
+	// setting read_only = true.
+	allowReadOnlyByDir := make(map[string]bool, len(extensions))
+	for _, extension := range extensions {
+		if extension != nil {
+			allowReadOnlyByDir[extension.Dir] = extension.Source == ext.ExtensionSourceGlobal || trusted
+		}
+	}
 	for _, tool := range extSet.Tools() {
-		rt.Registry.Register(&extensionToolAdapter{tool: tool})
+		rt.Registry.Register(&extensionToolAdapter{
+			tool:          tool,
+			allowReadOnly: allowReadOnlyByDir[tool.ExtDir],
+		})
 	}
 
 	searcher, searchErr := web.NewSearcher(cfg.SearchBackend, cfg.SearchEndpoint, "", nil)
@@ -318,6 +350,9 @@ func BuildRuntime(opts RuntimeOptions) (*Runtime, error) {
 // and always marked untrusted (External).
 type extensionToolAdapter struct {
 	tool ext.ExtensionTool
+	// allowReadOnly gates the plugin-declared read_only flag. Project plugins
+	// are untrusted code and must never bypass approval prompts.
+	allowReadOnly bool
 }
 
 func (t *extensionToolAdapter) Name() string { return t.tool.Name }
@@ -336,9 +371,9 @@ func (t *extensionToolAdapter) Parameters() json.RawMessage {
 	return json.RawMessage(ext.DefaultToolParameters)
 }
 
-func (t *extensionToolAdapter) IsReadOnly() bool     { return t.tool.ReadOnly }
+func (t *extensionToolAdapter) IsReadOnly() bool     { return t.allowReadOnly && t.tool.ReadOnly }
 func (t *extensionToolAdapter) IsWeb() bool          { return false }
-func (t *extensionToolAdapter) IsParallelSafe() bool { return t.tool.ReadOnly }
+func (t *extensionToolAdapter) IsParallelSafe() bool { return t.IsReadOnly() }
 
 // Execute implements tools.Tool.
 func (t *extensionToolAdapter) Execute(ctx context.Context, env tools.ExecEnv, raw json.RawMessage) (tools.Result, error) {

@@ -26,7 +26,16 @@ type PathLocker struct {
 type pathLock struct {
 	held    bool
 	holder  string
-	waiters []chan struct{}
+	waiters []*lockWaiter
+}
+
+// lockWaiter is one queued acquire. granted is set while ownership of the
+// lock has been transferred to this waiter but the waiter has not yet claimed
+// it. The lock stays held during that window, so no third goroutine can steal
+// the grant.
+type lockWaiter struct {
+	ch      chan struct{}
+	granted bool
 }
 
 // NewPathLocker returns an empty lock table.
@@ -53,6 +62,9 @@ func (l *PathLocker) acquire(ctx context.Context, path, holder string) (func(), 
 		ctx = context.Background()
 	}
 	key := lockKey(path)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("subagent: waiting for write lock on %s: %w", key, err)
+	}
 	for {
 		l.mu.Lock()
 		entry := l.locks[key]
@@ -66,16 +78,53 @@ func (l *PathLocker) acquire(ctx context.Context, path, holder string) (func(), 
 			l.mu.Unlock()
 			return l.releaseFunc(key), nil
 		}
-		ch := make(chan struct{})
-		entry.waiters = append(entry.waiters, ch)
+		w := &lockWaiter{ch: make(chan struct{})}
+		entry.waiters = append(entry.waiters, w)
 		l.mu.Unlock()
 
 		select {
 		case <-ctx.Done():
-			l.removeWaiter(key, ch)
+			// A release may have transferred the lock to us at the same time
+			// as ctx fired. If so, hand the lock straight to the next waiter
+			// instead of leaving it orphaned and stalling everyone behind us.
+			l.mu.Lock()
+			if w.granted {
+				if entry := l.locks[key]; entry != nil {
+					w.granted = false
+					l.releaseLocked(key, entry)
+				}
+			} else {
+				l.removeWaiterLocked(key, entry, w)
+			}
+			l.mu.Unlock()
 			return nil, fmt.Errorf("subagent: waiting for write lock on %s: %w", key, ctx.Err())
-		case <-ch:
+		case <-w.ch:
 		}
+
+		// Ownership was transferred to us by a release. Cancellation that won
+		// the race above must be honoured here as well.
+		if err := ctx.Err(); err != nil {
+			l.mu.Lock()
+			if w.granted {
+				if entry := l.locks[key]; entry != nil {
+					w.granted = false
+					l.releaseLocked(key, entry)
+				}
+			}
+			l.mu.Unlock()
+			return nil, fmt.Errorf("subagent: waiting for write lock on %s: %w", key, err)
+		}
+
+		l.mu.Lock()
+		if w.granted {
+			w.granted = false
+			if entry := l.locks[key]; entry != nil && entry.held {
+				entry.holder = holder
+				l.mu.Unlock()
+				return l.releaseFunc(key), nil
+			}
+		}
+		l.mu.Unlock()
 	}
 }
 
@@ -117,9 +166,17 @@ func (l *PathLocker) AcquireImmediate(path string) (func(), error) {
 
 // AcquireMany acquires several paths in sorted order to avoid deadlocks.
 func (l *PathLocker) AcquireMany(ctx context.Context, paths []string) (func(), error) {
+	// Canonicalize and deduplicate first: acquiring the same key twice would
+	// make the caller wait forever on its own lock.
+	seen := make(map[string]struct{}, len(paths))
 	keys := make([]string, 0, len(paths))
 	for _, p := range paths {
-		keys = append(keys, lockKey(p))
+		key := lockKey(p)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	releases := make([]func(), 0, len(keys))
@@ -152,15 +209,12 @@ func (l *PathLocker) Locked(path string) bool {
 	return entry != nil && entry.held
 }
 
-func (l *PathLocker) removeWaiter(key string, ch chan struct{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	entry := l.locks[key]
+func (l *PathLocker) removeWaiterLocked(key string, entry *pathLock, w *lockWaiter) {
 	if entry == nil {
 		return
 	}
 	for i, waiter := range entry.waiters {
-		if waiter == ch {
+		if waiter == w {
 			entry.waiters = append(entry.waiters[:i], entry.waiters[i+1:]...)
 			break
 		}
@@ -168,6 +222,23 @@ func (l *PathLocker) removeWaiter(key string, ch chan struct{}) {
 	if !entry.held && len(entry.waiters) == 0 {
 		delete(l.locks, key)
 	}
+}
+
+// releaseLocked drops ownership and transfers the lock directly to the next
+// waiter (keeping held=true so nothing can steal it before the waiter claims
+// it). It must be called with l.mu held.
+func (l *PathLocker) releaseLocked(key string, entry *pathLock) {
+	entry.held = false
+	entry.holder = ""
+	if len(entry.waiters) > 0 {
+		w := entry.waiters[0]
+		entry.waiters = entry.waiters[1:]
+		w.granted = true
+		entry.held = true
+		close(w.ch)
+		return
+	}
+	delete(l.locks, key)
 }
 
 func (l *PathLocker) releaseFunc(key string) func() {
@@ -180,16 +251,7 @@ func (l *PathLocker) releaseFunc(key string) func() {
 			if entry == nil {
 				return
 			}
-			entry.held = false
-			entry.holder = ""
-			if len(entry.waiters) > 0 {
-				ch := entry.waiters[0]
-				entry.waiters = entry.waiters[1:]
-				close(ch)
-			}
-			if !entry.held && len(entry.waiters) == 0 {
-				delete(l.locks, key)
-			}
+			l.releaseLocked(key, entry)
 		})
 	}
 }

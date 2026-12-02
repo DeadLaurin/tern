@@ -62,6 +62,10 @@ type Options struct {
 	// AuthEnabled forces authentication on or off. When Password is set,
 	// authentication is enabled regardless.
 	AuthEnabled bool
+	// AllowedHosts extends the Host header allow-list (for example a custom
+	// reverse-proxy hostname). Loopback and local interface addresses are
+	// always permitted.
+	AllowedHosts []string
 }
 
 // Server is the HTTP handler set for `tern serve`.
@@ -81,24 +85,28 @@ type Server struct {
 	GlobalConfigDir     string
 	Password            string
 	AuthEnabled         bool
+	allowedHosts        []string
 
 	auth   *authManager
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu            sync.Mutex
-	running       bool
-	cancelTurn    context.CancelFunc
-	model         string
-	effort        string
-	usage         provider.Usage
-	totalCost     float64
-	cacheHit      float64
-	contextTokens int
-	tokensPerSec  float64
-	startedAt     time.Time
-	clients         map[chan sseFrame]struct{}
+	mu              sync.Mutex
+	providerMu      sync.RWMutex
+	running         bool
+	busy            bool
+	cancelTurn      context.CancelFunc
+	model           string
+	effort          string
+	usage           provider.Usage
+	totalCost       float64
+	cacheHit        float64
+	contextTokens   int
+	tokensPerSec    float64
+	startedAt       time.Time
+	clients         map[*sseClient]struct{}
 	approvals       map[string]*pendingApproval
+	approvalOrder   []string
 	pending         *approvalWire
 	turnAutoApprove bool
 	sessionAllowAll bool
@@ -106,6 +114,16 @@ type Server struct {
 	pendingAsk      *askWire
 	queued          []queuedPrompt
 	holdQueue       bool
+}
+
+// sseClient is one connected event-stream. token binds it to the browser
+// session so logout/expiry can tear it down; done is closed to ask the writer
+// to stop.
+type sseClient struct {
+	ch     chan sseFrame
+	token  string
+	done   chan struct{}
+	closed bool
 }
 
 type queuedPrompt struct {
@@ -179,12 +197,13 @@ func New(opts Options) *Server {
 		GlobalConfigDir:     opts.GlobalConfigDir,
 		Password:            opts.Password,
 		AuthEnabled:         opts.AuthEnabled || strings.TrimSpace(opts.Password) != "",
+		allowedHosts:        append([]string(nil), opts.AllowedHosts...),
 
 		auth:      newAuthManager(opts.Password, opts.AuthEnabled || strings.TrimSpace(opts.Password) != ""),
 		ctx:       ctx,
 		cancel:    cancel,
 		startedAt: time.Now(),
-		clients:   make(map[chan sseFrame]struct{}),
+		clients:   make(map[*sseClient]struct{}),
 		approvals: make(map[string]*pendingApproval),
 		asks:      make(map[string]*pendingAsk),
 	}
@@ -242,6 +261,46 @@ func (s *Server) Close() {
 	s.cancel()
 }
 
+// beginBusy atomically claims exclusive use for a mutating request that must
+// not overlap a running turn or another mutation. It never blocks.
+func (s *Server) beginBusy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running || s.busy {
+		return false
+	}
+	s.busy = true
+	return true
+}
+
+// endBusy releases a beginBusy claim.
+func (s *Server) endBusy() {
+	s.mu.Lock()
+	s.busy = false
+	s.mu.Unlock()
+}
+
+// beginExclusiveTurn atomically claims both the busy slot and the running flag
+// for operations such as compaction that must be exclusive with a turn.
+func (s *Server) beginExclusiveTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running || s.busy {
+		return false
+	}
+	s.busy = true
+	s.running = true
+	return true
+}
+
+// endExclusiveTurn releases a beginExclusiveTurn claim.
+func (s *Server) endExclusiveTurn() {
+	s.mu.Lock()
+	s.running = false
+	s.busy = false
+	s.mu.Unlock()
+}
+
 // Handler returns the complete HTTP handler including the auth middleware.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -295,7 +354,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/github/pr", s.handleGitHubPR)
 	mux.HandleFunc("/api/github/action", s.handleGitHubAction)
 	mux.HandleFunc("/api/cloudflare/deploy", s.handleCloudflareDeploy)
-	return s.authMiddleware(mux)
+	return s.securityHeadersMiddleware(s.hostMiddleware(s.csrfMiddleware(s.authMiddleware(mux))))
 }
 
 // ---------------------------------------------------------------------------
@@ -321,13 +380,19 @@ func (s *Server) handleThemeCSS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// Never expose a workspace-authored theme to unauthenticated clients: a
+	// custom theme can contain data/URLs pulled from the user's environment.
+	if s.auth != nil && s.auth.Enabled() && !s.authorized(r) {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	loaded, err := theme.Load(s.WorkDir, s.GlobalConfigDir)
 	if err != nil || loaded == nil || !loaded.HasCustom() {
 		return
 	}
-	_, _ = io.WriteString(w, loaded.RawCSS)
+	_, _ = io.WriteString(w, theme.SanitizeThemeCSS(loaded.RawCSS))
 }
 
 // ---------------------------------------------------------------------------
@@ -335,20 +400,20 @@ func (s *Server) handleThemeCSS(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 type statusResponse struct {
-	Version         string         `json:"version"`
-	Provider        string         `json:"provider"`
-	Model           string         `json:"model"`
-	Effort          string         `json:"effort,omitempty"`
-	WorkDir         string         `json:"work_dir"`
-	SessionID       string         `json:"session_id"`
-	Permission      string         `json:"permission"`
-	Running         bool           `json:"running"`
-	ContextTokens   int            `json:"context_tokens"`
-	ContextWindow   int            `json:"context_window"`
-	CacheHitRate    float64        `json:"cache_hit_rate"`
-	TotalCostUSD    float64        `json:"total_cost_usd"`
-	TokensPerSec    float64        `json:"tokens_per_sec"`
-	UptimeSec       int64          `json:"uptime_sec"`
+	Version         string                 `json:"version"`
+	Provider        string                 `json:"provider"`
+	Model           string                 `json:"model"`
+	Effort          string                 `json:"effort,omitempty"`
+	WorkDir         string                 `json:"work_dir"`
+	SessionID       string                 `json:"session_id"`
+	Permission      string                 `json:"permission"`
+	Running         bool                   `json:"running"`
+	ContextTokens   int                    `json:"context_tokens"`
+	ContextWindow   int                    `json:"context_window"`
+	CacheHitRate    float64                `json:"cache_hit_rate"`
+	TotalCostUSD    float64                `json:"total_cost_usd"`
+	TokensPerSec    float64                `json:"tokens_per_sec"`
+	UptimeSec       int64                  `json:"uptime_sec"`
 	Usage           provider.Usage         `json:"usage"`
 	PendingApproval *approvalWire          `json:"pending_approval,omitempty"`
 	PendingAsk      *askWire               `json:"pending_ask,omitempty"`
@@ -402,6 +467,8 @@ func (s *Server) status() statusResponse {
 		resp.MaxSteps = s.Config.MaxSteps
 	}
 	model := s.model
+	session := s.Session
+	agent := s.Agent
 	s.mu.Unlock()
 
 	if s.Subagents != nil {
@@ -411,10 +478,10 @@ func (s *Server) status() statusResponse {
 		resp.Todos = s.Todos.Items()
 	}
 
-	if s.Session != nil {
-		resp.SessionID = s.Session.ID()
-	} else if s.Agent != nil && s.Agent.Session != nil {
-		resp.SessionID = s.Agent.Session.ID()
+	if session != nil {
+		resp.SessionID = session.ID()
+	} else if agent != nil && agent.Session != nil {
+		resp.SessionID = agent.Session.ID()
 	}
 	resp.ContextWindow = s.contextWindow(model)
 	return resp
@@ -431,16 +498,27 @@ func (s *Server) permissionMode() string {
 }
 
 func (s *Server) contextWindow(model string) int {
-	if s.Agent != nil && s.Agent.Provider != nil {
-		if caps := s.Agent.Provider.ModelInfo(model); caps.ContextWindow > 0 {
-			return caps.ContextWindow
-		}
+	s.providerMu.RLock()
+	var prov *provider.Provider
+	if s.Agent != nil {
+		prov = &s.Agent.Provider
 	}
+	var caps provider.ModelCapabilities
+	if prov != nil && *prov != nil {
+		caps = (*prov).ModelInfo(model)
+	}
+	s.providerMu.RUnlock()
+	if caps.ContextWindow > 0 {
+		return caps.ContextWindow
+	}
+	s.mu.Lock()
 	if s.Config != nil {
 		if p, ok := s.Config.Pricing[model]; ok && p.ContextWindow > 0 {
+			s.mu.Unlock()
 			return p.ContextWindow
 		}
 	}
+	s.mu.Unlock()
 	return provider.DefaultContextWindow
 }
 
@@ -497,8 +575,11 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		views = append(views, view)
 	}
 	resp := historyResponse{Messages: views}
-	if s.Session != nil {
-		resp.SessionID = s.Session.ID()
+	s.mu.Lock()
+	session := s.Session
+	s.mu.Unlock()
+	if session != nil {
+		resp.SessionID = session.ID()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -507,11 +588,15 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 // session (whose lock is short) rather than Agent.History, which would block
 // for the full duration of a running turn.
 func (s *Server) history() ([]provider.Message, []bool) {
-	if s.Session != nil {
-		return s.Session.ReplayMessagesWithFlags()
+	s.mu.Lock()
+	session := s.Session
+	agent := s.Agent
+	s.mu.Unlock()
+	if session != nil {
+		return session.ReplayMessagesWithFlags()
 	}
-	if s.Agent != nil {
-		return s.Agent.History(), nil
+	if agent != nil {
+		return agent.History(), nil
 	}
 	return nil, nil
 }
@@ -551,12 +636,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	ch := make(chan sseFrame, 256)
+	client := &sseClient{ch: ch, token: sessionToken(r), done: make(chan struct{})}
 	s.mu.Lock()
-	s.clients[ch] = struct{}{}
+	s.clients[client] = struct{}{}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		delete(s.clients, ch)
+		delete(s.clients, client)
+		if !client.closed {
+			client.closed = true
+			close(client.done)
+		}
 		s.mu.Unlock()
 	}()
 
@@ -571,15 +661,37 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			flusher.Flush()
 		case <-ticker.C:
+			// Drop streams whose session token has expired or been revoked.
+			if s.auth != nil && s.auth.Enabled() && !s.auth.valid(client.token) {
+				return
+			}
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
+		case <-client.done:
+			return
 		case <-r.Context().Done():
 			return
 		case <-s.ctx.Done():
 			return
 		}
+	}
+}
+
+// closeSSEForToken asks every event stream bound to token to shut down.
+func (s *Server) closeSSEForToken(token string) {
+	if token == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for client := range s.clients {
+		if client.token != token || client.closed {
+			continue
+		}
+		client.closed = true
+		close(client.done)
 	}
 }
 
@@ -603,9 +715,12 @@ func (s *Server) broadcast(event string, payload any) {
 	frame := sseFrame{event: event, data: data}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for ch := range s.clients {
+	for client := range s.clients {
+		if client.closed {
+			continue
+		}
 		select {
-		case ch <- frame:
+		case client.ch <- frame:
 		default:
 		}
 	}
@@ -717,7 +832,9 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req promptRequest
-	if err := decodeJSON(r, &req); err != nil {
+	// Pasted screenshots arrive as base64 data URLs; allow up to 20 MiB so a
+	// normal screenshot is not rejected, while other endpoints stay at 1 MiB.
+	if err := decodeJSONLimit(r, &req, 20<<20); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -745,6 +862,11 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		writeError(w, http.StatusConflict, "another operation is in progress")
+		return
+	}
 	if s.running {
 		if mode == "steer" {
 			s.mu.Unlock()
@@ -794,6 +916,12 @@ func (s *Server) handleSteer(w http.ResponseWriter, r *http.Request) {
 		s.queued = s.queued[1:]
 		remaining := s.queuedTextsLocked()
 		if !s.running {
+			if s.busy {
+				s.queued = append([]queuedPrompt{next}, s.queued...)
+				s.mu.Unlock()
+				writeError(w, http.StatusConflict, "another operation is in progress")
+				return
+			}
 			s.startTurnLocked(next.text, next.attachments)
 			s.mu.Unlock()
 			s.broadcastQueue(remaining)
@@ -810,6 +938,11 @@ func (s *Server) handleSteer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.running {
+		if s.busy {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "another operation is in progress")
+			return
+		}
 		s.startTurnLocked(text, nil)
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"started": true, "text": text})
@@ -852,8 +985,12 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 		s.broadcastQueue(nil)
 		writeJSON(w, http.StatusOK, map[string]any{"cleared": n, "queued": []string{}})
 	case "run":
+		if s.Agent == nil {
+			writeError(w, http.StatusServiceUnavailable, "agent is not available")
+			return
+		}
 		s.mu.Lock()
-		if s.running || len(s.queued) == 0 {
+		if s.running || s.busy || len(s.queued) == 0 {
 			items := s.queuedTextsLocked()
 			s.mu.Unlock()
 			writeJSON(w, http.StatusOK, map[string]any{"started": false, "queued": items})
@@ -895,6 +1032,45 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 // Approvals
 // ---------------------------------------------------------------------------
 
+// addApprovalLocked registers a pending approval and makes it the visible
+// "next" request. Caller must hold s.mu.
+func (s *Server) addApprovalLocked(p *pendingApproval) {
+	s.approvals[p.wire.ID] = p
+	s.approvalOrder = append(s.approvalOrder, p.wire.ID)
+	s.refreshPendingApprovalLocked()
+}
+
+// removeApprovalLocked deletes an approval by id and recomputes the visible
+// pending request. Caller must hold s.mu.
+func (s *Server) removeApprovalLocked(id string) *pendingApproval {
+	p := s.approvals[id]
+	if p == nil {
+		return nil
+	}
+	delete(s.approvals, id)
+	for i, queued := range s.approvalOrder {
+		if queued == id {
+			s.approvalOrder = append(s.approvalOrder[:i], s.approvalOrder[i+1:]...)
+			break
+		}
+	}
+	s.refreshPendingApprovalLocked()
+	return p
+}
+
+// refreshPendingApprovalLocked surfaces the oldest live approval. Caller must
+// hold s.mu.
+func (s *Server) refreshPendingApprovalLocked() {
+	s.pending = nil
+	for _, id := range s.approvalOrder {
+		if p := s.approvals[id]; p != nil {
+			wire := p.wire
+			s.pending = &wire
+			return
+		}
+	}
+}
+
 // onApprove is installed as Agent.OnApprove. It publishes the request to the
 // browser and blocks until the user answers, the turn is cancelled, or the
 // server shuts down.
@@ -925,18 +1101,14 @@ func (s *Server) onApprove(ctx context.Context, req agent.ApprovalRequest) (bool
 		s.mu.Unlock()
 		return true, nil
 	}
-	s.approvals[wire.ID] = pending
-	s.pending = &wire
+	s.addApprovalLocked(pending)
 	s.mu.Unlock()
 
 	s.broadcast("approval_request", wire)
 
 	defer func() {
 		s.mu.Lock()
-		delete(s.approvals, wire.ID)
-		if s.pending != nil && s.pending.ID == wire.ID {
-			s.pending = nil
-		}
+		s.removeApprovalLocked(wire.ID)
 		s.mu.Unlock()
 	}()
 
@@ -982,31 +1154,32 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	pending := s.approvals[strings.TrimSpace(req.ID)]
+	if pending == nil {
+		// Check before mutating any approval state: an unknown id must not
+		// turn on auto-approval or strand live requests.
+		s.mu.Unlock()
+		writeError(w, http.StatusNotFound, "no pending approval with that id")
+		return
+	}
 	if decision == "allow_turn" {
 		s.turnAutoApprove = true
 	} else if decision == "allow_session" {
 		s.sessionAllowAll = true
 	}
-	pending := s.approvals[strings.TrimSpace(req.ID)]
+	s.removeApprovalLocked(pending.wire.ID)
 	var alsoResolve []*pendingApproval
-	if pending != nil {
-		delete(s.approvals, pending.wire.ID)
-		if s.pending != nil && s.pending.ID == pending.wire.ID {
-			s.pending = nil
-		}
-	}
 	if decision == "allow_turn" || decision == "allow_session" {
-		for id, p := range s.approvals {
-			alsoResolve = append(alsoResolve, p)
-			delete(s.approvals, id)
+		for _, id := range append([]string(nil), s.approvalOrder...) {
+			if p := s.approvals[id]; p != nil {
+				alsoResolve = append(alsoResolve, p)
+				delete(s.approvals, id)
+			}
 		}
-		s.pending = nil
+		s.approvalOrder = nil
+		s.refreshPendingApprovalLocked()
 	}
 	s.mu.Unlock()
-	if pending == nil {
-		writeError(w, http.StatusNotFound, "no pending approval with that id")
-		return
-	}
 
 	select {
 	case pending.ch <- approvalDecision{allow: allow, decision: decision}:
@@ -1027,6 +1200,18 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 			"decision": decision,
 			"allow":    true,
 		})
+	}
+	// Surface the next queued approval (concurrent parent/sub-agent requests)
+	// so the browser can immediately render it instead of waiting for a poll.
+	s.mu.Lock()
+	var next *approvalWire
+	if s.pending != nil {
+		wire := *s.pending
+		next = &wire
+	}
+	s.mu.Unlock()
+	if next != nil {
+		s.broadcast("approval_request", *next)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
@@ -1131,25 +1316,29 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	running := s.running
-	s.mu.Unlock()
-	if running {
-		writeError(w, http.StatusConflict, "cannot change model while a turn is running")
-		return
-	}
 	if s.Agent == nil {
 		writeError(w, http.StatusServiceUnavailable, "agent is not available")
 		return
 	}
+	if !s.beginBusy() {
+		writeError(w, http.StatusConflict, "cannot change model while a turn is running")
+		return
+	}
+	defer s.endBusy()
 
-	s.mu.Lock()
+	// Agent setters take their own locks and are safe to call without s.mu.
 	if model != "" {
 		s.Agent.SetModel(model)
-		s.model = model
 	}
 	if req.Effort != nil {
 		s.Agent.SetReasoningEffort(effort)
+	}
+
+	s.mu.Lock()
+	if model != "" {
+		s.model = model
+	}
+	if req.Effort != nil {
 		s.effort = effort
 	}
 	s.mu.Unlock()
@@ -1206,12 +1395,13 @@ func (s *Server) handlePermission(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.mu.Lock()
-	if s.running {
-		s.mu.Unlock()
+	if !s.beginBusy() {
 		writeError(w, http.StatusConflict, "cannot change permission mode while a turn is running")
 		return
 	}
+	defer s.endBusy()
+
+	s.mu.Lock()
 	var nextEval *permission.Evaluator
 	if s.Permissions != nil {
 		policy := s.Permissions.Policy()
@@ -1221,9 +1411,6 @@ func (s *Server) handlePermission(w http.ResponseWriter, r *http.Request) {
 		nextEval = permission.New(permission.Policy{Mode: mode, WorkDir: s.WorkDir})
 	}
 	s.Permissions = nextEval
-	if s.Agent != nil {
-		s.Agent.Permissions = nextEval
-	}
 	if s.Config != nil {
 		s.Config.PermissionMode = mode.String()
 	}
@@ -1231,6 +1418,14 @@ func (s *Server) handlePermission(w http.ResponseWriter, r *http.Request) {
 		s.sessionAllowAll = false
 	}
 	s.mu.Unlock()
+
+	if s.Agent != nil {
+		s.Agent.SetPermission(nextEval)
+	}
+	// Keep sub-agents in sync so newly spawned agents inherit the mode change.
+	if s.Subagents != nil {
+		s.Subagents.SetPermission(nextEval)
+	}
 	writeJSON(w, http.StatusOK, s.status())
 }
 
@@ -1247,16 +1442,17 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "agent is not available")
 		return
 	}
-	s.mu.Lock()
-	running := s.running
-	s.mu.Unlock()
-	if running {
+	var req compactRequest
+	_ = decodeJSON(r, &req)
+	// Compaction is a turn-like exclusive operation: claim running atomically
+	// so concurrent prompts see it and queue instead of racing us.
+	if !s.beginExclusiveTurn() {
 		writeError(w, http.StatusConflict, "cannot compact while a turn is running")
 		return
 	}
-	var req compactRequest
-	_ = decodeJSON(r, &req)
+	// Never call into the agent while holding s.mu.
 	res, err := s.Agent.Compact(r.Context(), req.Instructions)
+	s.endExclusiveTurn()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

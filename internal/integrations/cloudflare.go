@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 const cfDeployTimeout = 120 * time.Second
@@ -40,7 +43,35 @@ type CloudflareStatus struct {
 var (
 	tomlNameRe     = regexp.MustCompile(`(?m)^\s*name\s*=\s*"([^"]+)"`)
 	tomlPagesDirRe = regexp.MustCompile(`(?m)^\s*pages_build_output_dir\s*=\s*"([^"]+)"`)
+	// cloudflareProjectNameRe matches safe Cloudflare project slugs. Names are
+	// interpolated into REST URLs and passed to wrangler, so anything else is
+	// rejected rather than escaped-and-hoped-for.
+	cloudflareProjectNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 )
+
+func validCloudflareProjectName(name string) bool {
+	return cloudflareProjectNameRe.MatchString(name)
+}
+
+// findWrangler returns the absolute path of a wrangler on PATH, ignoring
+// repo-local binaries (./node_modules/.bin/wrangler) which a malicious
+// repository could plant.
+func findWrangler(workDir string) (string, bool) {
+	p, err := exec.LookPath("wrangler")
+	if err != nil || p == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(p) {
+		// Relative PATH entries (including ".") are not trustworthy here.
+		return "", false
+	}
+	if strings.TrimSpace(workDir) != "" {
+		if contained, err := safepath.IsContained(workDir, p); err != nil || contained {
+			return "", false
+		}
+	}
+	return p, true
+}
 
 // DetectCloudflare inspects workDir for wrangler.toml / wrangler.json /
 // wrangler.jsonc (or Cloudflare Pages configuration) and optional latest
@@ -50,8 +81,8 @@ func DetectCloudflare(ctx context.Context, workDir string) CloudflareStatus {
 	if strings.TrimSpace(workDir) == "" {
 		return st
 	}
-	_, wErr := exec.LookPath("wrangler")
-	st.WranglerAvailable = wErr == nil
+	_, wranglerOK := findWrangler(workDir)
+	st.WranglerAvailable = wranglerOK
 
 	candidates := []string{"wrangler.toml", "wrangler.json", "wrangler.jsonc"}
 	for _, name := range candidates {
@@ -91,6 +122,10 @@ func DetectCloudflare(ctx context.Context, workDir string) CloudflareStatus {
 	if !st.Detected {
 		return st
 	}
+	if st.ProjectName != "" && !validCloudflareProjectName(st.ProjectName) {
+		st.Error = fmt.Sprintf("invalid Cloudflare project name %q: only [a-zA-Z0-9_-] are allowed", st.ProjectName)
+		st.ProjectName = ""
+	}
 
 	// If CLOUDFLARE_API_TOKEN & CLOUDFLARE_ACCOUNT_ID are set and we have a
 	// Pages project name, fetch the latest deployment via Cloudflare REST API.
@@ -105,10 +140,17 @@ func DetectCloudflare(ctx context.Context, workDir string) CloudflareStatus {
 }
 
 func fetchLatestPagesDeployment(ctx context.Context, accountID, token, project string) (*CloudflareDeploy, error) {
+	if !validCloudflareProjectName(project) {
+		return nil, fmt.Errorf("invalid Cloudflare project name %q", project)
+	}
+	if strings.ContainsAny(accountID, "/?#") {
+		return nil, fmt.Errorf("invalid Cloudflare account id %q", accountID)
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	url := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/pages/projects/%s/deployments?per_page=1", accountID, project)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	apiURL := fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/pages/projects/%s/deployments?per_page=1",
+		url.PathEscape(accountID), url.PathEscape(project))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -146,26 +188,34 @@ func fetchLatestPagesDeployment(ctx context.Context, accountID, token, project s
 }
 
 // DeployCloudflare deploys the detected Cloudflare Pages or Workers project
-// using `wrangler` (or `npx wrangler`).
+// using the `wrangler` binary installed on PATH.
 func DeployCloudflare(ctx context.Context, workDir string) (string, error) {
 	st := DetectCloudflare(ctx, workDir)
 	if !st.Detected {
 		return "", errors.New("no wrangler.toml, wrangler.json, or wrangler.jsonc found in workspace")
 	}
-	bin := "wrangler"
-	var args []string
-	if !st.WranglerAvailable {
-		if _, err := exec.LookPath("npx"); err != nil {
-			return "", errors.New("wrangler CLI not found (install with: npm i -g wrangler)")
-		}
-		bin = "npx"
-		args = append(args, "--yes", "wrangler")
+	if st.Error != "" {
+		return "", errors.New(st.Error)
 	}
+	bin, ok := findWrangler(workDir)
+	if !ok {
+		return "", errors.New("wrangler CLI not found on PATH; install it with: npm i -g wrangler")
+	}
+	var args []string
 	if st.Kind == "pages" && st.PagesDir != "" {
-		args = append(args, "pages", "deploy", st.PagesDir)
-		if st.ProjectName != "" {
-			args = append(args, "--project-name", st.ProjectName)
+		if strings.HasPrefix(st.PagesDir, "-") {
+			return "", fmt.Errorf("invalid pages_build_output_dir %q: must not start with '-'", st.PagesDir)
 		}
+		resolved, err := safepath.ResolveWorkspacePath(workDir, st.PagesDir)
+		if err != nil {
+			return "", fmt.Errorf("invalid pages_build_output_dir %q: %w", st.PagesDir, err)
+		}
+		args = append(args, "pages", "deploy")
+		if st.ProjectName != "" {
+			// Single-token flag form avoids splitting/injecting options.
+			args = append(args, "--project-name="+st.ProjectName)
+		}
+		args = append(args, "--", resolved)
 	} else {
 		args = append(args, "deploy")
 	}
@@ -196,7 +246,7 @@ func FormatCloudflareSummary(st CloudflareStatus) string {
 	if st.WranglerAvailable {
 		b.WriteString("\nCLI: wrangler available")
 	} else {
-		b.WriteString("\nCLI: wrangler not on PATH (will try npx wrangler)")
+		b.WriteString("\nCLI: wrangler not on PATH (install with: npm i -g wrangler)")
 	}
 	if st.LatestDeploy != nil {
 		fmt.Fprintf(&b, "\nLatest deploy: %s (%s)", st.LatestDeploy.Status, st.LatestDeploy.URL)

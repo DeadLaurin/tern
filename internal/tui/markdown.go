@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // MarkdownOptions controls RenderMarkdownWithOptions.
@@ -87,7 +88,11 @@ func (r *markdownRenderer) render(input string) string {
 			if r.st.plain {
 				out = append(out, "---")
 			} else {
-				out = append(out, r.paint(r.st.dim, strings.Repeat("─", minInt(r.width, 40))))
+				ruleWidth := minInt(r.width, 40)
+				if ruleWidth < 0 {
+					ruleWidth = 0
+				}
+				out = append(out, r.paint(r.st.dim, strings.Repeat("─", ruleWidth)))
 			}
 		case strings.HasPrefix(trimmed, ">"):
 			text := strings.TrimSpace(strings.TrimPrefix(trimmed, ">"))
@@ -439,33 +444,71 @@ func stripInlineMarkers(line string) string {
 }
 
 func stripANSI(s string) string {
+	return ansi.Strip(s)
+}
+
+// displayWidth returns the number of terminal cells occupied by s. Tabs are
+// expanded to 8-cell stops so measuring is stable across terminals, while ANSI
+// escapes are ignored and wide CJK/emoji graphemes count as the cells they use.
+func displayWidth(s string) int {
+	if strings.IndexByte(s, '\t') >= 0 {
+		s = expandTabs(s, 8)
+	}
+	return lipgloss.Width(s)
+}
+
+func expandTabs(s string, tabWidth int) string {
+	if tabWidth <= 0 {
+		tabWidth = 8
+	}
 	var b strings.Builder
-	runes := []rune(s)
-	for i := 0; i < len(runes); i++ {
-		if runes[i] == 0x1b {
-			for i < len(runes) && runes[i] != 'm' {
+	b.Grow(len(s))
+	col := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			// Copy the whole escape sequence without advancing the column.
+			start := i
+			i++
+			if i < len(s) && s[i] == '[' {
+				i++
+				for i < len(s) && (s[i] < 0x40 || s[i] > 0x7e) {
+					i++
+				}
+				if i < len(s) {
+					i++
+				}
+			} else if i < len(s) {
 				i++
 			}
+			b.WriteString(s[start:i])
 			continue
 		}
-		b.WriteRune(runes[i])
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == '\t' {
+			spaces := tabWidth - (col % tabWidth)
+			b.WriteString(strings.Repeat(" ", spaces))
+			col += spaces
+			continue
+		}
+		b.WriteRune(r)
+		if r == '\n' || r == '\r' {
+			col = 0
+		} else {
+			col += ansi.StringWidth(string(r))
+		}
 	}
 	return b.String()
 }
 
-func displayWidth(s string) int {
-	return utf8.RuneCountInString(stripANSI(s))
-}
-
 func splitWidth(s string, width int) (string, string) {
 	if width <= 0 {
+		return "", s
+	}
+	if displayWidth(s) <= width {
 		return s, ""
 	}
-	runes := []rune(s)
-	if len(runes) <= width {
-		return s, ""
-	}
-	return string(runes[:width]), string(runes[width:])
+	return ansi.Truncate(s, width, ""), ansi.TruncateLeft(s, width, "")
 }
 
 func indexRune(runes []rune, from int, target rune) int {

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"github.com/charmbracelet/x/ansi"
 	"strings"
 	"time"
 
@@ -61,32 +62,16 @@ func (m *Model) padPane(block string, width, inner, height int) string {
 	return strings.Join(lines, "\n")
 }
 
-// truncateAnsi trims visible runes while preserving ANSI escape sequences.
+// truncateAnsi trims to a display width while preserving ANSI escape
+// sequences and never breaking wide characters.
 func truncateAnsi(s string, width int) string {
-	if width <= 0 || displayWidth(s) <= width {
+	if width <= 0 {
+		return ""
+	}
+	if displayWidth(s) <= width {
 		return s
 	}
-	var b strings.Builder
-	visible := 0
-	runes := []rune(s)
-	for i := 0; i < len(runes); i++ {
-		if runes[i] == 0x1b {
-			for i < len(runes) {
-				b.WriteRune(runes[i])
-				if runes[i] == 'm' {
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if visible >= width {
-			continue
-		}
-		b.WriteRune(runes[i])
-		visible++
-	}
-	return b.String()
+	return ansi.Truncate(s, width, "")
 }
 
 // sidebarView renders the full-height live inspector.

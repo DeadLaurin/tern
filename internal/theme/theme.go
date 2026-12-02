@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // CurrentSchemaVersion is the newest theme schema understood by this build.
@@ -208,9 +210,190 @@ func (t *LoadedTheme) Color(token, fallback string) string {
 var (
 	versionRe = regexp.MustCompile(`(?i)tern-theme-version\s*:\s*(\d+)`)
 	commentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	rootRe    = regexp.MustCompile(`(?is):root\s*\{([^}]*)\}`)
-	tokenRe   = regexp.MustCompile(`(?m)--([A-Za-z0-9_-]+)\s*:\s*([^;]+);?`)
+	// tokenRe deliberately refuses to cross a newline or a semicolon so a
+	// malformed declaration cannot swallow following rules.
+	tokenRe = regexp.MustCompile(`(?m)--([A-Za-z0-9_-]+)\s*:\s*([^;\n]+);?`)
 )
+
+const maxThemeFileBytes = 256 * 1024
+
+var (
+	importRuleRe  = regexp.MustCompile(`(?is)@import\b[^;]*;?`)
+	expressionRe  = regexp.MustCompile(`(?i)expression\s*\(`)
+	urlFuncRe     = regexp.MustCompile(`(?is)url\s*\(\s*(['"]?)([^)'"]*)(['"]?)\s*\)`)
+	externalURLRe = regexp.MustCompile(`(?i)^\s*(?:[a-z][a-z0-9+.-]*:|//|\\)`)
+)
+
+// SanitizeThemeCSS removes constructs that let a theme reach the network,
+// execute script in old engines, or break out of an injected <style> element.
+// Plain CSS variables and ordinary rules are preserved.
+func SanitizeThemeCSS(css string) string {
+	if css == "" {
+		return ""
+	}
+	// Drop @import rules entirely (they load external stylesheets).
+	css = importRuleRe.ReplaceAllString(css, "")
+	// Neutralise legacy expression() script execution.
+	css = expressionRe.ReplaceAllString(css, "blocked(")
+	// Drop external url(...) references but keep fragments and local assets.
+	css = urlFuncRe.ReplaceAllStringFunc(css, func(match string) string {
+		groups := urlFuncRe.FindStringSubmatch(match)
+		if len(groups) < 3 {
+			return "url(\"\")"
+		}
+		target := strings.TrimSpace(groups[2])
+		if target == "" {
+			return "url(\"\")"
+		}
+		if externalURLRe.MatchString(target) {
+			return "url(\"\")"
+		}
+		return match
+	})
+	// Prevent </style> from ending the surrounding style element and neutralise
+	// any embedded script tag markers.
+	css = replaceFold(css, "</style", `<\/style`)
+	css = replaceFold(css, "<script", `\3c script`)
+	return css
+}
+
+func replaceFold(s, old, new string) string {
+	lower := strings.ToLower(s)
+	needle := strings.ToLower(old)
+	var b strings.Builder
+	for {
+		idx := strings.Index(lower, needle)
+		if idx < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:idx])
+		b.WriteString(new)
+		s = s[idx+len(old):]
+		lower = lower[idx+len(old):]
+	}
+}
+
+// topLevelRootBodies returns the bodies of :root { ... } blocks that are not
+// nested inside another block (such as @media). This keeps a light-mode
+// @media block from clobbering the base dark tokens.
+func topLevelRootBodies(css string) []string {
+	var bodies []string
+	depth := 0
+	var quote byte
+	escaped := false
+
+	for i := 0; i < len(css); i++ {
+		c := css[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '{':
+			if depth == 0 && isRootSelector(selectorBefore(css, i)) {
+				end := matchingBrace(css, i)
+				if end < 0 {
+					return bodies
+				}
+				bodies = append(bodies, css[i+1:end])
+				i = end
+				continue
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return bodies
+}
+
+func selectorBefore(css string, brace int) string {
+	start := brace - 1
+	for start >= 0 {
+		switch css[start] {
+		case '}', ';', '{':
+			return strings.TrimSpace(css[start+1 : brace])
+		}
+		start--
+	}
+	return strings.TrimSpace(css[:brace])
+}
+
+func isRootSelector(selector string) bool {
+	return strings.EqualFold(strings.TrimSpace(selector), ":root")
+}
+
+func matchingBrace(css string, open int) int {
+	depth := 0
+	var quote byte
+	escaped := false
+	for i := open; i < len(css); i++ {
+		c := css[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// workspaceThemeVariables reduces a workspace theme to sanitized custom
+// property declarations. Workspace themes are untrusted, so they may set design
+// tokens but may not inject arbitrary selectors, at-rules, or external assets
+// into the web UI.
+func workspaceThemeVariables(css string) string {
+	stripped := commentRe.ReplaceAllString(css, "")
+	var b strings.Builder
+	b.WriteString(":root {\n")
+	for _, root := range topLevelRootBodies(stripped) {
+		for _, token := range tokenRe.FindAllStringSubmatch(root, -1) {
+			name := "--" + token[1]
+			value := strings.TrimSpace(token[2])
+			if value == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "  %s: %s;\n", name, value)
+		}
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
 
 // Load layers <globalConfigDir>/theme.css and <workDir>/.tern/theme.css. Either
 // or both files may be absent; absence is not an error.
@@ -220,20 +403,37 @@ func Load(workDir, globalConfigDir string) (*LoadedTheme, error) {
 		Tokens:        make(map[string]string),
 	}
 
-	var paths []string
+	type themePath struct {
+		path      string
+		workspace bool
+	}
+	var paths []themePath
 	if globalConfigDir != "" {
-		paths = append(paths, filepath.Join(globalConfigDir, ThemeFileName))
+		paths = append(paths, themePath{path: filepath.Join(globalConfigDir, ThemeFileName)})
 	}
 	if workDir != "" {
-		paths = append(paths, filepath.Join(workDir, ".tern", ThemeFileName))
+		paths = append(paths, themePath{
+			path:      filepath.Join(workDir, ".tern", ThemeFileName),
+			workspace: true,
+		})
 	}
 
 	versionFound := false
 	minVersion := CurrentSchemaVersion
 	var cssParts []string
 
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
+	for _, item := range paths {
+		path := item.path
+		var data []byte
+		var err error
+		if item.workspace {
+			// Workspace themes are untrusted input: reject symlinks (including
+			// .tern/theme.css -> ~/.config/tern/credentials.toml), path escapes,
+			// non-regular files, and oversized files.
+			data, _, err = safepath.ReadWorkspaceFileCapped(workDir, path, maxThemeFileBytes, false, true)
+		} else {
+			data, _, err = safepath.ReadRegularFileCapped(path, maxThemeFileBytes, false)
+		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -241,8 +441,12 @@ func Load(workDir, globalConfigDir string) (*LoadedTheme, error) {
 			return nil, fmt.Errorf("read theme %s: %w", path, err)
 		}
 		loaded.Files = append(loaded.Files, path)
-		raw := string(data)
-		cssParts = append(cssParts, raw)
+		raw := SanitizeThemeCSS(string(data))
+		if item.workspace {
+			cssParts = append(cssParts, workspaceThemeVariables(raw))
+		} else {
+			cssParts = append(cssParts, raw)
+		}
 
 		// Read the version header before stripping comments, then strip comments
 		// so commented-out tokens are ignored.
@@ -266,8 +470,8 @@ func Load(workDir, globalConfigDir string) (*LoadedTheme, error) {
 		}
 
 		stripped := commentRe.ReplaceAllString(raw, "")
-		for _, root := range rootRe.FindAllStringSubmatch(stripped, -1) {
-			for _, token := range tokenRe.FindAllStringSubmatch(root[1], -1) {
+		for _, root := range topLevelRootBodies(stripped) {
+			for _, token := range tokenRe.FindAllStringSubmatch(root, -1) {
 				name := "--" + token[1]
 				value := strings.TrimSpace(token[2])
 				if value != "" {

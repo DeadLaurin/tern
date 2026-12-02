@@ -133,6 +133,7 @@ func TestLoadProviderLayering(t *testing.T) {
 		workDir := t.TempDir()
 		writeFile(t, filepath.Join(configDir, "config.toml"), "provider = \"deepseek\"\n")
 		writeFile(t, filepath.Join(workDir, ".tern", "config.toml"), "provider = \"openrouter\"\n")
+		trustWorkspaceForTest(t, configDir, workDir)
 
 		cfg := loadForTest(t, configDir, workDir, nil)
 		if cfg.Provider != "openrouter" || cfg.BaseURL != "https://openrouter.ai/api/v1" {

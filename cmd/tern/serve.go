@@ -24,10 +24,10 @@ const defaultServePort = 7433
 
 // serveOptions is the parsed `tern serve` command line.
 type serveOptions struct {
-	Host       string
-	Port       int
-	LAN        bool
-	LocalOnly  bool
+	Host        string
+	Port        int
+	LAN         bool
+	LocalOnly   bool
 	Password    string
 	Auth        bool
 	NoAuth      bool
@@ -36,11 +36,11 @@ type serveOptions struct {
 	Model       string
 	ModelSet    bool
 	Local       bool
-	Permission string
-	PermSet    bool
-	Continue   bool
-	Resume     string
-	Help       bool
+	Permission  string
+	PermSet     bool
+	Continue    bool
+	Resume      string
+	Help        bool
 }
 
 func printServeUsage(w io.Writer) {
@@ -50,13 +50,13 @@ Usage:
   tern serve [flags]
 
 Flags:
-      --host <addr>         bind address (default 0.0.0.0 — local + LAN)
+      --host <addr>         bind address (default 127.0.0.1 — loopback only)
       --port <n>            HTTP port (default 7433)
-      --lan                 bind to 0.0.0.0 (default)
+      --lan                 bind to 0.0.0.0 (LAN); enables password auth unless --no-auth
       --local-only          shorthand for --host 127.0.0.1
       --password <pw>       optional login password (or set TERN_SERVE_PASSWORD)
       --auth                generate a random login password automatically
-      --no-auth             disable login password even if TERN_SERVE_PASSWORD is set
+      --no-auth             disable login password (even on non-loopback binds)
       --provider <name>     provider preset (deepseek, openrouter, openai, groq, ollama, ...)
       --model <name>        model name
       --local               use Ollama at http://localhost:11434/v1
@@ -67,7 +67,7 @@ Flags:
 }
 
 func parseServeArgs(args []string) (*serveOptions, error) {
-	opts := &serveOptions{Host: "0.0.0.0", Port: defaultServePort}
+	opts := &serveOptions{Host: "127.0.0.1", Port: defaultServePort}
 	fs := flag.NewFlagSet("tern serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.Host, "host", opts.Host, "bind address")
@@ -345,7 +345,10 @@ func resolveServeAuth(opts *serveOptions, envPassword string) (password string, 
 	if password != "" {
 		return password, true, false, nil
 	}
-	if opts.Auth {
+	// Binding to anything other than loopback exposes the agent to the
+	// network, so authentication is enabled automatically unless the user
+	// explicitly opted out with --no-auth.
+	if opts.Auth || !isLoopbackHost(opts.Host) {
 		generatedPassword, genErr := serve.GeneratePassword()
 		if genErr != nil {
 			return "", false, false, fmt.Errorf("generate password: %w (pass --password)", genErr)
@@ -383,7 +386,8 @@ func printServeBanner(w io.Writer, version string, port int, host, password stri
 	case generated:
 		fmt.Fprintf(w, "  %-11s %s\n", "password", password+"  (generated)")
 	default:
-		fmt.Fprintf(w, "  %-11s %s\n", "password", password)
+		// Never echo a user-supplied password in the startup banner.
+		fmt.Fprintf(w, "  %-11s %s\n", "password", "configured (via --password or TERN_SERVE_PASSWORD)")
 	}
 
 	effort := cfg.ReasoningEffort

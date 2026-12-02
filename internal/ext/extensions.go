@@ -157,7 +157,11 @@ func (t ExtensionTool) Execute(ctx context.Context, workDir string, args json.Ra
 	errOut := strings.TrimSpace(stderr.String())
 
 	switch {
-	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+	case runErr == nil:
+		// A command that exited 0 is successful even if the deadline elapsed
+		// concurrently; do not misreport it as a timeout.
+		return out, nil
+	case commandTimedOut(runErr, runCtx.Err()):
 		msg := fmt.Sprintf("ext: tool %q timed out after %s", t.Name, timeout)
 		if errOut != "" {
 			msg += ": " + errOut
@@ -165,7 +169,7 @@ func (t ExtensionTool) Execute(ctx context.Context, workDir string, args json.Ra
 		return "", fmt.Errorf("%s: %w", msg, context.DeadlineExceeded)
 	case ctx.Err() != nil:
 		return "", fmt.Errorf("ext: tool %q canceled: %w", t.Name, ctx.Err())
-	case runErr != nil:
+	default:
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
 			code := exitErr.ExitCode()
@@ -181,7 +185,6 @@ func (t ExtensionTool) Execute(ctx context.Context, workDir string, args json.Ra
 		}
 		return "", fmt.Errorf("ext: run tool %q: %w", t.Name, runErr)
 	}
-	return out, nil
 }
 
 // ExtensionSet is a collection of extensions with aggregate accessors.
@@ -694,9 +697,17 @@ func isGitSource(source string) bool {
 }
 
 func cloneExtensionSource(source, dest string) error {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return errors.New("ext: git clone source is required")
+	}
+	if strings.HasPrefix(source, "-") {
+		return fmt.Errorf("ext: refusing git clone source starting with '-': %q", source)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", source, dest)
+	// -- terminates options so the source can never be parsed as a flag.
+	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--", source, dest)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -718,6 +729,12 @@ func copyExtensionTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
+		// Refuse symlinks entirely: a cloned repository must not be able to
+		// smuggle links (e.g. to ~/.ssh or /etc) into the config directory.
+		if info.Mode()&os.ModeSymlink != 0 {
+			rel, _ := filepath.Rel(srcClean, path)
+			return fmt.Errorf("refusing to copy symlink %q into extension directory", rel)
+		}
 		rel, err := filepath.Rel(srcClean, path)
 		if err != nil {
 			return err
@@ -737,12 +754,6 @@ func copyExtensionTree(src, dst string) error {
 		switch {
 		case info.IsDir():
 			return os.MkdirAll(target, info.Mode().Perm())
-		case info.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, target)
 		case info.Mode().IsRegular():
 			return copyFile(path, target, info.Mode().Perm())
 		default:

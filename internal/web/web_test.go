@@ -184,7 +184,7 @@ func TestFetchHTML(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := Fetch(context.Background(), server.URL, FetchOptions{})
+	result, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client()})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestFetchJSONPrettyPrinted(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := Fetch(context.Background(), server.URL, FetchOptions{})
+	result, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client()})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -240,7 +240,7 @@ func TestFetchPlainText(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := Fetch(context.Background(), server.URL, FetchOptions{})
+	result, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client()})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -261,7 +261,7 @@ func TestFetchBinaryRejected(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := Fetch(context.Background(), server.URL, FetchOptions{})
+	result, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client()})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestFetchRedirects(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	result, err := Fetch(context.Background(), server.URL+"/old", FetchOptions{MaxRedirects: 3})
+	result, err := Fetch(context.Background(), server.URL+"/old", FetchOptions{HTTPClient: server.Client(), MaxRedirects: 3})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestFetchRedirectLimit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := Fetch(context.Background(), server.URL, FetchOptions{MaxRedirects: 2})
+	_, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client(), MaxRedirects: 2})
 	if err == nil {
 		t.Fatal("expected redirect limit error")
 	}
@@ -326,7 +326,7 @@ func TestFetchTruncationMarker(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := Fetch(context.Background(), server.URL, FetchOptions{MaxOutputChars: 20})
+	result, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client(), MaxOutputChars: 20})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -351,7 +351,7 @@ func TestFetchDownloadCap(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := Fetch(context.Background(), server.URL, FetchOptions{MaxBytes: 10})
+	result, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client(), MaxBytes: 10})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -376,7 +376,7 @@ func TestFetchTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := Fetch(ctx, server.URL, FetchOptions{Timeout: 5 * time.Second})
+	_, err := Fetch(ctx, server.URL, FetchOptions{HTTPClient: server.Client(), Timeout: 5 * time.Second})
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -394,7 +394,7 @@ func TestFetchCancelledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := Fetch(ctx, server.URL, FetchOptions{})
+	_, err := Fetch(ctx, server.URL, FetchOptions{HTTPClient: server.Client()})
 	if err == nil {
 		t.Fatal("expected cancellation error")
 	}
@@ -419,7 +419,7 @@ func TestFetchHTTPError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := Fetch(context.Background(), server.URL, FetchOptions{})
+	_, err := Fetch(context.Background(), server.URL, FetchOptions{HTTPClient: server.Client()})
 	if err == nil {
 		t.Fatal("expected HTTP error")
 	}

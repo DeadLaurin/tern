@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // Scope values identify where a context file came from.
@@ -64,23 +66,32 @@ func LoadProjectInstructions(workDir, globalConfigDir string) ([]InstructionFile
 	var files []InstructionFile
 	seen := make(map[string]struct{})
 
+	const maxInstructionBytes = 1 << 20
+
 	appendFile := func(path, scope string) error {
 		path = filepath.Clean(path)
 		if _, ok := seen[path]; ok {
 			return nil
 		}
-		info, err := os.Stat(path)
+
+		var (
+			data []byte
+			err  error
+		)
+		if scope == ScopeProject {
+			// Contain each instruction file to its own directory so a symlink in
+			// the workspace (or any repository ancestor) cannot read an arbitrary
+			// file outside it. Non-regular files (FIFOs/devices) are rejected and
+			// reads are capped.
+			dir := filepath.Dir(path)
+			data, _, err = safepath.ReadWorkspaceFileCapped(dir, filepath.Base(path), maxInstructionBytes, false, false)
+		} else {
+			data, _, err = safepath.ReadRegularFileCapped(path, maxInstructionBytes, false)
+		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
-			return fmt.Errorf("context: stat instruction file %s: %w", path, err)
-		}
-		if info.IsDir() {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
 			return fmt.Errorf("context: read instruction file %s: %w", path, err)
 		}
 		seen[path] = struct{}{}

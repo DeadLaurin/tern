@@ -72,7 +72,39 @@ func (e *APIError) Unwrap() error {
 	return nil
 }
 
-const defaultDeepSeekBaseURL = "https://api.deepseek.com"
+const (
+	defaultDeepSeekBaseURL = "https://api.deepseek.com"
+
+	// maxSSELineBytes bounds a single SSE line so malformed or malicious
+	// streams cannot force unbounded allocations.
+	maxSSELineBytes = 16 << 20
+	// maxToolCallIndex is an exclusive upper bound for tool-call indices.
+	maxToolCallIndex = 1024
+	// defaultResponseHeaderTimeout bounds the wait for response headers. It
+	// does not limit the total duration of a streaming response.
+	defaultResponseHeaderTimeout = 90 * time.Second
+	// maxRetryAfter caps server-requested retry waits so hostile or buggy
+	// Retry-After values cannot overflow time.Duration or stall for hours.
+	maxRetryAfter = 60 * time.Second
+)
+
+func newProviderHTTPClient(timeout time.Duration) *http.Client {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	var cloned *http.Transport
+	if ok {
+		cloned = transport.Clone()
+	} else {
+		cloned = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	headerTimeout := defaultResponseHeaderTimeout
+	if timeout > 0 && timeout < headerTimeout {
+		headerTimeout = timeout
+	}
+	cloned.ResponseHeaderTimeout = headerTimeout
+	return &http.Client{Timeout: timeout, Transport: cloned}
+}
+
+var defaultProviderHTTPClient = newProviderHTTPClient(0)
 
 // DeepSeekClient implements Provider against DeepSeek's OpenAI-compatible
 // chat completions API.
@@ -192,7 +224,7 @@ func (c *DeepSeekClient) Stream(ctx context.Context, req ChatRequest) (<-chan St
 func (c *DeepSeekClient) doWithRetry(ctx context.Context, body []byte) (*http.Response, error) {
 	client := c.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultProviderHTTPClient
 	}
 	endpoint := c.endpoint()
 	attempts := c.maxRetries() + 1
@@ -354,26 +386,74 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// parseRetryAfter accepts either a delay in seconds or an HTTP date.
+// parseRetryAfter accepts either a delay in seconds or an HTTP date. The
+// returned delay is always non-negative and capped at maxRetryAfter.
 func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(value); err == nil {
-		if seconds < 0 {
-			seconds = 0
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		maxSeconds := int64(maxRetryAfter / time.Second)
+		if seconds >= maxSeconds {
+			return maxRetryAfter
 		}
 		return time.Duration(seconds) * time.Second
 	}
+	if isASCIIDigits(value) {
+		// Numeric but too large for int64: cap rather than wrapping.
+		return maxRetryAfter
+	}
 	if when, err := http.ParseTime(value); err == nil {
 		d := when.Sub(now)
-		if d < 0 {
+		if d <= 0 {
 			return 0
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
 		}
 		return d
 	}
 	return 0
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// readBoundedSSELine reads one newline-terminated line without allowing the
+// line to grow beyond max bytes. The returned line retains its trailing
+// newline, matching bufio.Reader.ReadString semantics.
+func readBoundedSSELine(reader *bufio.Reader, max int) (string, error) {
+	var buf []byte
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if len(buf)+len(fragment) > max {
+			return "", fmt.Errorf("provider: SSE line exceeds %d bytes", max)
+		}
+		buf = append(buf, fragment...)
+		switch {
+		case err == nil:
+			return string(buf), nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF):
+			return string(buf), io.EOF
+		default:
+			return string(buf), err
+		}
+	}
 }
 
 // ParseSSEStream parses an OpenAI/DeepSeek SSE stream. It emits reasoning,
@@ -396,7 +476,7 @@ func parseSSEStream(ctx context.Context, r io.Reader, out chan<- StreamEvent, lo
 			return err
 		}
 
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readBoundedSSELine(reader, maxSSELineBytes)
 		if len(line) > 0 {
 			line = strings.TrimSuffix(line, "\n")
 			line = strings.TrimSuffix(line, "\r")
@@ -452,6 +532,12 @@ func emitDone(ctx context.Context, out chan<- StreamEvent, finishReason string) 
 }
 
 func handleSSEChunk(ctx context.Context, out chan<- StreamEvent, chunk sseChunk, logger func(string)) (string, error) {
+	if msg := sseErrorText(chunk.Error); msg != "" {
+		perr := fmt.Errorf("provider: stream error: %s", msg)
+		emitEvent(ctx, out, StreamEvent{Type: EventError, Err: perr})
+		return "", perr
+	}
+
 	finishReason := ""
 	for _, choice := range chunk.Choices {
 		delta := choice.Delta
@@ -472,6 +558,11 @@ func handleSSEChunk(ctx context.Context, out chan<- StreamEvent, chunk sseChunk,
 			}
 		}
 		for _, tc := range delta.ToolCalls {
+			if tc.Index < 0 || tc.Index >= maxToolCallIndex {
+				perr := fmt.Errorf("provider: invalid tool call index %d in SSE stream (want 0..%d)", tc.Index, maxToolCallIndex-1)
+				emitEvent(ctx, out, StreamEvent{Type: EventError, Err: perr})
+				return finishReason, perr
+			}
 			ev := StreamEvent{
 				Type:          EventToolCallDelta,
 				ToolCallIndex: tc.Index,
@@ -551,7 +642,47 @@ type sseChunk struct {
 		Delta        sseDelta `json:"delta"`
 		FinishReason string   `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *sseUsage `json:"usage"`
+	Usage *sseUsage       `json:"usage"`
+	Error json.RawMessage `json:"error"`
+}
+
+// sseErrorText extracts a human-readable error from an SSE frame's top-level
+// "error" field, which may be a string or an API error object.
+func sseErrorText(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return strings.TrimSpace(text)
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+		Detail  string `json:"detail"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		parts := make([]string, 0, 3)
+		message := obj.Message
+		if message == "" {
+			message = obj.Detail
+		}
+		if message != "" {
+			parts = append(parts, message)
+		}
+		if obj.Type != "" {
+			parts = append(parts, "type="+obj.Type)
+		}
+		if obj.Code != nil {
+			parts = append(parts, fmt.Sprintf("code=%v", obj.Code))
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " ")
+		}
+	}
+	return trimmed
 }
 
 type sseDelta struct {

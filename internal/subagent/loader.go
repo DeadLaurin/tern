@@ -8,6 +8,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/tern-agent/tern/internal/config"
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // Loader discovers built-in and custom agent definitions.
@@ -24,13 +27,25 @@ import (
 //	---
 //	You are the documentation sub-agent...
 //
-// Files are loaded from <globalConfigDir>/agents/*.md and then
-// <workDir>/.tern/agents/*.md. Later definitions (project) override earlier
-// ones (global, then built-in) with the same name.
+// Files are loaded from <globalConfigDir>/agents/*.md and then, only when the
+// workspace is trusted, <workDir>/.tern/agents/*.md. Later definitions
+// (project) override earlier ones (global, then built-in) with the same name.
+// Built-in read-only agents are never overridable.
 type Loader struct {
 	GlobalConfigDir string
 	WorkDir         string
+
+	// TrustCheck overrides the workspace trust evaluation used before loading
+	// project .tern/agents files. When nil, config.IsWorkspaceTrusted is used.
+	// It exists so tests (and embedders with their own trust UI) can supply a
+	// policy without changing the on-disk trust store.
+	TrustCheck func(workDir string) (bool, error)
 }
+
+// maxAgentFileBytes caps how much of an agent markdown file is read. Agent
+// files are prompts, not data files; anything larger is rejected rather than
+// risking unbounded memory use from a hostile workspace.
+const maxAgentFileBytes = 1 << 20 // 1 MiB
 
 // NewLoader returns a loader rooted at the given config and work directories.
 func NewLoader(globalConfigDir, workDir string) *Loader {
@@ -44,21 +59,23 @@ func (l *Loader) Load() ([]Definition, error) {
 		byName[def.Name] = def
 	}
 
-	dirs := make([]string, 0, 2)
 	if strings.TrimSpace(l.GlobalConfigDir) != "" {
-		dirs = append(dirs, filepath.Join(l.GlobalConfigDir, "agents"))
-	}
-	if strings.TrimSpace(l.WorkDir) != "" {
-		dirs = append(dirs, filepath.Join(l.WorkDir, ".tern", "agents"))
-	}
-
-	for _, dir := range dirs {
-		defs, err := loadDir(dir)
+		defs, err := loadDir(filepath.Join(l.GlobalConfigDir, "agents"), "", false)
 		if err != nil {
 			return nil, err
 		}
-		for _, def := range defs {
-			byName[def.Name] = def
+		l.apply(byName, defs)
+	}
+	if strings.TrimSpace(l.WorkDir) != "" {
+		// Project agent files are executable configuration: only discover them
+		// in an explicitly trusted workspace. Untrusted or unverifiable
+		// workspaces silently fall back to global and built-in definitions.
+		if l.workspaceTrusted() {
+			defs, err := loadDir(filepath.Join(l.WorkDir, ".tern", "agents"), l.WorkDir, true)
+			if err != nil {
+				return nil, err
+			}
+			l.apply(byName, defs)
 		}
 	}
 
@@ -68,6 +85,29 @@ func (l *Loader) Load() ([]Definition, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// workspaceTrusted reports whether project agent files may be loaded. Any
+// trust-store or manifest error is treated as untrusted (fail closed).
+func (l *Loader) workspaceTrusted() bool {
+	check := l.TrustCheck
+	if check == nil {
+		check = config.IsWorkspaceTrusted
+	}
+	trusted, err := check(l.WorkDir)
+	return err == nil && trusted
+}
+
+// apply merges custom definitions into byName. Built-in read-only agents are
+// security boundaries: a project or global markdown file may never replace
+// them, regardless of the overrides it declares.
+func (l *Loader) apply(byName map[string]Definition, defs []Definition) {
+	for _, def := range defs {
+		if base, ok := byName[def.Name]; ok && base.Builtin && base.ReadOnly {
+			continue
+		}
+		byName[def.Name] = def
+	}
 }
 
 // List is an alias for Load.
@@ -93,7 +133,7 @@ func LoadDefinitions(globalConfigDir, workDir string) ([]Definition, error) {
 	return NewLoader(globalConfigDir, workDir).Load()
 }
 
-func loadDir(dir string) ([]Definition, error) {
+func loadDir(dir, workspaceRoot string, secure bool) ([]Definition, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -113,7 +153,7 @@ func loadDir(dir string) ([]Definition, error) {
 	defs := make([]Definition, 0, len(names))
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		def, err := loadFile(path)
+		def, err := loadFile(path, workspaceRoot, secure)
 		if err != nil {
 			return nil, err
 		}
@@ -131,8 +171,16 @@ type agentFrontMatter struct {
 	permission  string
 }
 
-func loadFile(path string) (Definition, error) {
-	data, err := os.ReadFile(path)
+func loadFile(path, workspaceRoot string, secure bool) (Definition, error) {
+	resolved := path
+	if secure {
+		var err error
+		resolved, _, err = safepath.ResolveExistingRegularFile(workspaceRoot, path, false)
+		if err != nil {
+			return Definition{}, fmt.Errorf("subagent: refusing agent file %s: %w", path, err)
+		}
+	}
+	data, _, err := safepath.ReadRegularFileCapped(resolved, maxAgentFileBytes, false)
 	if err != nil {
 		return Definition{}, fmt.Errorf("subagent: read agent %s: %w", path, err)
 	}
@@ -159,16 +207,12 @@ func loadFile(path string) (Definition, error) {
 
 	tools := normalizeToolNames(fm.tools)
 	permission := strings.TrimSpace(fm.permission)
-	readOnly := permission == "plan"
+	readOnly := permission == "plan" || !hasMutatingTools(tools)
 	if len(tools) == 0 {
 		// Custom agents default to the read-only exploration tool set unless
 		// they explicitly ask for mutating tools.
 		tools = []string{"bash", "glob", "grep", "ls", "read"}
-	}
-	for _, t := range tools {
-		if t == "bash" && permission == "plan" {
-			readOnly = true
-		}
+		readOnly = true
 	}
 	return Definition{
 		Name:         name,
@@ -182,6 +226,16 @@ func loadFile(path string) (Definition, error) {
 		Builtin:      false,
 		Source:       path,
 	}, nil
+}
+
+func hasMutatingTools(names []string) bool {
+	for _, name := range names {
+		switch name {
+		case "write", "edit", "multi_edit":
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeToolNames(names []string) []string {

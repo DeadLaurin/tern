@@ -17,6 +17,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
 
 // Mode is the coarse permission mode of a session.
@@ -388,7 +390,7 @@ func (e *Evaluator) Check(req CheckRequest) Decision {
 		}
 	}
 	if command != "" {
-		if pat, ok := matchAnyBash(p.AllowBash, command); ok {
+		if pat, ok := matchAllowBash(p.AllowBash, command); ok {
 			return decide(Allow(fmt.Sprintf("command %q is allowed by rule %q", command, pat)))
 		}
 	}
@@ -463,25 +465,39 @@ func firstNonEmpty(vals ...string) string {
 }
 
 // isInsideWorkspace reports whether path resolves to workDir or one of its
-// descendants.
+// descendants. Symlinks are resolved component by component, preserving the
+// operating system's meaning of ".." after a symlink, so a symlinked parent
+// directory cannot smuggle a new file outside the workspace.
 func isInsideWorkspace(path, workDir string) bool {
-	if workDir == "" {
+	if strings.TrimSpace(workDir) == "" {
 		return false
 	}
-	absWork, err := filepath.Abs(workDir)
+	target := expandHome(strings.TrimSpace(path))
+	if target == "" {
+		return false
+	}
+	if !isPathAbs(target) {
+		target = strings.TrimRight(workDir, string(filepath.Separator)) + string(filepath.Separator) + target
+	}
+	root, err := resolvePathSymlinkAware(workDir)
 	if err != nil {
 		return false
 	}
-	absPath := expandHome(path)
-	if !isPathAbs(absPath) {
-		absPath = filepath.Join(absWork, absPath)
-	} else if resolved, err := filepath.Abs(absPath); err == nil {
-		absPath = resolved
-	}
-	absPath = filepath.Clean(absPath)
-	rel, err := filepath.Rel(absWork, absPath)
+	resolved, err := resolvePathSymlinkAware(target)
 	if err != nil {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	// ResolveWithAncestors is still used as the shared deepest-ancestor
+	// resolver (it is idempotent on already-resolved paths), and IsContained
+	// applies the normalized, case-folded comparison.
+	resolved, err = safepath.ResolveWithAncestors(resolved)
+	if err != nil {
+		return false
+	}
+	root, err = safepath.ResolveWithAncestors(root)
+	if err != nil {
+		return false
+	}
+	contained, err := safepath.IsContained(root, resolved)
+	return err == nil && contained
 }

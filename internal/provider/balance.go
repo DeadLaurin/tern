@@ -163,7 +163,7 @@ func (c *DeepSeekClient) balanceHTTPClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return &http.Client{Timeout: 12 * time.Second}
+	return newProviderHTTPClient(12 * time.Second)
 }
 
 func (c *DeepSeekClient) doBalanceGET(ctx context.Context, endpoint string) (*http.Response, error) {

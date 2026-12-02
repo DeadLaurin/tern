@@ -2,8 +2,10 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -168,11 +170,75 @@ func (m *Model) handleAgentPeekKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
-// agentPeekChild returns the persisted child transcript belonging to id.
-func (m *Model) agentPeekChild(id string) *session.Session {
+const agentPeekPollInterval = 400 * time.Millisecond
+
+// agentPeekCache stores the last parsed persisted transcript for one child
+// agent. The file is only re-read when its size or modification time changes,
+// and at most once per poll interval.
+type agentPeekCache struct {
+	child    *session.Session
+	path     string
+	modTime  time.Time
+	size     int64
+	messages []provider.Message
+	checked  time.Time
+	found    bool
+}
+
+// agentPeekMessages returns the persisted child messages, using the cache
+// unless the child JSONL changed.
+func (m *Model) agentPeekMessages(id string) []provider.Message {
 	if m.opts.Session == nil || strings.TrimSpace(id) == "" {
 		return nil
 	}
+	if m.peekCache == nil {
+		m.peekCache = make(map[string]*agentPeekCache)
+	}
+	cache := m.peekCache[id]
+	if cache == nil {
+		cache = &agentPeekCache{}
+		m.peekCache[id] = cache
+	}
+	now := time.Now()
+	if now.Sub(cache.checked) < agentPeekPollInterval {
+		return cache.messages
+	}
+	cache.checked = now
+
+	if cache.child != nil && cache.path != "" {
+		if info, err := os.Stat(cache.path); err == nil {
+			if info.ModTime().Equal(cache.modTime) && info.Size() == cache.size && cache.messages != nil {
+				return cache.messages
+			}
+			// Same file, newer contents: parse it exactly once.
+			cache.messages = cache.child.ReplayMessages()
+			cache.modTime = info.ModTime()
+			cache.size = info.Size()
+			return cache.messages
+		}
+		// The cached path vanished; rediscover the child below.
+		cache.child = nil
+		cache.found = false
+	}
+
+	child := m.findPeekChild(id)
+	if child == nil {
+		cache.messages = nil
+		cache.found = false
+		return nil
+	}
+	cache.child = child
+	cache.path = child.Path()
+	cache.messages = child.ReplayMessages()
+	if info, err := os.Stat(cache.path); err == nil {
+		cache.modTime = info.ModTime()
+		cache.size = info.Size()
+	}
+	cache.found = true
+	return cache.messages
+}
+
+func (m *Model) findPeekChild(id string) *session.Session {
 	children, err := m.opts.Session.ListChildren()
 	if err != nil {
 		return nil
@@ -194,6 +260,17 @@ func (m *Model) agentPeekChild(id string) *session.Session {
 	return match
 }
 
+// agentPeekChild returns the persisted child transcript belonging to id.
+// It shares the throttled cache with agentPeekMessages so callers never trigger
+// an extra child-directory scan.
+func (m *Model) agentPeekChild(id string) *session.Session {
+	_ = m.agentPeekMessages(id)
+	if cache := m.peekCache[id]; cache != nil {
+		return cache.child
+	}
+	return nil
+}
+
 // agentPeekTranscript assembles persisted child messages plus the live stream
 // and tool trail so the modal works while an agent is still running.
 func (m *Model) agentPeekTranscript(id string) []string {
@@ -212,10 +289,8 @@ func (m *Model) agentPeekTranscript(id string) []string {
 		lines = append(lines, strings.Split(strings.TrimRight(block, "\n"), "\n")...)
 	}
 
-	if child := m.agentPeekChild(id); child != nil {
-		for _, msg := range child.ReplayMessages() {
-			addBlock(m.agentPeekMessage(msg, width))
-		}
+	for _, msg := range m.agentPeekMessages(id) {
+		addBlock(m.agentPeekMessage(msg, width))
 	}
 
 	block := m.agents[id]

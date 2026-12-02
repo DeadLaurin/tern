@@ -1,6 +1,10 @@
 package config
 
-import "strings"
+import (
+	"net"
+	"net/url"
+	"strings"
+)
 
 // ProviderPreset describes a built-in model provider.
 type ProviderPreset struct {
@@ -137,47 +141,112 @@ func LookupProvider(name string) (ProviderPreset, bool) {
 	return ProviderPreset{}, false
 }
 
+// presetInferenceOrder is the order in which hosts are matched when inferring a
+// provider from a base URL. Presets with an empty BaseURL are skipped.
+var presetInferenceOrder = []string{
+	"gemini",
+	"openrouter",
+	"openai",
+	"groq",
+	"xai",
+	"mistral",
+	"together",
+	"deepseek",
+	"ollama",
+	"lmstudio",
+}
+
 // InferProviderFromBaseURL maps a provider base URL to a preset name. An empty
 // base URL maps to the default provider, and an unrecognised non-empty base
 // URL maps to "custom".
+//
+// Matching uses the parsed URL host (and port), never a substring search, so
+// hosts such as https://evil.example/api.deepseek.com cannot spoof a preset.
 func InferProviderFromBaseURL(baseURL string) string {
 	trimmed := strings.TrimSpace(baseURL)
 	if trimmed == "" {
 		return "deepseek"
 	}
-	lower := strings.ToLower(trimmed)
-
-	switch {
-	case strings.Contains(lower, "generativelanguage.googleapis.com"):
-		return "gemini"
-	case strings.Contains(lower, "openrouter.ai"):
-		return "openrouter"
-	case strings.Contains(lower, "api.openai.com"):
-		return "openai"
-	case strings.Contains(lower, "api.groq.com"):
-		return "groq"
-	case strings.Contains(lower, "api.x.ai"):
-		return "xai"
-	case strings.Contains(lower, "api.mistral.ai"):
-		return "mistral"
-	case strings.Contains(lower, "api.together.xyz"):
-		return "together"
-	case strings.Contains(lower, "api.deepseek.com"):
-		return "deepseek"
-	case isLoopbackURL(lower) && strings.Contains(lower, ":11434"):
-		return "ollama"
-	case isLoopbackURL(lower) && strings.Contains(lower, ":1234"):
-		return "lmstudio"
-	default:
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
 		return "custom"
 	}
-}
-
-func isLoopbackURL(lower string) bool {
-	for _, host := range []string{"localhost", "127.0.0.1", "[::1]", "0.0.0.0"} {
-		if strings.Contains(lower, host) {
-			return true
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "custom"
+	}
+	for _, name := range presetInferenceOrder {
+		if BaseURLMatchesPreset(name, trimmed) {
+			return name
 		}
 	}
-	return false
+	return "custom"
+}
+
+// IsLoopbackHost reports whether host (a URL hostname without a port) is the
+// literal "localhost" or a loopback IP address. It never performs substring
+// matching, so "localhost.evil.example" is not considered loopback.
+func IsLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// BaseURLMatchesPreset reports whether baseURL resolves to exactly the host and
+// port of the named provider preset. It returns false for unknown providers or
+// unparseable URLs.
+func BaseURLMatchesPreset(providerName, baseURL string) bool {
+	preset, ok := LookupProvider(providerName)
+	if !ok || strings.TrimSpace(preset.BaseURL) == "" {
+		return false
+	}
+	return baseURLMatches(baseURL, preset.BaseURL)
+}
+
+// IsCanonicalPresetBaseURL is an alias for BaseURLMatchesPreset, kept for
+// callers that prefer an explicit name at security boundaries.
+func IsCanonicalPresetBaseURL(providerName, baseURL string) bool {
+	return BaseURLMatchesPreset(providerName, baseURL)
+}
+
+func baseURLMatches(candidate, canonical string) bool {
+	cu, err := url.Parse(strings.TrimSpace(candidate))
+	if err != nil || cu.Host == "" {
+		return false
+	}
+	pu, err := url.Parse(strings.TrimSpace(canonical))
+	if err != nil || pu.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(cu.Scheme, pu.Scheme) {
+		return false
+	}
+
+	cHost := strings.ToLower(cu.Hostname())
+	pHost := strings.ToLower(pu.Hostname())
+	if IsLoopbackHost(pHost) {
+		if !IsLoopbackHost(cHost) {
+			return false
+		}
+	} else if cHost != pHost {
+		return false
+	}
+
+	return normalizedPort(cu) == normalizedPort(pu)
+}
+
+func normalizedPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }

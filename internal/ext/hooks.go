@@ -318,7 +318,10 @@ func (r *Runner) runHook(ctx context.Context, cfg HookConfig, in HookInput) (Hoo
 	res.Stderr = stderr.String()
 	res.Message = firstNonEmpty(res.Stdout, res.Stderr)
 
-	timedOut := errors.Is(hctx.Err(), context.DeadlineExceeded)
+	// Only treat the run as timed out when the process did not exit cleanly.
+	// A command that finished with exit code 0 just as the deadline elapsed
+	// must not be misreported as a timeout.
+	timedOut := commandTimedOut(runErr, hctx.Err())
 	res.TimedOut = timedOut
 
 	switch {
@@ -362,6 +365,13 @@ func (r *Runner) runHook(ctx context.Context, cfg HookConfig, in HookInput) (Hoo
 }
 
 const maxHookOutput = 64 << 10 // 64 KiB per stream
+
+// commandTimedOut reports whether a command should be treated as timed out. A
+// clean exit (runErr == nil) wins over a concurrently elapsed deadline: the
+// command finished successfully, so it was not killed by the timeout.
+func commandTimedOut(runErr, ctxErr error) bool {
+	return runErr != nil && errors.Is(ctxErr, context.DeadlineExceeded)
+}
 
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {

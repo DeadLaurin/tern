@@ -1,7 +1,7 @@
 package tui
 
 import (
-	"fmt"
+	"context"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -76,25 +76,33 @@ func (m *Model) resetClickTargets() {
 	m.agentsPanelAbsRows = nil
 }
 
-// copyText copies one message and reports a compact confirmation in the status
-// line. clipboardFn is injectable so tests never touch the real clipboard.
-func (m *Model) copyText(text string) {
+// copyText copies one message asynchronously and reports a compact
+// confirmation when the clipboard helper finishes. clipboardFn is injectable so
+// tests never touch the real clipboard.
+func (m *Model) copyText(text string) tea.Cmd {
 	if strings.TrimSpace(text) == "" {
 		m.statusMsg = "Nothing to copy"
 		m.dirty = true
-		return
+		return nil
 	}
 	fn := m.clipboardFn
 	if fn == nil {
 		fn = copyToClipboard
 	}
-	if err := fn(text); err != nil {
-		m.statusMsg = "Copy failed: " + err.Error()
-		m.dirty = true
-		return
+	chars := len([]rune(text))
+	baseCtx := m.commandContext()
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(baseCtx, clipboardTimeout)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- fn(text) }()
+		select {
+		case err := <-done:
+			return clipboardResultMsg{chars: chars, err: err}
+		case <-ctx.Done():
+			return clipboardResultMsg{chars: chars, err: ctx.Err()}
+		}
 	}
-	m.statusMsg = fmt.Sprintf("Copied message (%d chars)", len([]rune(text)))
-	m.dirty = true
 }
 
 // entryCopyText is the payload a right-click on an entry places on the
@@ -127,15 +135,15 @@ func (m *Model) entryAtLine(line int) *transcriptEntry {
 }
 
 // handleTranscriptMouse resolves clicks inside the chat viewport.
-func (m *Model) handleTranscriptMouse(msg tea.MouseMsg) bool {
+func (m *Model) handleTranscriptMouse(msg tea.MouseMsg) (bool, tea.Cmd) {
 	if m.width <= 0 || m.height <= 0 || m.viewport.Height <= 0 {
-		return false
+		return false, nil
 	}
 	if msg.Y < 0 || msg.Y >= m.viewport.Height {
-		return false
+		return false, nil
 	}
 	if msg.X < m.viewportX || msg.X >= m.viewportX+m.viewport.Width {
-		return false
+		return false, nil
 	}
 	docLine := msg.Y + m.viewport.YOffset
 	localCol := msg.X - m.viewportX
@@ -143,14 +151,13 @@ func (m *Model) handleTranscriptMouse(msg tea.MouseMsg) bool {
 	switch msg.Button {
 	case tea.MouseButtonRight:
 		if entry == nil {
-			return false
+			return false, nil
 		}
 		text := entryCopyText(entry)
 		if strings.TrimSpace(text) == "" {
-			return false
+			return false, nil
 		}
-		m.copyText(text)
-		return true
+		return true, m.copyText(text)
 	case tea.MouseButtonLeft:
 		// Always arm drag-to-select on left press inside the transcript so
 		// dragging across any text highlights and copies it on release.
@@ -165,7 +172,7 @@ func (m *Model) handleTranscriptMouse(msg tea.MouseMsg) bool {
 		m.selToggledReasoning = false
 
 		if entry == nil {
-			return true
+			return true, nil
 		}
 		if entry.kind == entryReasoning {
 			m.selToggledReasoning = true
@@ -178,16 +185,16 @@ func (m *Model) handleTranscriptMouse(msg tea.MouseMsg) bool {
 				m.statusMsg = "Thinking expanded"
 			}
 			m.dirty = true
-			return true
+			return true, nil
 		}
 		if entry.kind == entryTool {
 			entry.expanded = !entry.expanded
 			m.dirty = true
-			return true
+			return true, nil
 		}
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func (m *Model) clearSelection() {
@@ -223,21 +230,22 @@ func (m *Model) updateTranscriptSelection(msg tea.MouseMsg) {
 	m.dirty = true
 }
 
-func (m *Model) finishTranscriptSelection(msg tea.MouseMsg) {
+func (m *Model) finishTranscriptSelection(msg tea.MouseMsg) tea.Cmd {
 	if !m.selDragging {
-		return
+		return nil
 	}
 	if m.selActive {
 		m.updateTranscriptSelection(msg)
 	}
 	m.selDragging = false
 	if !m.selActive {
-		return
+		return nil
 	}
 	selected := m.extractSelectedText()
-	if strings.TrimSpace(selected) != "" {
-		m.copyText(selected)
+	if strings.TrimSpace(selected) == "" {
+		return nil
 	}
+	return m.copyText(selected)
 }
 
 func (m *Model) normalizedSelection() (sLine, sCol, eLine, eCol int) {
@@ -309,13 +317,13 @@ func (m *Model) applySelectionHighlight(rendered string) string {
 }
 
 // handleStatusMouse resolves clicks on the bottom status bar.
-func (m *Model) handleStatusMouse(msg tea.MouseMsg) bool {
+func (m *Model) handleStatusMouse(msg tea.MouseMsg) (bool, tea.Cmd) {
 	if msg.Y != m.statusY {
-		return false
+		return false, nil
 	}
 	x := msg.X - m.statusX
 	if x < 0 {
-		return false
+		return false, nil
 	}
 	for _, hit := range m.statusHits {
 		if x < hit.start || x >= hit.end {
@@ -323,7 +331,7 @@ func (m *Model) handleStatusMouse(msg tea.MouseMsg) bool {
 		}
 		switch hit.action {
 		case actionStatusModel:
-			m.openModelModal()
+			return true, m.openModelModal()
 		case actionStatusYolo:
 			m.toggleYolo()
 		case actionStatusPanel:
@@ -340,59 +348,41 @@ func (m *Model) handleStatusMouse(msg tea.MouseMsg) bool {
 			m.statusMsg = "Jumped to latest"
 			m.dirty = true
 		default:
-			return false
+			return false, nil
 		}
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // handleSidebarMouse opens the sub-agent passport for a click on its sidebar
 // row. The whole sidebar to the right of the divider is accepted so the click
 // target is forgiving.
-func (m *Model) handleSidebarMouse(msg tea.MouseMsg) bool {
+func (m *Model) handleSidebarMouse(msg tea.MouseMsg) (bool, tea.Cmd) {
 	if !m.twoPane() || msg.X < m.sidebarX {
-		return false
+		return false, nil
 	}
 	// Row 1 in the right-hand inspector is the active model line right under
 	// "CONTEXT & STATS". Clicking it cycles models immediately on DeepSeek (or
 	// opens the provider's model picker on multi-model providers).
 	if msg.Y == 1 {
-		m.cycleQuickModel()
-		return true
+		return true, m.cycleQuickModel()
 	}
 	if target, ok := m.sidebarGitRows[msg.Y]; ok && target != "" {
+		var cmd tea.Cmd
 		switch target {
 		case "__commit__":
-			m.openGitModal("", true)
+			cmd = m.openGitModal("", true)
 		case "__open__":
-			m.openGitModal("", false)
+			cmd = m.openGitModal("", false)
 		default:
-			m.openGitModal(target, false)
+			cmd = m.openGitModal(target, false)
 		}
-		if m.bus != nil {
-			diffCmd := m.loadSelectedGitDiff()
-			statusCmd := m.fetchGitStatusCmd(true)
-			if diffCmd != nil {
-				go func() {
-					if res := diffCmd(); res != nil {
-						m.bus.Push(res)
-					}
-				}()
-			}
-			if statusCmd != nil {
-				go func() {
-					if res := statusCmd(); res != nil {
-						m.bus.Push(res)
-					}
-				}()
-			}
-		}
-		return true
+		return true, cmd
 	}
 	id, ok := m.sidebarAgentRows[msg.Y]
 	if !ok || id == "" {
-		return false
+		return false, nil
 	}
 	for i, candidate := range m.agentOrder {
 		if candidate == id {
@@ -402,7 +392,7 @@ func (m *Model) handleSidebarMouse(msg tea.MouseMsg) bool {
 		}
 	}
 	m.openAgentPeek(id)
-	return true
+	return true, nil
 }
 
 // handleOverlayMouse resolves clicks on approval buttons and ask options.
@@ -443,18 +433,26 @@ func (m *Model) handleOverlayMouse(msg tea.MouseMsg) bool {
 }
 
 // handleModalMouse selects a row in the active centered list modal.
-func (m *Model) handleModalMouse(msg tea.MouseMsg) bool {
+func (m *Model) handleModalMouse(msg tea.MouseMsg) (bool, tea.Cmd) {
 	if len(m.modalAbsRows) == 0 {
-		return false
+		return false, nil
 	}
 	row, ok := m.modalAbsRows[msg.Y]
 	if !ok {
-		return false
+		return false, nil
+	}
+	if m.activeModal == modalGit {
+		if row < 0 || row >= len(m.gitStatus.Files) {
+			return false, nil
+		}
+		m.gitModal.fileIndex = row
+		m.dirty = true
+		return true, m.loadSelectedGitDiff()
 	}
 	m.modal.index = row
 	m.clampActiveModalIndex()
 	m.dirty = true
-	return true
+	return true, nil
 }
 
 func (m *Model) clampActiveModalIndex() {
@@ -563,15 +561,15 @@ func maxLineWidth(view string) int {
 // handleEditorMouse handles left-click (cursor positioning + drag-to-select)
 // and right-click (copy selection or entire unsent draft prompt) inside the
 // bottom input editor box.
-func (m *Model) handleEditorMouse(msg tea.MouseMsg) bool {
+func (m *Model) handleEditorMouse(msg tea.MouseMsg) (bool, tea.Cmd) {
 	if m.editorH <= 0 || m.editorW <= 0 {
-		return false
+		return false, nil
 	}
 	if msg.Y < m.editorY || msg.Y >= m.editorY+m.editorH {
-		return false
+		return false, nil
 	}
 	if msg.X < m.editorX || msg.X >= m.editorX+m.editorW {
-		return false
+		return false, nil
 	}
 	switch msg.Button {
 	case tea.MouseButtonRight:
@@ -582,10 +580,9 @@ func (m *Model) handleEditorMouse(msg tea.MouseMsg) bool {
 		if strings.TrimSpace(text) == "" {
 			m.statusMsg = "Draft prompt is empty"
 			m.dirty = true
-			return true
+			return true, nil
 		}
-		m.copyText(text)
-		return true
+		return true, m.copyText(text)
 	case tea.MouseButtonLeft:
 		offset := m.editorOffsetAt(msg.X, msg.Y)
 		m.ed.SetCursor(offset)
@@ -594,9 +591,9 @@ func (m *Model) handleEditorMouse(msg tea.MouseMsg) bool {
 		m.ed.selStart = offset
 		m.ed.selEnd = offset
 		m.dirty = true
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func (m *Model) editorOffsetAt(x, y int) int {
@@ -622,38 +619,42 @@ func (m *Model) updateEditorSelection(msg tea.MouseMsg) {
 	m.dirty = true
 }
 
-func (m *Model) finishEditorSelection(msg tea.MouseMsg) {
+func (m *Model) finishEditorSelection(msg tea.MouseMsg) tea.Cmd {
 	if !m.edSelDragging {
-		return
+		return nil
 	}
 	m.updateEditorSelection(msg)
 	m.edSelDragging = false
 	if sel := m.ed.SelectedText(); sel != "" {
-		m.copyText(sel)
+		return m.copyText(sel)
 	}
+	return nil
 }
 
-func (m *Model) handleLeftClick(msg tea.MouseMsg) bool {
+func (m *Model) handleLeftClick(msg tea.MouseMsg) (bool, tea.Cmd) {
 	if m.pendingApproval != nil || m.pendingAsk != nil {
 		if m.handleOverlayMouse(msg) {
-			return true
+			return true, nil
 		}
-		return false
+		return false, nil
 	}
 	if m.agentsPanel {
-		return m.handleAgentsPanelMouse(msg)
+		if m.handleAgentsPanelMouse(msg) {
+			return true, nil
+		}
+		return false, nil
 	}
 	if m.activeModal != modalNone {
 		return m.handleModalMouse(msg)
 	}
-	if m.handleStatusMouse(msg) {
-		return true
+	if handled, cmd := m.handleStatusMouse(msg); handled {
+		return true, cmd
 	}
-	if m.handleSidebarMouse(msg) {
-		return true
+	if handled, cmd := m.handleSidebarMouse(msg); handled {
+		return true, cmd
 	}
-	if m.handleEditorMouse(msg) {
-		return true
+	if handled, cmd := m.handleEditorMouse(msg); handled {
+		return true, cmd
 	}
 	return m.handleTranscriptMouse(msg)
 }

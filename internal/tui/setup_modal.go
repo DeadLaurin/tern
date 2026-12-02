@@ -181,6 +181,15 @@ func (m *Model) activeProviderFieldBuf(opt providerOption, ps *providerSetupStat
 
 func (m *Model) handleProviderModalKey(msg tea.KeyMsg) tea.Cmd {
 	ps := &m.modal.providerSetup
+	if msg.Type == tea.KeyCtrlC {
+		wasFirstRun := ps.firstRun
+		m.closeModal()
+		if wasFirstRun || m.needsSetup {
+			m.shutdownCommands()
+			return tea.Quit
+		}
+		return nil
+	}
 	if ps.step == providerStepSelect {
 		return m.handleProviderSelectKey(msg)
 	}

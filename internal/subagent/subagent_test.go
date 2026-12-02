@@ -281,7 +281,7 @@ You are the project docs agent.
 `)
 	writeFile(t, filepath.Join(work, ".tern", "agents", "audit.md"), "Audit the code.\n")
 
-	defs, err := LoadDefinitions(global, work)
+	defs, err := (&Loader{GlobalConfigDir: global, WorkDir: work, TrustCheck: func(string) (bool, error) { return true, nil }}).Load()
 	if err != nil {
 		t.Fatal(err)
 	}

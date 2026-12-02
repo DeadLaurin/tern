@@ -36,6 +36,7 @@ type editor struct {
 	lastRows        []editorRowSpan
 	lastTopOffset   int
 	lastPrefixWidth int
+	lastWrapWidth   int
 
 	// Optional mouse drag selection inside the unsent prompt buffer.
 	selActive bool
@@ -44,9 +45,11 @@ type editor struct {
 }
 
 type editorRowSpan struct {
-	start int
-	end   int
-	runes []rune
+	start     int
+	end       int
+	runes     []rune
+	hasCursor bool
+	cursorCol int
 }
 
 type searchState struct {
@@ -153,6 +156,11 @@ func (e *editor) OffsetAt(localRow, localCol int) int {
 	if col <= 0 {
 		return span.start
 	}
+	// The cursor marker is inserted into the rendered row and occupies one
+	// cell. Clicks to its right are therefore shifted one column left.
+	if span.hasCursor && col > span.cursorCol {
+		col--
+	}
 	w := 0
 	for i, r := range span.runes {
 		rw := displayWidth(string(r))
@@ -191,6 +199,7 @@ func (e *editor) InsertRunes(s string) {
 	if s == "" {
 		return
 	}
+	e.deleteSelected()
 	runes := []rune(strings.ReplaceAll(s, "\r\n", "\n"))
 	e.text = append(e.text[:e.cursor], append(runes, e.text[e.cursor:]...)...)
 	e.cursor += len(runes)
@@ -201,8 +210,43 @@ func (e *editor) InsertRunes(s string) {
 // InsertNewline inserts a newline at the cursor.
 func (e *editor) InsertNewline() { e.InsertRunes("\n") }
 
-// Backspace deletes the rune before the cursor.
+// deleteSelected removes the active selection and places the cursor at its
+// start. It reports whether anything was deleted.
+func (e *editor) deleteSelected() bool {
+	lo, hi, ok := e.selectionBounds()
+	if !ok {
+		return false
+	}
+	e.text = append(e.text[:lo], e.text[hi:]...)
+	e.cursor = lo
+	e.ClearSelection()
+	e.resetHistoryNav()
+	e.suggestions = nil
+	return true
+}
+
+func (e *editor) selectionBounds() (int, int, bool) {
+	if !e.selActive {
+		return 0, 0, false
+	}
+	lo, hi := e.selStart, e.selEnd
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	lo = clampInt(lo, 0, len(e.text))
+	hi = clampInt(hi, 0, len(e.text))
+	if lo >= hi {
+		return 0, 0, false
+	}
+	return lo, hi, true
+}
+
+// Backspace deletes the selection when one is active, otherwise the rune
+// before the cursor.
 func (e *editor) Backspace() {
+	if e.deleteSelected() {
+		return
+	}
 	if e.cursor <= 0 {
 		return
 	}
@@ -212,8 +256,12 @@ func (e *editor) Backspace() {
 	e.suggestions = nil
 }
 
-// DeleteForward deletes the rune under the cursor.
+// DeleteForward deletes the selection when one is active, otherwise the rune
+// under the cursor.
 func (e *editor) DeleteForward() {
+	if e.deleteSelected() {
+		return
+	}
 	if e.cursor >= len(e.text) {
 		return
 	}
@@ -262,54 +310,80 @@ func (e *editor) MoveLineEnd() {
 	e.noteManualCursorMove()
 }
 
-// MoveUp moves the cursor up one line, preferring history navigation when the
-// cursor is already on the first line. While browsing a recalled multi-line
-// entry, an untouched cursor steps straight to the previous history entry just
-// like zsh.
+// visualRows returns the soft-wrapped visual rows for the current buffer.
+func (e *editor) visualRows(width int) []editorRowSpan {
+	if width < 2 {
+		width = 80
+	}
+	if len(e.text) == 0 {
+		return nil
+	}
+	rawLines := strings.Split(string(e.text), "\n")
+	lineStarts := lineStartOffsets(e.text)
+	var rows []editorRowSpan
+	for li, raw := range rawLines {
+		runes := []rune(raw)
+		wrapped := softWrapRunes(runes, width)
+		offset := 0
+		for _, seg := range wrapped {
+			start := lineStarts[li] + offset
+			rows = append(rows, editorRowSpan{
+				start: start,
+				end:   start + len(seg),
+				runes: seg,
+			})
+			offset += len(seg)
+		}
+	}
+	return rows
+}
+
+func (e *editor) currentVisualRow(rows []editorRowSpan) int {
+	for i, row := range rows {
+		last := i == len(rows)-1
+		if e.cursor >= row.start && (e.cursor < row.end || (last && e.cursor == row.end)) {
+			return i
+		}
+	}
+	return len(rows) - 1
+}
+
+// MoveUp moves the cursor up one visual row, then falls back to history when
+// already on the first wrapped row. While browsing a recalled multi-line entry,
+// an untouched cursor steps straight to the previous history entry just like
+// zsh.
 func (e *editor) MoveUp() bool {
 	if e.historyBrowsing && !e.historyCursorMoved {
 		return e.HistoryPrev()
 	}
-	isFirstLine := true
-	for i := 0; i < e.cursor && i < len(e.text); i++ {
-		if e.text[i] == '\n' {
-			isFirstLine = false
-			break
-		}
+	rows := e.visualRows(e.lastWrapWidth)
+	row := e.currentVisualRow(rows)
+	if row > 0 {
+		col := e.cursor - rows[row].start
+		target := rows[row-1]
+		e.cursor = clampInt(target.start+col, target.start, target.end)
+		e.noteManualCursorMove()
+		return false
 	}
-	if isFirstLine {
-		return e.HistoryPrev()
-	}
-	col := e.cursor - e.lineStart()
-	e.cursor = e.lineStart()
-	if e.cursor > 0 {
-		e.cursor-- // move onto the newline
-		e.cursor = e.lineStart()
-	}
-	e.cursor = clampInt(e.cursor+col, e.lineStart(), e.lineEnd())
-	e.noteManualCursorMove()
-	return false
+	return e.HistoryPrev()
 }
 
-// MoveDown moves the cursor down one line, preferring history navigation when
-// the cursor is on the last line. While browsing an untouched recalled entry it
-// steps forward through history immediately.
+// MoveDown moves the cursor down one visual row, then falls back to history
+// when already on the last wrapped row.
 func (e *editor) MoveDown() bool {
 	if e.historyBrowsing && !e.historyCursorMoved {
 		return e.HistoryNext()
 	}
-	if e.CursorLine() >= e.LineCount()-1 {
-		return e.HistoryNext()
-	}
-	col := e.cursor - e.lineStart()
-	end := e.lineEnd()
-	if end >= len(e.text) {
+	rows := e.visualRows(e.lastWrapWidth)
+	row := e.currentVisualRow(rows)
+	if row >= 0 && row < len(rows)-1 {
+		col := e.cursor - rows[row].start
+		target := rows[row+1]
+		e.cursor = clampInt(target.start+col, target.start, target.end)
+		e.noteManualCursorMove()
 		return false
 	}
-	e.cursor = end + 1
-	e.cursor = clampInt(e.cursor+col, e.lineStart(), e.lineEnd())
-	e.noteManualCursorMove()
-	return false
+	return e.HistoryNext()
 }
 
 // DeleteWordBackward deletes the previous word.
@@ -617,6 +691,7 @@ func (e *editor) View(width int, st styles) string {
 	if available < 4 {
 		available = 4
 	}
+	e.lastWrapWidth = available
 
 	// Empty editor: render placeholder cleanly on row 0.
 	e.lastPrefixWidth = displayWidth(promptPrefix)
@@ -704,9 +779,11 @@ func (e *editor) View(width int, st styles) string {
 
 		for _, vr := range vrows {
 			e.lastRows = append(e.lastRows, editorRowSpan{
-				start: vr.start,
-				end:   vr.end,
-				runes: vr.runes,
+				start:     vr.start,
+				end:       vr.end,
+				runes:     vr.runes,
+				hasCursor: vr.hasCursor,
+				cursorCol: vr.cursorCol,
 			})
 			prefix := contPrefix
 			if vr.isFirst {
@@ -804,7 +881,33 @@ func renderEditorRow(runes []rune, rowStart int, hasCursor bool, cursorCol int, 
 		}
 		return string(runes)
 	}
-	return string(runes[:lo]) + "\x1b[7m" + string(runes[lo:hi]) + "\x1b[27m" + string(runes[hi:])
+	// Keep the cursor visible while a selection is active. The marker is
+	// inserted at its real position so typing/backspace feedback stays obvious.
+	marker := "▌"
+	var b strings.Builder
+	inSelection := false
+	for i, r := range runes {
+		if hasCursor && i == cursorCol {
+			b.WriteString(marker)
+		}
+		if i >= lo && i < hi {
+			if !inSelection {
+				b.WriteString("\x1b[7m")
+				inSelection = true
+			}
+		} else if inSelection {
+			b.WriteString("\x1b[27m")
+			inSelection = false
+		}
+		b.WriteRune(r)
+	}
+	if hasCursor && cursorCol >= len(runes) {
+		b.WriteString(marker)
+	}
+	if inSelection {
+		b.WriteString("\x1b[27m")
+	}
+	return b.String()
 }
 
 func insertCursor(line string, col int, st styles) string {

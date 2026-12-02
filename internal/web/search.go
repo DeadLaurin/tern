@@ -59,8 +59,9 @@ type Searcher interface {
 // backends that need credentials when the matching environment variable is
 // set. A nil client selects a default client with a 30s timeout.
 func NewSearcher(backend, endpoint, apiKey string, client *http.Client) (Searcher, error) {
+	clientProvided := client != nil
 	if client == nil {
-		client = &http.Client{Timeout: defaultSearchTimeout}
+		client = NewSafeHTTPClient(defaultSearchTimeout)
 	}
 	backend = strings.ToLower(strings.TrimSpace(backend))
 	endpoint = strings.TrimSpace(endpoint)
@@ -68,8 +69,10 @@ func NewSearcher(backend, endpoint, apiKey string, client *http.Client) (Searche
 
 	switch backend {
 	case BackendBrave:
+		keyFromEnv := false
 		if apiKey == "" {
 			apiKey = strings.TrimSpace(envOr(EnvBraveAPIKey, ""))
+			keyFromEnv = apiKey != ""
 		}
 		if apiKey == "" {
 			return nil, fmt.Errorf("web: brave search requires an API key (set %s or pass one explicitly)", EnvBraveAPIKey)
@@ -77,10 +80,20 @@ func NewSearcher(backend, endpoint, apiKey string, client *http.Client) (Searche
 		if endpoint == "" {
 			endpoint = DefaultBraveEndpoint
 		}
+		if err := validateSearchEndpoint(endpoint, clientProvided); err != nil {
+			return nil, fmt.Errorf("web: brave search: %w", err)
+		}
+		if keyFromEnv && !hasCanonicalSearchHost(endpoint, DefaultBraveEndpoint) {
+			// An environment key belongs to the canonical API host. Never
+			// leak it to a user-supplied custom endpoint.
+			apiKey = ""
+		}
 		return &BraveSearcher{APIKey: apiKey, Endpoint: endpoint, Client: client}, nil
 	case BackendTavily:
+		keyFromEnv := false
 		if apiKey == "" {
 			apiKey = strings.TrimSpace(envOr(EnvTavilyAPIKey, ""))
+			keyFromEnv = apiKey != ""
 		}
 		if apiKey == "" {
 			return nil, fmt.Errorf("web: tavily search requires an API key (set %s or pass one explicitly)", EnvTavilyAPIKey)
@@ -88,15 +101,27 @@ func NewSearcher(backend, endpoint, apiKey string, client *http.Client) (Searche
 		if endpoint == "" {
 			endpoint = DefaultTavilyEndpoint
 		}
+		if err := validateSearchEndpoint(endpoint, clientProvided); err != nil {
+			return nil, fmt.Errorf("web: tavily search: %w", err)
+		}
+		if keyFromEnv && !hasCanonicalSearchHost(endpoint, DefaultTavilyEndpoint) {
+			apiKey = ""
+		}
 		return &TavilySearcher{APIKey: apiKey, Endpoint: endpoint, Client: client}, nil
 	case BackendSearXNG:
 		if endpoint == "" {
 			return nil, fmt.Errorf("web: searxng search requires an endpoint URL")
 		}
+		if err := validateSearchEndpoint(endpoint, clientProvided); err != nil {
+			return nil, fmt.Errorf("web: searxng search: %w", err)
+		}
 		return &SearXNGSearcher{Endpoint: endpoint, Client: client}, nil
 	case BackendDuckDuckGo, "ddg":
 		if endpoint == "" {
 			endpoint = DefaultDuckDuckGoEndpoint
+		}
+		if err := validateSearchEndpoint(endpoint, clientProvided); err != nil {
+			return nil, fmt.Errorf("web: duckduckgo search: %w", err)
 		}
 		return &DuckDuckGoSearcher{Endpoint: endpoint, Client: client}, nil
 	case "":
@@ -119,7 +144,31 @@ func searchClient(client *http.Client) *http.Client {
 	if client != nil {
 		return client
 	}
-	return &http.Client{Timeout: defaultSearchTimeout}
+	return NewSafeHTTPClient(defaultSearchTimeout)
+}
+
+// validateSearchEndpoint applies SSRF checks unless the caller supplied a
+// custom client (which unit tests use to reach an httptest server on loopback).
+func validateSearchEndpoint(endpoint string, clientProvided bool) error {
+	if clientProvided {
+		return nil
+	}
+	return CheckSafeURL(endpoint)
+}
+
+// hasCanonicalSearchHost reports whether endpoint points at the same API host
+// as canonical (over HTTPS). It is used to decide whether an environment API
+// key may be attached.
+func hasCanonicalSearchHost(endpoint, canonical string) bool {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil {
+		return false
+	}
+	c, err := url.Parse(canonical)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), c.Hostname())
 }
 
 func normalizedMaxResults(maxResults int) int {
@@ -214,6 +263,9 @@ func (s *BraveSearcher) Search(ctx context.Context, query string, maxResults int
 	if endpoint == "" {
 		endpoint = DefaultBraveEndpoint
 	}
+	if err := validateSearchEndpoint(endpoint, s.Client != nil); err != nil {
+		return nil, fmt.Errorf("web: brave search: %w", err)
+	}
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("web: brave search: invalid endpoint: %w", err)
@@ -287,6 +339,9 @@ func (s *TavilySearcher) Search(ctx context.Context, query string, maxResults in
 	endpoint := strings.TrimSpace(s.Endpoint)
 	if endpoint == "" {
 		endpoint = DefaultTavilyEndpoint
+	}
+	if err := validateSearchEndpoint(endpoint, s.Client != nil); err != nil {
+		return nil, fmt.Errorf("web: tavily search: %w", err)
 	}
 	n := normalizedMaxResults(maxResults)
 	if n > 20 {
@@ -376,6 +431,9 @@ func (s *SearXNGSearcher) Search(ctx context.Context, query string, maxResults i
 	if endpoint == "" {
 		return nil, fmt.Errorf("web: searxng search: endpoint is required")
 	}
+	if err := validateSearchEndpoint(endpoint, s.Client != nil); err != nil {
+		return nil, fmt.Errorf("web: searxng search: %w", err)
+	}
 
 	u, err := url.Parse(endpoint + "/search")
 	if err != nil {
@@ -431,6 +489,9 @@ func (s *DuckDuckGoSearcher) Search(ctx context.Context, query string, maxResult
 	endpoint := strings.TrimSpace(s.Endpoint)
 	if endpoint == "" {
 		endpoint = DefaultDuckDuckGoEndpoint
+	}
+	if err := validateSearchEndpoint(endpoint, s.Client != nil); err != nil {
+		return nil, fmt.Errorf("web: duckduckgo search: %w", err)
 	}
 	u, err := url.Parse(endpoint)
 	if err != nil {

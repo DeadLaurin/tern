@@ -24,6 +24,7 @@ const (
 	helperModeBlock   = "hook-block"
 	helperModeSleep   = "hook-sleep"
 	helperModeMCPSvr  = "mcp-stdio"
+	helperModeMCPHold = "mcp-stdio-hold-stdout"
 	helperModeExtTool = "ext-tool"
 )
 
@@ -52,6 +53,8 @@ func runHelper() {
 		helperHookSleep()
 	case helperModeMCPSvr:
 		helperMCPStdio()
+	case helperModeMCPHold:
+		helperMCPStdioHoldStdout()
 	case helperModeExtTool:
 		helperExtTool()
 	default:

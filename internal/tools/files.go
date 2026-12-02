@@ -13,7 +13,24 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/tern-agent/tern/internal/safepath"
 )
+
+// File-size caps keep a single tool call from exhausting memory or blocking on
+// a non-regular file.
+const (
+	maxReadFileBytes = 20 << 20 // 20 MiB
+	maxEditFileBytes = 10 << 20 // 10 MiB
+	maxGrepFileBytes = 20 << 20 // 20 MiB
+)
+
+// readCappedFile reads at most max bytes and refuses FIFOs, devices, sockets
+// and directories before opening them.
+func readCappedFile(path string, max int64) ([]byte, error) {
+	data, _, err := safepath.ReadRegularFileCapped(path, max, false)
+	return data, err
+}
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -222,7 +239,7 @@ type readArgs struct {
 }
 
 // Execute implements Tool.
-func (t *ReadTool) Execute(_ context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
+func (t *ReadTool) Execute(ctx context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
 	var args readArgs
 	if err := decodeArgs(raw, &args); err != nil {
 		return Result{}, fmt.Errorf("read: invalid arguments: %w", err)
@@ -233,11 +250,14 @@ func (t *ReadTool) Execute(_ context.Context, env ExecEnv, raw json.RawMessage) 
 	if args.Limit < 0 {
 		return Result{}, errors.New("read: limit must be positive")
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, fmt.Errorf("read: %w", err)
+	}
 	abs, err := resolvePath(env, args.Path)
 	if err != nil {
 		return Result{}, fmt.Errorf("read: %w", err)
 	}
-	data, err := os.ReadFile(abs)
+	data, err := readCappedFile(abs, maxReadFileBytes)
 	if err != nil {
 		return Result{}, fmt.Errorf("read: %w", err)
 	}
@@ -384,7 +404,7 @@ type editArgs struct {
 }
 
 // Execute implements Tool.
-func (t *EditTool) Execute(_ context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
+func (t *EditTool) Execute(ctx context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
 	var args editArgs
 	if err := decodeArgs(raw, &args); err != nil {
 		return Result{}, fmt.Errorf("edit: invalid arguments: %w", err)
@@ -395,11 +415,14 @@ func (t *EditTool) Execute(_ context.Context, env ExecEnv, raw json.RawMessage) 
 	if args.OldString == "" {
 		return Result{}, errors.New("edit: old_string must not be empty")
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, fmt.Errorf("edit: %w", err)
+	}
 	abs, err := resolvePath(env, args.Path)
 	if err != nil {
 		return Result{}, fmt.Errorf("edit: %w", err)
 	}
-	original, err := os.ReadFile(abs)
+	original, err := readCappedFile(abs, maxEditFileBytes)
 	if err != nil {
 		return Result{}, fmt.Errorf("edit: %w", err)
 	}
@@ -501,7 +524,7 @@ type multiEditArgs struct {
 }
 
 // Execute implements Tool.
-func (t *MultiEditTool) Execute(_ context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
+func (t *MultiEditTool) Execute(ctx context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
 	var args multiEditArgs
 	if err := decodeArgs(raw, &args); err != nil {
 		return Result{}, fmt.Errorf("multi_edit: invalid arguments: %w", err)
@@ -512,11 +535,14 @@ func (t *MultiEditTool) Execute(_ context.Context, env ExecEnv, raw json.RawMess
 	if len(args.Edits) == 0 {
 		return Result{}, errors.New("multi_edit: edits must contain at least one edit")
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, fmt.Errorf("multi_edit: %w", err)
+	}
 	abs, err := resolvePath(env, args.Path)
 	if err != nil {
 		return Result{}, fmt.Errorf("multi_edit: %w", err)
 	}
-	original, err := os.ReadFile(abs)
+	original, err := readCappedFile(abs, maxEditFileBytes)
 	if err != nil {
 		return Result{}, fmt.Errorf("multi_edit: %w", err)
 	}
@@ -718,7 +744,7 @@ type globArgs struct {
 }
 
 // Execute implements Tool.
-func (t *GlobTool) Execute(_ context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
+func (t *GlobTool) Execute(ctx context.Context, env ExecEnv, raw json.RawMessage) (Result, error) {
 	var args globArgs
 	if err := decodeArgs(raw, &args); err != nil {
 		return Result{}, fmt.Errorf("glob: invalid arguments: %w", err)
@@ -749,6 +775,9 @@ func (t *GlobTool) Execute(_ context.Context, env ExecEnv, raw json.RawMessage) 
 		}
 	} else {
 		walkErr := filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			if err != nil {
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
@@ -871,6 +900,13 @@ func (t *GrepTool) Execute(ctx context.Context, env ExecEnv, raw json.RawMessage
 	if err != nil {
 		return Result{}, fmt.Errorf("grep: %w", err)
 	}
+	baseInfo, err := os.Stat(base)
+	if err != nil {
+		return Result{}, fmt.Errorf("grep: %w", err)
+	}
+	if !baseInfo.IsDir() && !baseInfo.Mode().IsRegular() {
+		return Result{}, fmt.Errorf("grep: %w: %s", safepath.ErrNotRegularFile, base)
+	}
 
 	var (
 		lines []string
@@ -919,7 +955,8 @@ func grepWithRipgrep(ctx context.Context, rgPath, base string, args grepArgs, ma
 		dir = filepath.Dir(base)
 		target = filepath.Base(base)
 	}
-	cmdArgs := []string{"--line-number", "--no-heading", "--color", "never", "--no-messages"}
+	cmdArgs := []string{"--line-number", "--no-heading", "--color", "never", "--no-messages",
+		"--max-filesize", "20M"}
 	if args.IgnoreCase {
 		cmdArgs = append(cmdArgs, "--ignore-case")
 	}
@@ -979,6 +1016,9 @@ func grepPureGo(ctx context.Context, base string, args grepArgs, maxResults int)
 		files = append(files, base)
 	} else {
 		err = filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			if err != nil {
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
@@ -1014,14 +1054,10 @@ func grepPureGo(ctx context.Context, base string, args grepArgs, maxResults int)
 
 	results := make([]string, 0, maxResults)
 	for _, file := range files {
-		if ctx.Err() != nil {
-			return results, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return results, err
 		}
-		info, err := os.Stat(file)
-		if err != nil || info.Size() > 2<<20 {
-			continue
-		}
-		data, err := os.ReadFile(file)
+		data, err := readCappedFile(file, maxGrepFileBytes)
 		if err != nil || looksBinary(data) {
 			continue
 		}
@@ -1034,6 +1070,9 @@ func grepPureGo(ctx context.Context, base string, args grepArgs, maxResults int)
 			display = filepath.Base(file)
 		}
 		for i, line := range splitLines(string(data)) {
+			if err := ctx.Err(); err != nil {
+				return results, err
+			}
 			if !re.MatchString(line) {
 				continue
 			}

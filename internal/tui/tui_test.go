@@ -59,6 +59,16 @@ func submitText(t *testing.T, m *Model, text string) tea.Cmd {
 	return press(t, m, tea.KeyEnter)
 }
 
+func runCmd(t *testing.T, m *Model, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		return
+	}
+	if msg := cmd(); msg != nil {
+		m.Update(msg)
+	}
+}
+
 func TestSlashCommandDispatch(t *testing.T) {
 	t.Run("help", func(t *testing.T) {
 		m := newTestModel(t, Options{})
@@ -2123,7 +2133,7 @@ func TestRightClickMessageCopiesToClipboard(t *testing.T) {
 		t.Fatal("user entry span was not recorded")
 	}
 	y := span.start - m.viewport.YOffset
-	clickAt(m, m.viewportX+2, y, tea.MouseButtonRight)
+	runCmd(t, m, clickAt(m, m.viewportX+2, y, tea.MouseButtonRight))
 	if copied != user.text {
 		t.Fatalf("clipboard got %q, want %q", copied, user.text)
 	}
@@ -2144,7 +2154,7 @@ func TestRightClickMessageCopiesToClipboard(t *testing.T) {
 	if y < 0 {
 		t.Fatal("assistant entry span was not recorded")
 	}
-	clickAt(m, m.viewportX+2, y, tea.MouseButtonRight)
+	runCmd(t, m, clickAt(m, m.viewportX+2, y, tea.MouseButtonRight))
 	if copied != assistant.text {
 		t.Fatalf("clipboard got %q, want %q", copied, assistant.text)
 	}
@@ -2662,7 +2672,8 @@ func TestMouseDragSelectAndCopyInTranscript(t *testing.T) {
 	// Press at col 0, drag to col 9 ("hello drag"), release.
 	m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: m.viewportX + 0, Y: screenY})
 	m.Update(tea.MouseMsg{Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft, X: m.viewportX + 9, Y: screenY})
-	m.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft, X: m.viewportX + 9, Y: screenY})
+	_, releaseCmd := m.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft, X: m.viewportX + 9, Y: screenY})
+	runCmd(t, m, releaseCmd)
 	if copied != "hello drag" {
 		t.Fatalf("drag-copied = %q, want %q", copied, "hello drag")
 	}

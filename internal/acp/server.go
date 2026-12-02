@@ -238,6 +238,10 @@ func (s *Server) handleNewSession(msg rpcIncoming) {
 		s.respondError(msg.ID, CodeInvalidParams, err.Error())
 		return
 	}
+	if s.turnActive() {
+		s.respondError(msg.ID, CodeInvalidRequest, "cannot create a session while a prompt is running; cancel it first")
+		return
+	}
 	s.mu.Lock()
 	store := s.store
 	agentRef := s.agent
@@ -278,6 +282,10 @@ func (s *Server) handleLoadSession(msg rpcIncoming) {
 	var params loadSessionParams
 	if err := decodeParams(msg.Params, &params); err != nil {
 		s.respondError(msg.ID, CodeInvalidParams, err.Error())
+		return
+	}
+	if s.turnActive() {
+		s.respondError(msg.ID, CodeInvalidRequest, "cannot switch sessions while a prompt is running; cancel it first")
 		return
 	}
 	s.mu.Lock()
@@ -345,8 +353,10 @@ func (s *Server) handleSetMode(msg rpcIncoming) {
 	policy.Mode = mode
 	updated := permission.New(policy)
 	s.perms = updated
-	s.agent.Permissions = updated
 	s.mu.Unlock()
+	// SetPermission is safe while a turn is running; assigning the field
+	// directly would race with the agent loop.
+	s.agent.SetPermission(updated)
 	s.respond(msg.ID, s.sessionState())
 }
 
@@ -375,6 +385,20 @@ func (s *Server) handleStats(msg rpcIncoming) {
 		}
 	}
 	s.respond(msg.ID, result)
+}
+
+// turnActive reports whether a prompt is currently executing. Handlers that
+// take the agent's run lock must check this first so the JSON-RPC read loop is
+// never blocked: cancel notifications and permission responses must always be
+// processed immediately.
+func (s *Server) turnActive() bool {
+	s.mu.Lock()
+	active := s.promptActive
+	s.mu.Unlock()
+	if active {
+		return true
+	}
+	return s.agent != nil && s.agent.InTurn()
 }
 
 // ---------------------------------------------------------------------------

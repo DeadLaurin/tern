@@ -31,8 +31,8 @@ import (
 func testRunOptions(t *testing.T) runOptions {
 	t.Helper()
 	root := t.TempDir()
-	configDir := filepath.Join(root, "config")
-	dataDir := filepath.Join(root, "data")
+	configDir := filepath.Join(root, "tern-config")
+	dataDir := filepath.Join(root, "tern-data")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -887,6 +887,9 @@ func TestBuildRuntimeLoadsProjectExtensionTool(t *testing.T) {
 	extDir := writeTestExtension(t,
 		filepath.Join(o.WorkDir, ".tern", "extensions", "demo"), "demo", true)
 
+	if err := config.TrustWorkspace(o.WorkDir); err != nil {
+		t.Fatalf("TrustWorkspace: %v", err)
+	}
 	cfg, err := config.Load(config.LoadOptions{WorkDir: o.WorkDir, ConfigDir: os.Getenv("TERN_CONFIG_DIR")})
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
@@ -1343,13 +1346,13 @@ func TestVersionCommandUpdateCheck(t *testing.T) {
 	}
 }
 
-func TestServeDefaultsToAllInterfacesAndLocalOnlyFlag(t *testing.T) {
+func TestServeDefaultsToLoopbackAndLocalOnlyFlag(t *testing.T) {
 	opts, err := parseServeArgs(nil)
 	if err != nil {
 		t.Fatalf("parseServeArgs(nil): %v", err)
 	}
-	if opts.Host != "0.0.0.0" {
-		t.Fatalf("default serve host = %q, want 0.0.0.0", opts.Host)
+	if opts.Host != "127.0.0.1" {
+		t.Fatalf("default serve host = %q, want 127.0.0.1", opts.Host)
 	}
 	localOpts, err := parseServeArgs([]string{"--local-only"})
 	if err != nil {
@@ -1357,5 +1360,12 @@ func TestServeDefaultsToAllInterfacesAndLocalOnlyFlag(t *testing.T) {
 	}
 	if localOpts.Host != "127.0.0.1" {
 		t.Fatalf("--local-only host = %q, want 127.0.0.1", localOpts.Host)
+	}
+	lanOpts, err := parseServeArgs([]string{"--lan"})
+	if err != nil {
+		t.Fatalf("parseServeArgs(--lan): %v", err)
+	}
+	if lanOpts.Host != "0.0.0.0" {
+		t.Fatalf("--lan host = %q, want 0.0.0.0", lanOpts.Host)
 	}
 }

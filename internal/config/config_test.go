@@ -64,6 +64,17 @@ func loadForTest(t *testing.T, configDir, workDir string, flags *FlagOverrides) 
 	return cfg
 }
 
+// trustWorkspaceForTest approves workDir in configDir's trust store so tests
+// that exercise trusted project configuration keep working after workspace
+// trust lockdown.
+func trustWorkspaceForTest(t *testing.T, configDir, workDir string) {
+	t.Helper()
+	t.Setenv(EnvConfigDir, configDir)
+	if err := TrustWorkspace(workDir); err != nil {
+		t.Fatalf("TrustWorkspace: %v", err)
+	}
+}
+
 func TestDefaultConfig(t *testing.T) {
 	cfg := Default()
 	if err := cfg.Validate(); err != nil {
@@ -251,6 +262,7 @@ search_endpoint = "https://searx.example"
 		MaxSteps:       ptr(123),
 		MaxCostUSD:     ptr(4.25),
 	}
+	trustWorkspaceForTest(t, configDir, workDir)
 	cfg := loadForTest(t, configDir, workDir, flags)
 
 	checks := []struct {

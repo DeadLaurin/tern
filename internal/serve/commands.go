@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	tern "github.com/tern-agent/tern"
+	"github.com/tern-agent/tern/internal/checkpoint"
 	"github.com/tern-agent/tern/internal/config"
 	terncontext "github.com/tern-agent/tern/internal/context"
 	"github.com/tern-agent/tern/internal/ext"
@@ -36,9 +38,11 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	active := "deepseek"
+	s.mu.Lock()
 	if s.Config != nil && strings.TrimSpace(s.Config.Provider) != "" {
 		active = strings.ToLower(strings.TrimSpace(s.Config.Provider))
 	}
+	s.mu.Unlock()
 	presets := config.BuiltinProviders()
 	out := make([]providerWire, 0, len(presets))
 	for _, p := range presets {
@@ -81,13 +85,6 @@ func (s *Server) handleSetProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s.mu.Lock()
-	running := s.running
-	s.mu.Unlock()
-	if running {
-		writeError(w, http.StatusConflict, "cannot switch provider while a turn is running")
-		return
-	}
 	var req setProviderRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -111,16 +108,27 @@ func (s *Server) handleSetProvider(w http.ResponseWriter, r *http.Request) {
 		}
 		if !preset.RequiresKey {
 			apiKey = "local"
-		} else if apiKey == "" && s.GlobalConfigDir != "" {
+		} else if apiKey == "" && s.GlobalConfigDir != "" &&
+			config.IsCanonicalPresetBaseURL(provName, baseURL) {
+			// Only re-use the stored credential for the preset's canonical
+			// endpoint. A custom base_url must supply its own key, otherwise
+			// this endpoint would exfiltrate the user's saved API key to an
+			// attacker-controlled host.
 			if saved, err := config.LoadAPIKeyForProvider(s.GlobalConfigDir, provName); err == nil && saved != "" {
 				apiKey = saved
 			}
 		}
 		if preset.RequiresKey && apiKey == "" {
-			writeError(w, http.StatusBadRequest, "API key is required for "+preset.DisplayName)
+			writeError(w, http.StatusBadRequest, "API key is required for "+preset.DisplayName+" when using a custom base URL")
 			return
 		}
 	}
+
+	if !s.beginBusy() {
+		writeError(w, http.StatusConflict, "cannot switch provider while a turn is running")
+		return
+	}
+	defer s.endBusy()
 
 	if s.OnConfigureProvider != nil {
 		if err := s.OnConfigureProvider(provName, baseURL, apiKey, model); err != nil {
@@ -128,24 +136,25 @@ func (s *Server) handleSetProvider(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		s.mu.Lock()
 		if s.Config != nil {
 			s.Config.Provider = provName
 			if baseURL != "" {
 				s.Config.BaseURL = baseURL
 			}
-			if model != "" {
-				s.Config.Model = model
-			}
 			if apiKey != "" {
 				s.Config.APIKey = apiKey
 			}
 		}
+		s.mu.Unlock()
 		if s.Agent != nil {
 			var extra map[string]string
 			if preset, ok := config.LookupProvider(provName); ok && len(preset.ExtraHeaders) > 0 {
 				extra = preset.ExtraHeaders
 			}
-			s.Agent.Provider = provider.NewOpenAICompatClient(provName, baseURL, apiKey, extra)
+			s.providerMu.Lock()
+			s.Agent.SetProvider(provider.NewOpenAICompatClient(provName, baseURL, apiKey, extra))
+			s.providerMu.Unlock()
 			if model != "" {
 				s.Agent.SetModel(model)
 			}
@@ -177,22 +186,26 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	provName := "deepseek"
 	current := ""
+	var pricing map[string]config.ModelPricing
+	s.mu.Lock()
 	if s.Config != nil {
 		if strings.TrimSpace(s.Config.Provider) != "" {
 			provName = strings.ToLower(strings.TrimSpace(s.Config.Provider))
 		}
-		current = strings.TrimSpace(s.Config.Model)
+		pricing = s.Config.Pricing
 	}
+	current = strings.TrimSpace(s.model)
+	s.mu.Unlock()
 
-	if provName == "deepseek" && s.Config != nil {
-		names := make([]string, 0, len(s.Config.Pricing))
-		for name := range s.Config.Pricing {
+	if provName == "deepseek" && pricing != nil {
+		names := make([]string, 0, len(pricing))
+		for name := range pricing {
 			names = append(names, name)
 		}
 		sort.Strings(names)
 		out := make([]modelWire, 0, len(names))
 		for _, name := range names {
-			p := s.Config.Pricing[name]
+			p := pricing[name]
 			out = append(out, modelWire{
 				ID:             name,
 				ContextLength:  p.ContextWindow,
@@ -210,8 +223,14 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var remote []provider.RemoteModel
-	if s.Agent != nil && s.Agent.Provider != nil {
-		if lister, ok := s.Agent.Provider.(provider.ModelLister); ok {
+	s.providerMu.RLock()
+	var prov provider.Provider
+	if s.Agent != nil {
+		prov = s.Agent.Provider
+	}
+	s.providerMu.RUnlock()
+	if prov != nil {
+		if lister, ok := prov.(provider.ModelLister); ok {
 			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 			fetched, err := lister.ListModels(ctx)
 			cancel()
@@ -273,6 +292,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	s.mu.Lock()
 	cfg := s.Config
 	if cfg == nil {
 		cfg = config.Default()
@@ -281,17 +301,19 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(cfg.APIKey) != "" {
 		keyStatus = "[set]"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"provider":         cfg.Provider,
-		"model":            cfg.Model,
+		"model":            s.model,
 		"base_url":         cfg.BaseURL,
 		"api_key":          keyStatus,
-		"reasoning_effort": cfg.ReasoningEffort,
+		"reasoning_effort": s.effort,
 		"permission_mode":  s.permissionMode(),
 		"max_steps":        cfg.MaxSteps,
 		"max_agents":       cfg.MaxAgents,
 		"work_dir":         s.WorkDir,
-	})
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSkills(w http.ResponseWriter, r *http.Request) {
@@ -334,18 +356,19 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.Checkpoints == nil {
+	s.mu.Lock()
+	checkpoints := s.Checkpoints
+	s.mu.Unlock()
+	if checkpoints == nil {
 		writeError(w, http.StatusServiceUnavailable, "checkpoints are not available")
 		return
 	}
-	s.mu.Lock()
-	running := s.running
-	s.mu.Unlock()
-	if running {
+	if !s.beginBusy() {
 		writeError(w, http.StatusConflict, "cannot undo while a turn is running")
 		return
 	}
-	res, err := s.Checkpoints.Undo()
+	defer s.endBusy()
+	res, err := checkpoints.Undo()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -358,11 +381,17 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.Agent == nil || s.Agent.Provider == nil {
+	s.providerMu.RLock()
+	var prov provider.Provider
+	if s.Agent != nil {
+		prov = s.Agent.Provider
+	}
+	s.providerMu.RUnlock()
+	if prov == nil {
 		writeError(w, http.StatusServiceUnavailable, "provider is not available")
 		return
 	}
-	checker, ok := s.Agent.Provider.(provider.BalanceChecker)
+	checker, ok := prov.(provider.BalanceChecker)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"supported": false,
@@ -440,10 +469,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.mu.Lock()
 		curID := ""
 		if s.Session != nil {
 			curID = s.Session.ID()
 		}
+		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"current":  curID,
 			"sessions": list,
@@ -452,6 +483,21 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.URL.Query().Get("id"))
 		if id == "" {
 			writeError(w, http.StatusBadRequest, "id query parameter is required")
+			return
+		}
+		if !s.beginBusy() {
+			writeError(w, http.StatusConflict, "cannot delete sessions while a turn is running")
+			return
+		}
+		defer s.endBusy()
+		s.mu.Lock()
+		curID := ""
+		if s.Session != nil {
+			curID = s.Session.ID()
+		}
+		s.mu.Unlock()
+		if curID == id {
+			writeError(w, http.StatusConflict, "cannot delete the currently active session")
 			return
 		}
 		if err := s.Store.Delete(id); err != nil {
@@ -473,10 +519,6 @@ func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.Session == nil {
-		writeError(w, http.StatusServiceUnavailable, "no active session")
-		return
-	}
 	var req renameSessionRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -487,7 +529,14 @@ func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	if err := s.Session.Rename(name); err != nil {
+	s.mu.Lock()
+	session := s.Session
+	s.mu.Unlock()
+	if session == nil {
+		writeError(w, http.StatusServiceUnavailable, "no active session")
+		return
+	}
+	if err := session.Rename(name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -526,9 +575,12 @@ func (s *Server) handleSubagentTranscript(w http.ResponseWriter, r *http.Request
 	}
 
 	var msgs []subagentMessageWire
-	if s.Session != nil {
-		if children, err := s.Session.ListChildren(); err == nil {
-			parentID := s.Session.ID()
+	s.mu.Lock()
+	session := s.Session
+	s.mu.Unlock()
+	if session != nil {
+		if children, err := session.ListChildren(); err == nil {
+			parentID := session.ID()
 			for _, child := range children {
 				if child == nil {
 					continue
@@ -600,6 +652,11 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "cannot switch sessions while a turn is running")
 		return
 	}
+	if !s.beginBusy() {
+		writeError(w, http.StatusConflict, "cannot switch sessions while a turn is running")
+		return
+	}
+	defer s.endBusy()
 	var req struct {
 		ID string `json:"id"`
 	}
@@ -625,17 +682,15 @@ func (s *Server) handleNewSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "session store is not available")
 		return
 	}
-	s.mu.Lock()
-	running := s.running
-	s.mu.Unlock()
-	if running {
+	if !s.beginBusy() {
 		writeError(w, http.StatusConflict, "cannot start a new session while a turn is running")
 		return
 	}
+	defer s.endBusy()
 	meta := session.SessionMeta{WorkDir: s.WorkDir}
-	if s.Config != nil {
-		meta.Model = s.Config.Model
-	}
+	s.mu.Lock()
+	meta.Model = s.model
+	s.mu.Unlock()
 	sess, err := s.Store.Create(meta)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -654,10 +709,17 @@ func (s *Server) handleClearSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "session store is not available")
 		return
 	}
+	if !s.beginBusy() {
+		writeError(w, http.StatusConflict, "cannot clear sessions while a turn is running")
+		return
+	}
+	defer s.endBusy()
+	s.mu.Lock()
 	curID := ""
 	if s.Session != nil {
 		curID = s.Session.ID()
 	}
+	s.mu.Unlock()
 	list, err := s.Store.List("")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -676,16 +738,45 @@ func (s *Server) handleClearSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) activateSession(sess *session.Session) {
+	// Re-bind the per-session checkpoint store (best effort) before taking the
+	// lock, since NewStore touches the filesystem.
 	s.mu.Lock()
-	s.Session = sess
+	currentCheckpoints := s.Checkpoints
+	s.mu.Unlock()
+	var nextCheckpoints *checkpoint.Store
+	if currentCheckpoints != nil {
+		baseDir := filepath.Dir(currentCheckpoints.Dir())
+		if cp, err := checkpoint.NewStore(baseDir, sess.ID()); err == nil {
+			nextCheckpoints = cp
+		}
+	}
+
+	// Never call into the agent while holding s.mu (SwitchSession takes the
+	// agent's run lock; holding s.mu here would create an AB-BA deadlock).
 	if s.Agent != nil {
 		s.Agent.SwitchSession(sess)
-		s.usage, s.totalCost = s.Agent.TotalUsage()
-		s.contextTokens = s.Agent.ContextTokens()
-	} else {
-		s.usage, s.totalCost = sess.TotalUsage()
-		s.contextTokens = 0
 	}
+
+	var usage provider.Usage
+	var cost float64
+	var ctxTokens int
+	if s.Agent != nil {
+		usage, cost = s.Agent.TotalUsage()
+		ctxTokens = s.Agent.ContextTokens()
+	} else {
+		usage, cost = sess.TotalUsage()
+	}
+
+	s.mu.Lock()
+	s.Session = sess
+	if nextCheckpoints != nil {
+		s.Checkpoints = nextCheckpoints
+	}
+	// Per-session approval state must not leak across a session switch.
+	s.sessionAllowAll = false
+	s.turnAutoApprove = false
+	s.usage, s.totalCost = usage, cost
+	s.contextTokens = ctxTokens
 	s.cacheHit = cacheHitRate(s.usage)
 	s.mu.Unlock()
 }
@@ -694,9 +785,11 @@ func (s *Server) handleSteps(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		steps := config.DefaultMaxSteps
+		s.mu.Lock()
 		if s.Config != nil && s.Config.MaxSteps > 0 {
 			steps = s.Config.MaxSteps
 		}
+		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"max_steps": steps})
 	case http.MethodPost:
 		var req struct {
@@ -706,12 +799,14 @@ func (s *Server) handleSteps(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "max_steps must be between 1 and 10000")
 			return
 		}
+		if !s.beginBusy() {
+			writeError(w, http.StatusConflict, "cannot change max steps while a turn is running")
+			return
+		}
+		defer s.endBusy()
 		s.mu.Lock()
 		if s.Config != nil {
 			s.Config.MaxSteps = req.MaxSteps
-		}
-		if s.Agent != nil && s.Agent.Config != nil {
-			s.Agent.Config.MaxSteps = req.MaxSteps
 		}
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"max_steps": req.MaxSteps})

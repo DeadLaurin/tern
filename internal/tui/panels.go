@@ -130,6 +130,10 @@ type modalState struct {
 func (m *Model) setModal(kind modalKind) {
 	m.activeModal = kind
 	m.modal = modalState{kind: kind}
+	// Drop hit targets from the previous modal so a stale row cannot capture a
+	// click in the new one (/git, /changelog, …).
+	m.modalRows = nil
+	m.modalAbsRows = nil
 	m.dirty = true
 }
 
@@ -203,8 +207,9 @@ func (m *Model) openModelModalWithFilter(freeOnly bool) tea.Cmd {
 	isDeepSeek := provName == "" || provName == "deepseek"
 	if isDeepSeek {
 		m.modal.modelSort = "name"
-		names := make([]string, 0, len(cfg.Pricing))
+		names := []string{}
 		if cfg != nil {
+			names = make([]string, 0, len(cfg.Pricing))
 			for name := range cfg.Pricing {
 				names = append(names, name)
 			}
@@ -305,10 +310,7 @@ func (m *Model) fetchModelsCmd(cacheKey string) tea.Cmd {
 	if !ok {
 		return nil
 	}
-	baseCtx := m.baseCtx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
+	baseCtx := m.commandContext()
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(baseCtx, 12*time.Second)
 		defer cancel()
@@ -1282,8 +1284,10 @@ func (m *Model) activateSession(sess *session.Session, message string) {
 	if sess == nil {
 		return
 	}
-	if m.running {
+	if m.running || (m.opts.Agent != nil && m.opts.Agent.InTurn()) {
 		m.modal.notice = "Cannot switch sessions while a turn is running."
+		m.statusMsg = "Cannot switch sessions while a turn is running."
+		m.dirty = true
 		return
 	}
 	m.opts.Session = sess
@@ -2102,7 +2106,7 @@ func (m *Model) reconnectMCP() {
 	m.dirty = true
 	manager := m.opts.MCP
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(m.commandContext(), 15*time.Second)
 		defer cancel()
 		err := manager.Connect(ctx)
 		if err != nil {
@@ -2204,32 +2208,14 @@ func (m *Model) openHelpModal() {
 }
 
 func (m *Model) helpItems() []helpItem {
-	items := []helpItem{
-		{name: "help", usage: "/help", detail: "show this interactive command reference"},
-		{name: "model", usage: "/model [name]", detail: "open the model + effort selector or switch model directly"},
-		{name: "effort", usage: "/effort <none|low|high|max>", detail: "set reasoning effort immediately", takesArgs: true},
-		{name: "thinking", usage: "/thinking <none|low|high|max>", detail: "alias for /effort", takesArgs: true},
-		{name: "plan", usage: "/plan", detail: "toggle read-only plan mode"},
-		{name: "theme", usage: "/theme [dark|light]", detail: "switch between the dark and light palettes, or toggle when omitted"},
-		{name: "stats", usage: "/stats", detail: "visual usage and activity monitor"},
-		{name: "sessions", usage: "/sessions [query]", detail: "browse, resume, fork, rename or delete sessions"},
-		{name: "agents", usage: "/agents", detail: "inspect or cancel sub-agents"},
-		{name: "compact", usage: "/compact [text]", detail: "summarize older context", takesArgs: true},
-		{name: "steer", usage: "/steer <text>", detail: "steer the running turn (Ctrl+S), or start a turn when idle", takesArgs: true},
-		{name: "queue", usage: "/queue [clear|run]", detail: "show queued prompts, clear them, or run the next one", takesArgs: true},
-		{name: "cost", usage: "/cost", detail: "show token usage and estimated cost"},
-		{name: "context", usage: "/context", detail: "show context window usage"},
-		{name: "fork", usage: "/fork [name]", detail: "fork the current session transcript", takesArgs: true},
-		{name: "name", usage: "/name <name>", detail: "rename the current session", takesArgs: true},
-		{name: "export", usage: "/export [md|html] [path]", detail: "export the session transcript", takesArgs: true},
-		{name: "rewind", usage: "/rewind [turn]", detail: "list turns or restore the state before a turn", takesArgs: true},
-		{name: "skills", usage: "/skills [name]", detail: "browse skills or show one directly"},
-		{name: "mcp", usage: "/mcp", detail: "MCP servers, tools and reconnect"},
-		{name: "ext", usage: "/ext", detail: "browse installed extensions, their tools, hooks and MCP servers"},
-		{name: "config", usage: "/config", detail: "show the effective configuration"},
-		{name: "clear", usage: "/clear", detail: "clear the transcript view"},
-		{name: "undo", usage: "/undo", detail: "restore files from the latest checkpoint"},
-		{name: "quit", usage: "/quit", detail: "exit tern"},
+	items := make([]helpItem, 0, len(builtinCommands)+len(m.commands))
+	for _, spec := range builtinCommands {
+		items = append(items, helpItem{
+			name:      spec.name,
+			usage:     spec.usage,
+			detail:    spec.description,
+			takesArgs: spec.takesArgs,
+		})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
 	for _, cmd := range m.commands {
@@ -2426,6 +2412,7 @@ func (m *Model) handleChangelogModalKey(msg tea.KeyMsg) tea.Cmd {
 }
 
 func (m *Model) changelogModalView() string {
+	m.modalRows = nil
 	width := maxInt(36, m.modalTextWidth()-4)
 	lines := m.renderChangelogLines(width)
 	if len(lines) == 0 {
