@@ -1,0 +1,38 @@
+[package]
+name = "tern-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tern"
+path = "src/main.rs"
+
+[dependencies]
+tern-acp.workspace = true
+tern-agent.workspace = true
+tern-checkpoint.workspace = true
+tern-config.workspace = true
+tern-context.workspace = true
+tern-ext.workspace = true
+tern-integrations.workspace = true
+tern-permission.workspace = true
+tern-provider.workspace = true
+tern-safepath.workspace = true
+tern-serve.workspace = true
+tern-session.workspace = true
+tern-subagent.workspace = true
+tern-theme.workspace = true
+tern-tools.workspace = true
+tern-tui.workspace = true
+tern-web.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

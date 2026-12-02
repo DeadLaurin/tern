@@ -1,0 +1,17 @@
+[package]
+name = "tern-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tern-provider.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+fs2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

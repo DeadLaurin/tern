@@ -1,0 +1,21 @@
+[package]
+name = "tern-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+url.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

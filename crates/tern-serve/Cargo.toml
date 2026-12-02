@@ -1,0 +1,42 @@
+[package]
+name = "tern-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tern-agent.workspace = true
+tern-checkpoint.workspace = true
+tern-config.workspace = true
+tern-context.workspace = true
+tern-ext.workspace = true
+tern-integrations.workspace = true
+tern-permission.workspace = true
+tern-provider.workspace = true
+tern-session.workspace = true
+tern-subagent.workspace = true
+tern-theme.workspace = true
+tern-tools.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rand.workspace = true
+hex.workspace = true
+subtle.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+tower.workspace = true
