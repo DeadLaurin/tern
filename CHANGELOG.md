@@ -4,6 +4,15 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [exp-v0.8.2] - 2026-12-03
+
+### Experimental — Rust TUI & Web UI Full Parity + Lean Release Builds
+- **Rust TUI GitHub & Cloudflare integration**: wired `/gh [status|prs|issues|releases|pr <title>]`, `/cf [status|deploy]`, and `/plugins` into `tern-tui`, with live clickable `GH` (PR/CI/repo) and `CF` (Pages/Workers) rows in the right sidebar under `CHANGES` and real PR creation from the `/git` panel.
+- **Rust TUI editor mouse & clipboard parity**: added exact wrapped/multiline click-to-position, left-drag selection with auto-copy on release, right-click copy (editor selection/draft or transcript entry), `Alt+C` draft/response copy, and `Ctrl+C` selection copy without clearing drafts or cancelling turns.
+- **Automatic multi-currency balance polling**: fetches provider balance on startup, after every completed turn, and every 2 minutes while idle, displaying live color-coded balances in the `CONTEXT & STATS` sidebar and detailed multi-currency breakdowns via `/balance`.
+- **Coastal-tern Web UI (`tern serve`) overhaul**: matched the Rust TUI's exact coastal-tern dark/light palette, gradient soaring-tern hero emblem, multi-tone status chrome, teal sidebar headers, state-aware composer border (slate/cyan/amber/coral), and `@layer tern-tokens` `theme.css` overrides; added `requestAnimationFrame`-coalesced 60fps streaming, sticky smart auto-scroll with a floating `↓ Jump to bottom` pill, one-click message & code-block copy, right-click copy menu, `Alt+C` copy, live auto-refreshing balance, and verified zero 404 mismatches across all `/api/*` endpoints.
+- **Smaller release binaries**: enabled `lto = "thin"` and `strip = "symbols"` in `[profile.release]` to significantly shrink release binary size with full runtime optimization.
+
 ## [exp-v0.8.1] - 2026-12-03
 
 ### Experimental — Pure-Rust Rewrite (`exp/rust-rewrite`)
