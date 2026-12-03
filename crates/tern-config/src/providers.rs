@@ -1,0 +1,519 @@
+//! Built-in provider presets and safe base URL → provider inference.
+//!
+//! Matching is always performed on the parsed URL host (and port), never on a
+//! substring, so hosts such as `https://evil.example/api.deepseek.com` cannot
+//! spoof a preset.
+
+use std::net::IpAddr;
+
+use url::Url;
+
+/// Describes a built-in model provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    /// Stable identifier used in configuration files (lowercase).
+    pub name: &'static str,
+    /// Human-readable name shown in the UI.
+    pub display_name: &'static str,
+    /// Canonical OpenAI-compatible base URL.
+    pub base_url: &'static str,
+    /// Environment variable holding the API key, empty when none is used.
+    pub env_var: &'static str,
+    /// Model used when the user did not select one.
+    pub default_model: &'static str,
+    /// Whether the provider requires an API key.
+    pub requires_key: bool,
+    /// Whether a no-cost tier exists.
+    pub free_tier: bool,
+    /// Privacy notice shown when the provider is selected.
+    pub data_notice: &'static str,
+    /// Extra HTTP headers required by the provider.
+    pub extra_headers: &'static [(&'static str, &'static str)],
+}
+
+impl ProviderPreset {
+    /// Looks up an extra header by name.
+    pub fn header(&self, name: &str) -> Option<&'static str> {
+        self.extra_headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
+    }
+
+    /// Returns a fresh owned header map for request construction.
+    pub fn extra_headers_map(&self) -> std::collections::BTreeMap<String, String> {
+        self.extra_headers
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+}
+
+const NO_HEADERS: &[(&str, &str)] = &[];
+
+static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
+    ProviderPreset {
+        name: "deepseek",
+        display_name: "DeepSeek",
+        base_url: "https://api.deepseek.com",
+        env_var: "DEEPSEEK_API_KEY",
+        default_model: "deepseek-flash",
+        requires_key: true,
+        free_tier: false,
+        data_notice: "",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "openrouter",
+        display_name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        env_var: "OPENROUTER_API_KEY",
+        default_model: "anthropic/claude-sonnet-4",
+        requires_key: true,
+        free_tier: true,
+        data_notice: "Note: OpenRouter :free models may log prompts/outputs for provider training unless disabled in OpenRouter privacy settings.",
+        extra_headers: &[
+            ("HTTP-Referer", "https://tern.disgusting.work"),
+            ("X-Title", "tern"),
+        ],
+    },
+    ProviderPreset {
+        name: "gemini",
+        display_name: "Google Gemini (Free Tier)",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        env_var: "GEMINI_API_KEY",
+        default_model: "gemini-2.5-flash",
+        requires_key: true,
+        free_tier: true,
+        data_notice: "⚠ Free tier (no credit card, via aistudio.google.com): prompts may be used by Google to improve products — do not send secrets or proprietary code.",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "groq",
+        display_name: "Groq (Free Tier)",
+        base_url: "https://api.groq.com/openai/v1",
+        env_var: "GROQ_API_KEY",
+        default_model: "llama-3.3-70b-versatile",
+        requires_key: true,
+        free_tier: true,
+        data_notice: "Free tier available (no credit card, via console.groq.com) with ultra-fast inference and per-minute rate limits.",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "openai",
+        display_name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        env_var: "OPENAI_API_KEY",
+        default_model: "gpt-4.1",
+        requires_key: true,
+        free_tier: false,
+        data_notice: "",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "xai",
+        display_name: "xAI",
+        base_url: "https://api.x.ai/v1",
+        env_var: "XAI_API_KEY",
+        default_model: "grok-3",
+        requires_key: true,
+        free_tier: false,
+        data_notice: "",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "mistral",
+        display_name: "Mistral",
+        base_url: "https://api.mistral.ai/v1",
+        env_var: "MISTRAL_API_KEY",
+        default_model: "mistral-large-latest",
+        requires_key: true,
+        free_tier: false,
+        data_notice: "",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "together",
+        display_name: "Together AI",
+        base_url: "https://api.together.xyz/v1",
+        env_var: "TOGETHER_API_KEY",
+        default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        requires_key: true,
+        free_tier: false,
+        data_notice: "",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "ollama",
+        display_name: "Ollama",
+        base_url: "http://localhost:11434/v1",
+        env_var: "",
+        default_model: "qwen2.5-coder:14b",
+        requires_key: false,
+        free_tier: false,
+        data_notice: "Local only — prompts stay on your machine.",
+        extra_headers: NO_HEADERS,
+    },
+    ProviderPreset {
+        name: "lmstudio",
+        display_name: "LM Studio",
+        base_url: "http://localhost:1234/v1",
+        env_var: "",
+        default_model: "local-model",
+        requires_key: false,
+        free_tier: false,
+        data_notice: "Local only — prompts stay on your machine.",
+        extra_headers: NO_HEADERS,
+    },
+];
+
+/// Returns the built-in provider presets.
+///
+/// The presets are immutable (`'static`), so callers cannot accidentally
+/// corrupt the registry.
+pub fn builtin_providers() -> &'static [ProviderPreset] {
+    &BUILTIN_PROVIDERS
+}
+
+/// Finds a preset by name, case-insensitively.
+pub fn lookup_provider(name: &str) -> Option<&'static ProviderPreset> {
+    let name = name.trim();
+    BUILTIN_PROVIDERS
+        .iter()
+        .find(|preset| preset.name.eq_ignore_ascii_case(name))
+}
+
+/// Order in which hosts are matched when inferring a provider from a base URL.
+const PRESET_INFERENCE_ORDER: &[&str] = &[
+    "gemini",
+    "openrouter",
+    "openai",
+    "groq",
+    "xai",
+    "mistral",
+    "together",
+    "deepseek",
+    "ollama",
+    "lmstudio",
+];
+
+/// Name reported for base URLs that match no preset.
+pub const CUSTOM_PROVIDER: &str = "custom";
+
+/// Maps a provider base URL to a preset name.
+///
+/// An empty base URL maps to the default provider (`deepseek`); an unrecognised
+/// non-empty base URL maps to `custom`. Matching uses the parsed URL host and
+/// port only.
+pub fn infer_provider_from_base_url(base_url: &str) -> &'static str {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return "deepseek";
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return CUSTOM_PROVIDER;
+    };
+    if parsed.host().is_none() {
+        return CUSTOM_PROVIDER;
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return CUSTOM_PROVIDER;
+    }
+    for name in PRESET_INFERENCE_ORDER {
+        if base_url_matches_preset(name, trimmed) {
+            return name;
+        }
+    }
+    CUSTOM_PROVIDER
+}
+
+/// Reports whether `host` (a URL hostname without a port) is the literal
+/// `localhost` or a loopback IP address.
+///
+/// Never performs substring matching, so `localhost.evil.example` is not
+/// considered loopback.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host.trim_matches(|c| c == '[' || c == ']');
+    match unbracketed.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// Reports whether `base_url` resolves to exactly the host and port of the
+/// named provider preset. Unknown providers and unparseable URLs yield `false`.
+pub fn base_url_matches_preset(provider_name: &str, base_url: &str) -> bool {
+    let Some(preset) = lookup_provider(provider_name) else {
+        return false;
+    };
+    if preset.base_url.trim().is_empty() {
+        return false;
+    }
+    base_url_matches(base_url, preset.base_url)
+}
+
+/// Alias for [`base_url_matches_preset`], named explicitly for security
+/// boundaries.
+pub fn is_canonical_preset_base_url(provider_name: &str, base_url: &str) -> bool {
+    base_url_matches_preset(provider_name, base_url)
+}
+
+fn base_url_matches(candidate: &str, canonical: &str) -> bool {
+    let Ok(candidate) = Url::parse(candidate.trim()) else {
+        return false;
+    };
+    let Ok(canonical) = Url::parse(canonical.trim()) else {
+        return false;
+    };
+    if candidate.host().is_none() || canonical.host().is_none() {
+        return false;
+    }
+    if !candidate.scheme().eq_ignore_ascii_case(canonical.scheme()) {
+        return false;
+    }
+
+    let candidate_host = candidate.host_str().unwrap_or_default().to_lowercase();
+    let canonical_host = canonical.host_str().unwrap_or_default().to_lowercase();
+    if is_loopback_host(&canonical_host) {
+        if !is_loopback_host(&candidate_host) {
+            return false;
+        }
+    } else if candidate_host != canonical_host {
+        return false;
+    }
+
+    normalized_port(&candidate) == normalized_port(&canonical)
+}
+
+fn normalized_port(url: &Url) -> Option<u16> {
+    url.port_or_known_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_providers_match_specification() {
+        let want = [
+            (
+                "deepseek",
+                "https://api.deepseek.com",
+                "DEEPSEEK_API_KEY",
+                "deepseek-flash",
+                true,
+                false,
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "OPENROUTER_API_KEY",
+                "anthropic/claude-sonnet-4",
+                true,
+                true,
+            ),
+            (
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "GEMINI_API_KEY",
+                "gemini-2.5-flash",
+                true,
+                true,
+            ),
+            (
+                "groq",
+                "https://api.groq.com/openai/v1",
+                "GROQ_API_KEY",
+                "llama-3.3-70b-versatile",
+                true,
+                true,
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "OPENAI_API_KEY",
+                "gpt-4.1",
+                true,
+                false,
+            ),
+            (
+                "xai",
+                "https://api.x.ai/v1",
+                "XAI_API_KEY",
+                "grok-3",
+                true,
+                false,
+            ),
+            (
+                "mistral",
+                "https://api.mistral.ai/v1",
+                "MISTRAL_API_KEY",
+                "mistral-large-latest",
+                true,
+                false,
+            ),
+            (
+                "together",
+                "https://api.together.xyz/v1",
+                "TOGETHER_API_KEY",
+                "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+                true,
+                false,
+            ),
+            (
+                "ollama",
+                "http://localhost:11434/v1",
+                "",
+                "qwen2.5-coder:14b",
+                false,
+                false,
+            ),
+            (
+                "lmstudio",
+                "http://localhost:1234/v1",
+                "",
+                "local-model",
+                false,
+                false,
+            ),
+        ];
+
+        let providers = builtin_providers();
+        assert_eq!(providers.len(), want.len());
+        for (preset, expected) in providers.iter().zip(want) {
+            let (name, base_url, env_var, default_model, requires_key, free_tier) = expected;
+            assert_eq!(preset.name, name);
+            assert_eq!(preset.base_url, base_url);
+            assert_eq!(preset.env_var, env_var);
+            assert_eq!(preset.default_model, default_model);
+            assert_eq!(preset.requires_key, requires_key);
+            assert_eq!(preset.free_tier, free_tier);
+            assert!(
+                !preset.display_name.is_empty(),
+                "{} has no display name",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_providers_are_immutable_and_fresh_maps() {
+        let openrouter = lookup_provider("openrouter").expect("openrouter preset");
+        assert_eq!(
+            openrouter.header("HTTP-Referer"),
+            Some("https://tern.disgusting.work")
+        );
+        assert_eq!(openrouter.header("x-title"), Some("tern"));
+
+        let mut headers = openrouter.extra_headers_map();
+        headers.insert("X-Title".to_string(), "mutated".to_string());
+        let again = lookup_provider("openrouter").expect("openrouter preset");
+        assert_eq!(again.header("X-Title"), Some("tern"));
+        assert_eq!(builtin_providers().as_ptr(), builtin_providers().as_ptr());
+    }
+
+    #[test]
+    fn lookup_provider_is_case_insensitive() {
+        for name in ["openrouter", "OpenRouter", "OPENROUTER", " openrouter "] {
+            let preset = lookup_provider(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(preset.name, "openrouter");
+        }
+        assert!(lookup_provider("not-a-provider").is_none());
+    }
+
+    #[test]
+    fn infer_provider_from_base_url_matches_hosts_only() {
+        let cases = [
+            ("", "deepseek"),
+            ("   ", "deepseek"),
+            ("https://api.deepseek.com", "deepseek"),
+            ("https://openrouter.ai/api/v1", "openrouter"),
+            ("https://api.openai.com/v1", "openai"),
+            ("https://api.groq.com/openai/v1", "groq"),
+            ("https://api.x.ai/v1", "xai"),
+            ("https://api.mistral.ai/v1", "mistral"),
+            ("https://api.together.xyz/v1", "together"),
+            ("http://localhost:11434/v1", "ollama"),
+            ("http://127.0.0.1:11434/v1", "ollama"),
+            ("http://localhost:1234/v1", "lmstudio"),
+            ("https://example.com/v1", "custom"),
+        ];
+        for (base_url, want) in cases {
+            assert_eq!(infer_provider_from_base_url(base_url), want, "{base_url}");
+        }
+    }
+
+    #[test]
+    fn infer_provider_rejects_spoofed_hosts() {
+        let cases = [
+            ("https://evil.example/api.deepseek.com", "custom"),
+            ("https://api.deepseek.com.evil.example", "custom"),
+            ("https://evil.example/?next=api.deepseek.com", "custom"),
+            ("https://evil.example/openrouter.ai/v1", "custom"),
+            ("https://evil.example/api.openai.com", "custom"),
+            ("http://localhost.evil.example:11434/v1", "custom"),
+            ("https://evil.example/127.0.0.1:11434/v1", "custom"),
+            ("https://evil.example#api.deepseek.com", "custom"),
+            ("api.deepseek.com", "custom"),
+            ("ftp://api.deepseek.com", "custom"),
+            ("https://API.DEEPSEEK.COM/v1", "deepseek"),
+            ("https://api.deepseek.com:443/v1", "deepseek"),
+            ("http://localhost:11434/v1", "ollama"),
+            ("http://[::1]:11434/v1", "ollama"),
+            ("http://127.0.0.1:1234/v1", "lmstudio"),
+        ];
+        for (base_url, want) in cases {
+            assert_eq!(infer_provider_from_base_url(base_url), want, "{base_url}");
+        }
+    }
+
+    #[test]
+    fn base_url_matches_preset_exactly() {
+        let cases = [
+            ("deepseek", "https://api.deepseek.com", true),
+            ("deepseek", "https://api.deepseek.com:443/v1", true),
+            ("deepseek", "https://api.deepseek.com:8443/v1", false),
+            ("deepseek", "https://api.deepseek.com.evil.example", false),
+            ("deepseek", "https://evil.example/api.deepseek.com", false),
+            ("openrouter", "https://openrouter.ai/api/v1", true),
+            (
+                "openrouter",
+                "https://openrouter.ai.evil.example/api/v1",
+                false,
+            ),
+            ("ollama", "http://127.0.0.1:11434/v1", true),
+            ("ollama", "http://localhost:9999/v1", false),
+            ("ollama", "https://localhost:11434/v1", false),
+            ("unknown", "https://api.deepseek.com", false),
+            ("deepseek", "not a url", false),
+        ];
+        for (provider, base_url, want) in cases {
+            assert_eq!(
+                base_url_matches_preset(provider, base_url),
+                want,
+                "{provider} {base_url}"
+            );
+            assert_eq!(
+                is_canonical_preset_base_url(provider, base_url),
+                want,
+                "{provider} {base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_detection_is_exact() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("localhost.evil.example"));
+        assert!(!is_loopback_host("10.0.0.1"));
+        assert!(!is_loopback_host(""));
+    }
+}

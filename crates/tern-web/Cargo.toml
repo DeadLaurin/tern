@@ -16,3 +16,8 @@ regex.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+
+[lints.cargo]
+# `regex` is provided by the workspace dependency set but the port needs no
+# regular expressions (HTML parsing uses `scraper`, URL parsing uses `url`).
+unused_dependencies = "allow"

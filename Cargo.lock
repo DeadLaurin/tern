@@ -2351,12 +2351,15 @@ version = "0.8.0-exp.1"
 dependencies = [
  "chrono",
  "dirs",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tern-safepath",
  "thiserror",
  "toml",
+ "url",
 ]
 
 [[package]]
@@ -2378,7 +2381,6 @@ dependencies = [
 name = "tern-ext"
 version = "0.8.0-exp.1"
 dependencies = [
- "anyhow",
  "async-trait",
  "libc",
  "serde",
@@ -2401,13 +2403,13 @@ dependencies = [
  "tern-safepath",
  "thiserror",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
 name = "tern-permission"
 version = "0.8.0-exp.1"
 dependencies = [
- "globset",
  "regex",
  "serde",
  "serde_json",
