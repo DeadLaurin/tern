@@ -1929,6 +1929,7 @@ mod tests {
     // stdio client tests
     // -----------------------------------------------------------------------
 
+    #[cfg(unix)]
     const STDIO_SERVER: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -1957,6 +1958,7 @@ while IFS= read -r line; do
 done
 "#;
 
+    #[cfg(unix)]
     fn stdio_client(dir: &Path, name: &str) -> Client {
         let script = write_script(dir, "mcp-server.sh", STDIO_SERVER);
         Client::new(ServerConfig {
@@ -1968,6 +1970,7 @@ done
         .expect("client")
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stdio_client_lists_and_calls_tools() {
         let dir = tempfile::tempdir().expect("dir");
@@ -2010,6 +2013,7 @@ done
         let _ = client.close().await;
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdio_timeout_kills_the_process_group() {
         let dir = tempfile::tempdir().expect("dir");

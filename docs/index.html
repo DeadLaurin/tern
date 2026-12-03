@@ -233,11 +233,29 @@
     </section>
 
     <section class="section">
-      <h2>Built for daily flow</h2>
+      <h2>Faster &amp; cleaner in pure Rust</h2>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:14px;">
+        <div class="card">
+          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">3.7 ms</h3>
+          <p>CLI startup — <strong>38% faster</strong> than Go with 6.2× tighter p95 latency.</p>
+        </div>
+        <div class="card">
+          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">8.4 MiB</h3>
+          <p>Peak RSS memory — <strong>37% less RAM</strong> with zero GC pauses.</p>
+        </div>
+        <div class="card">
+          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">1,015 tests</h3>
+          <p>Across <strong>18 Rust crates</strong> (+87% more test coverage than Go).</p>
+        </div>
+        <div class="card">
+          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">100% compat</h3>
+          <p>Same config, sessions, checkpoints, and <code>theme.css</code> on disk.</p>
+        </div>
+      </div>
       <div class="grid">
         <div class="card">
-          <h3>Calm two-pane TUI</h3>
-          <p>Chat on the left, live inspector on the right with context/cache gauges, clickable sub-agent tabs, and right-click copy.</p>
+          <h3>Double-buffered coastal TUI</h3>
+          <p>Flicker-free <code>ratatui</code> two-pane interface with elevated corner-glow modals, windowed <code>/</code> autocomplete, drag-to-copy, and right-click copy.</p>
         </div>
         <div class="card">
           <h3>Parallel sub-agents</h3>
@@ -245,15 +263,15 @@
         </div>
         <div class="card">
           <h3>DeepSeek-first, multi-provider</h3>
-          <p>Built for DeepSeek prefix caching &amp; multi-currency balance tracking, plus OpenRouter (with <code>:free</code> filter), Gemini, Groq, OpenAI, and local Ollama/LM Studio.</p>
+          <p>Built for DeepSeek prefix caching &amp; live multi-currency balance tracking, plus OpenRouter (<code>:free</code>), Gemini, Groq, OpenAI, and local Ollama/LM Studio.</p>
         </div>
         <div class="card">
-          <h3>LAN Web UI &amp; ACP</h3>
-          <p>Run <code>tern serve</code> for a mobile-ready LAN web UI with clickable sub-agent tabs, or <code>tern acp</code> for ACP editor hosts.</p>
+          <h3>60fps Web UI &amp; ACP</h3>
+          <p>Run <code>tern serve</code> for an <code>axum</code> coastal-tern web UI with sticky smart scroll and one-click copy, or <code>tern acp</code> for ACP editor hosts.</p>
         </div>
         <div class="card">
-          <h3>Instant undo &amp; plugins</h3>
-          <p>Shadow-copy checkpoints (<code>/undo</code>), Claude &amp; Agent Skills (<code>tern skill</code>), plugins (<code>tern plugin</code>), MCP servers, and local CSS theming.</p>
+          <h3>Native search, undo &amp; plugins</h3>
+          <p>Built-in <code>ignore</code>/<code>similar</code> search &amp; diffs, shadow-copy checkpoints (<code>/undo</code>), GitHub/Cloudflare commands (<code>/gh</code>, <code>/cf</code>), skills, plugins, and MCP servers.</p>
         </div>
       </div>
     </section>

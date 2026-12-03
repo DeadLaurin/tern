@@ -30,6 +30,7 @@ fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) {
     std::os::unix::fs::symlink(target, link).expect("symlink");
 }
 
+#[cfg(unix)]
 #[test]
 fn workspace_symlink_containment() {
     let root = TempDir::new().unwrap();
@@ -67,6 +68,7 @@ fn workspace_symlink_containment() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn workspace_symlink_dot_dot_containment() {
     let root = TempDir::new().unwrap();
@@ -101,6 +103,7 @@ fn workspace_symlink_dot_dot_containment() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn sensitive_write_through_symlink() {
     let root = TempDir::new().unwrap();
@@ -120,6 +123,7 @@ fn sensitive_write_through_symlink() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn protected_target_symlink_dot_dot() {
     let root = TempDir::new().unwrap();

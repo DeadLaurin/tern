@@ -1288,6 +1288,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn background_poll_kill_and_close() {
         let dir = workspace();
@@ -1350,6 +1351,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_manager_close_cleans_up() {
         let dir = workspace();
@@ -1387,6 +1389,7 @@ mod tests {
         assert!(err.to_string().contains("closed"), "{err}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreground_truncates_large_output() {
         let dir = workspace();
@@ -1407,6 +1410,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreground_large_output_stays_bounded() {
         const OUTPUT_CAP: usize = 16 * 1024;
@@ -1439,6 +1443,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreground_small_output_unchanged_and_stdin_closed() {
         let dir = workspace();
@@ -1466,6 +1471,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreground_keeps_status_footer_after_truncation() {
         let dir = workspace();
@@ -1511,6 +1517,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreground_and_background_non_interactive_env() {
         for key in [
@@ -1571,6 +1578,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stream_callback_and_extra_env() {
         let dir = workspace();
@@ -1601,6 +1609,7 @@ mod tests {
         tool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_list_is_ordered_and_kill_unknown_fails() {
         let dir = workspace();
