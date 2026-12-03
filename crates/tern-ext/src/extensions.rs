@@ -1049,7 +1049,7 @@ mod tests {
         assert_eq!(extensions[0].manifest.description, "project alpha");
         assert_eq!(
             extensions[0].dir,
-            work.join(".tern/extensions/project-alpha")
+            work.join(".tern").join("extensions").join("project-alpha")
         );
         assert_eq!(extensions[2].source, ExtensionSource::Global);
 
@@ -1225,7 +1225,7 @@ mod tests {
     #[test]
     fn relative_hook_and_mcp_paths_resolve() {
         let global = tempfile::tempdir().expect("global");
-        let extension_dir = global.path().join("extensions/relative");
+        let extension_dir = global.path().join("extensions").join("relative");
         write_file(
             &extension_dir,
             "extension.toml",
@@ -1259,27 +1259,21 @@ args = ["--stdio"]
         let hooks = set.hooks();
         assert_eq!(hooks.len(), 2);
         assert_eq!(
-            hooks[0].command,
-            extension_dir.join("hook.sh").to_string_lossy().to_string()
+            PathBuf::from(&hooks[0].command),
+            extension_dir.join("hook.sh")
         );
         assert_eq!(hooks[0].timeout, Some(Duration::from_secs(3)));
         assert_eq!(hooks[0].matcher, "shell*");
         assert_eq!(
-            hooks[1].command,
-            extension_dir
-                .join("bin/nested-hook")
-                .to_string_lossy()
-                .to_string()
+            PathBuf::from(&hooks[1].command),
+            extension_dir.join("bin").join("nested-hook")
         );
 
         let servers = set.mcp_servers();
         assert_eq!(servers.len(), 1);
         assert_eq!(
-            servers[0].command,
-            extension_dir
-                .join("mcp-server")
-                .to_string_lossy()
-                .to_string()
+            PathBuf::from(&servers[0].command),
+            extension_dir.join("mcp-server")
         );
         assert_eq!(
             servers[0].resolved_transport(),
@@ -1290,11 +1284,8 @@ args = ["--stdio"]
         let tools = set.tools();
         assert_eq!(tools.len(), 1);
         assert_eq!(
-            tools[0].command,
-            extension_dir
-                .join("bin/local-tool")
-                .to_string_lossy()
-                .to_string()
+            PathBuf::from(&tools[0].command),
+            extension_dir.join("bin").join("local-tool")
         );
     }
 

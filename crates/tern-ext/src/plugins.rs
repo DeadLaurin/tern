@@ -427,14 +427,12 @@ mod tests {
         assert!(
             by_name["alpha"]
                 .dir
-                .to_string_lossy()
-                .contains("plugins/alpha")
+                .ends_with(Path::new("plugins").join("alpha"))
         );
         assert!(
             by_name["legacy"]
                 .dir
-                .to_string_lossy()
-                .contains("extensions/legacy")
+                .ends_with(Path::new("extensions").join("legacy"))
         );
 
         // Disabled plugins are hidden from discovery but visible to ListAll.
