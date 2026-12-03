@@ -3,8 +3,8 @@
 //! Every test runs the real executable with private `TERN_CONFIG_DIR` and
 //! `TERN_DATA_DIR` values, so no test touches the developer's own tern state.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -107,6 +107,7 @@ fn spawn_sse_server(text: &'static str) -> (String, thread::JoinHandle<()>) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut request_line = String::new();
         let _ = reader.read_line(&mut request_line);
+        let mut content_length: usize = 0;
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header).unwrap_or(0) == 0 {
@@ -115,8 +116,18 @@ fn spawn_sse_server(text: &'static str) -> (String, thread::JoinHandle<()>) {
             if header == "\r\n" || header == "\n" {
                 break;
             }
+            if let Some((name, value)) = header.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
         }
-        // Drain a possible request body; the content-length is small.
+        // Drain the request body before responding so Windows Winsock does not
+        // emit TCP RST when the socket closes with unread client bytes.
+        if content_length > 0 {
+            let mut sink = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut sink);
+        }
         let body = format!(
             "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n\
              data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}}}\n\n\
@@ -128,6 +139,9 @@ fn spawn_sse_server(text: &'static str) -> (String, thread::JoinHandle<()>) {
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut eof = [0u8; 64];
+        let _ = reader.read(&mut eof);
     });
     (format!("http://{address}"), handle)
 }
@@ -259,7 +273,15 @@ fn theme_and_trust_round_trip() {
 
     let output = env.run(&["trust", "list"]);
     assert_ok(&output);
-    assert!(stdout(&output).contains(&work));
+    let list_out = stdout(&output);
+    let canonical_work = std::fs::canonicalize(&env.work)
+        .unwrap_or_else(|_| env.work.clone())
+        .display()
+        .to_string();
+    assert!(
+        list_out.contains(&work) || list_out.contains(&canonical_work),
+        "{list_out}"
+    );
 
     let output = env.run(&["untrust", &work]);
     assert_ok(&output);
