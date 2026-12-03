@@ -537,22 +537,35 @@ func pathCandidates(path, workDir string) []string {
 // resolvePathSymlinkAware resolves symlinks component by component, preserving
 // the meaning of ".." as the operating system sees it (a ".." after a symlink
 // goes to the symlink target's parent, not to the lexical parent). Non-existent
-// trailing components are re-attached unchanged so new files are handled too.
+// trailing components and dangling symlinks are followed/re-attached so both
+// new files and cross-platform symlink targets (such as `/etc/passwd` on
+// Windows) are evaluated safely.
 func resolvePathSymlinkAware(p string) (string, error) {
+	return resolvePathSymlinkAwareDepth(p, 0)
+}
+
+func resolvePathSymlinkAwareDepth(p string, depth int) (string, error) {
 	if p == "" {
 		return "", os.ErrInvalid
 	}
-	if !filepath.IsAbs(p) {
+	const maxSymlinkDepth = 40
+	if depth > maxSymlinkDepth {
+		return filepath.Clean(p), nil
+	}
+	p = filepath.FromSlash(p)
+	sep := string(filepath.Separator)
+	isRooted := strings.HasPrefix(p, sep)
+	if !filepath.IsAbs(p) && !isRooted {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return "", err
 		}
-		p = cwd + string(filepath.Separator) + p
+		p = cwd + sep + p
 	}
 	vol := filepath.VolumeName(p)
 	rest := p[len(vol):]
-	cur := vol + string(filepath.Separator)
-	for _, part := range strings.Split(rest, string(filepath.Separator)) {
+	cur := vol + sep
+	for _, part := range strings.Split(rest, sep) {
 		switch part {
 		case "", ".":
 			continue
@@ -563,9 +576,30 @@ func resolvePathSymlinkAware(p string) (string, error) {
 		next := filepath.Join(cur, part)
 		if resolved, err := filepath.EvalSymlinks(next); err == nil {
 			cur = resolved
-		} else {
-			cur = next
+			continue
 		}
+		// Dangling symlink fallback (e.g., symlink to non-existent target or
+		// Unix-style target like /etc/passwd on Windows): read the link target
+		// and continue resolving from there.
+		if target, err := os.Readlink(next); err == nil && target != "" {
+			target = filepath.FromSlash(target)
+			if filepath.IsAbs(target) || strings.HasPrefix(target, sep) {
+				if resolved, err := resolvePathSymlinkAwareDepth(target, depth+1); err == nil {
+					cur = resolved
+				} else {
+					cur = filepath.Clean(target)
+				}
+			} else {
+				joined := cur + sep + target
+				if resolved, err := resolvePathSymlinkAwareDepth(joined, depth+1); err == nil {
+					cur = resolved
+				} else {
+					cur = filepath.Clean(joined)
+				}
+			}
+			continue
+		}
+		cur = next
 	}
 	return filepath.Clean(cur), nil
 }

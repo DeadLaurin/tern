@@ -1013,6 +1013,9 @@ func ensureTerminatedTail(f *os.File) error {
 		return err
 	}
 	if json.Valid(bytes.TrimSpace(line)) {
+		if _, err := f.Seek(0, io.SeekEnd); err != nil {
+			return err
+		}
 		_, err := f.Write([]byte{'\n'})
 		return err
 	}
@@ -1026,7 +1029,10 @@ func appendRecord(path string, rec record) error {
 		return fmt.Errorf("session: marshal record: %w", err)
 	}
 	b = append(b, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	// Open with O_RDWR (not O_APPEND) so f.Truncate works on Windows when
+	// ensureTerminatedTail needs to trim a torn trailing record, then seek to
+	// EOF while holding the exclusive lock.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("session: open append %s: %w", path, err)
 	}
@@ -1038,6 +1044,11 @@ func appendRecord(path string, rec record) error {
 		unlockFile(f)
 		f.Close()
 		return fmt.Errorf("session: repair %s: %w", path, err)
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		unlockFile(f)
+		f.Close()
+		return fmt.Errorf("session: seek %s: %w", path, err)
 	}
 	if _, err := f.Write(b); err != nil {
 		unlockFile(f)
