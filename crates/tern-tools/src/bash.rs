@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -399,6 +399,7 @@ pub struct JobSnapshot {
 #[derive(Debug)]
 struct JobState {
     child: Option<Child>,
+    pending_exit: Option<(JobStatus, i32, Duration, Instant)>,
     status: JobStatus,
     exit_code: i32,
     duration: Duration,
@@ -412,38 +413,63 @@ struct Job {
     started: Instant,
     started_at: SystemTime,
     output: Arc<Mutex<BoundedBuffer>>,
+    open_pumps: Arc<AtomicUsize>,
     state: Mutex<JobState>,
     kill_requested: AtomicBool,
 }
 
+struct PumpGuard(Arc<AtomicUsize>);
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Job {
-    /// Reaps the child if it exited and records its final state.
+    /// Reaps the child if it exited and transitions to its final state once
+    /// stdout/stderr pipe pumps have drained (or after a short grace window).
     fn refresh(&self) {
         let mut state = lock(&self.state);
-        let Some(child) = state.child.as_mut() else {
-            return;
-        };
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let killed = self.kill_requested.load(Ordering::SeqCst);
-                state.duration = self.started.elapsed();
-                state.exit_code = status.code().unwrap_or(-1);
-                state.status = if killed {
-                    JobStatus::Killed
-                } else if status.success() {
-                    JobStatus::Completed
-                } else {
-                    JobStatus::Failed
-                };
-                state.child = None;
+        if let Some(child) = state.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let killed = self.kill_requested.load(Ordering::SeqCst);
+                    let final_status = if killed {
+                        JobStatus::Killed
+                    } else if status.success() {
+                        JobStatus::Completed
+                    } else {
+                        JobStatus::Failed
+                    };
+                    state.pending_exit = Some((
+                        final_status,
+                        status.code().unwrap_or(-1),
+                        self.started.elapsed(),
+                        Instant::now(),
+                    ));
+                    state.child = None;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    state.pending_exit = Some((
+                        JobStatus::Failed,
+                        -1,
+                        self.started.elapsed(),
+                        Instant::now(),
+                    ));
+                    state.child = None;
+                }
             }
-            Ok(None) => {}
-            Err(_) => {
-                state.duration = self.started.elapsed();
-                state.exit_code = -1;
-                state.status = JobStatus::Failed;
-                state.child = None;
-            }
+        }
+        if let Some((final_status, exit_code, duration, exited_at)) = state.pending_exit
+            && (self.open_pumps.load(Ordering::Acquire) == 0
+                || exited_at.elapsed() >= Duration::from_secs(2))
+        {
+            state.status = final_status;
+            state.exit_code = exit_code;
+            state.duration = duration;
+            state.pending_exit = None;
         }
     }
 
@@ -564,21 +590,24 @@ impl JobManager {
             .map_err(|err| ToolError::new(TOOL_BASH, format!("spawn shell: {err}")))?;
         let pid = child.id().unwrap_or_default();
         let output = Arc::new(Mutex::new(BoundedBuffer::new(max_output)));
+        let open_pumps = Arc::new(AtomicUsize::new(0));
         if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(pump(
-                stdout,
-                Arc::clone(&output),
-                None,
-                OutputStream::Stdout,
-            ));
+            open_pumps.fetch_add(1, Ordering::Relaxed);
+            let guard = PumpGuard(Arc::clone(&open_pumps));
+            let out_buf = Arc::clone(&output);
+            tokio::spawn(async move {
+                let _guard = guard;
+                pump(stdout, out_buf, None, OutputStream::Stdout).await;
+            });
         }
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(pump(
-                stderr,
-                Arc::clone(&output),
-                None,
-                OutputStream::Stderr,
-            ));
+            open_pumps.fetch_add(1, Ordering::Relaxed);
+            let guard = PumpGuard(Arc::clone(&open_pumps));
+            let out_buf = Arc::clone(&output);
+            tokio::spawn(async move {
+                let _guard = guard;
+                pump(stderr, out_buf, None, OutputStream::Stderr).await;
+            });
         }
 
         let job = Arc::new(Job {
@@ -588,8 +617,10 @@ impl JobManager {
             started: Instant::now(),
             started_at: SystemTime::now(),
             output,
+            open_pumps,
             state: Mutex::new(JobState {
                 child: Some(child),
+                pending_exit: None,
                 status: JobStatus::Running,
                 exit_code: 0,
                 duration: Duration::ZERO,
