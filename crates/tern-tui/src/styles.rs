@@ -351,33 +351,65 @@ impl Styles {
         self.modded(self.palette.teal, Modifier::BOLD)
     }
 
+    /// Linearly blends two RGB colors (`t` clamped to `0.0..=1.0`).
+    pub fn blend_rgb(a: Color, b: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        match (a, b) {
+            (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
+                let lerp = |x: u8, y: u8| -> u8 {
+                    (x as f32 + (y as f32 - x as f32) * t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                Color::Rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
+            }
+            _ => a,
+        }
+    }
+
+    /// Subtle coastal glow style for modal card borders (`intensity` in `0.0..=1.0`).
+    ///
+    /// At `0.0` this is a calm slate border; near `1.0` (around the four
+    /// rounded corners) it softens into a delicate sky-cyan/teal gleam.
+    pub fn modal_border_glow(&self, intensity: f32) -> Style {
+        if self.plain {
+            return Style::default();
+        }
+        let base = Self::blend_rgb(self.palette.border, self.palette.subtle, 0.25);
+        let corner = Self::blend_rgb(self.palette.accent, self.palette.teal, 0.28);
+        Style::default().fg(Self::blend_rgb(base, corner, intensity))
+    }
+
+    /// Dimmed style applied to background cells behind an open modal overlay.
+    pub fn scrim_dim(&self, fg: Color) -> Style {
+        if self.plain {
+            return Style::default();
+        }
+        let target = match self.base {
+            ThemeBase::Dark => self.palette.subtle,
+            ThemeBase::Light => self.palette.border,
+        };
+        let muted = match fg {
+            Color::Rgb(_, _, _) => Self::blend_rgb(fg, target, 0.55),
+            _ => target,
+        };
+        Style::default().fg(muted).add_modifier(Modifier::DIM)
+    }
+
     /// Smooth vertical gradient across the welcome emblem (accent → teal → sage).
     pub fn emblem_row(&self, row: usize, total: usize) -> Style {
         if self.plain {
             return Style::default();
         }
-        let blend = |a: Color, b: Color, t: f32| -> Color {
-            match (a, b) {
-                (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
-                    let lerp = |x: u8, y: u8| -> u8 {
-                        (x as f32 + (y as f32 - x as f32) * t)
-                            .round()
-                            .clamp(0.0, 255.0) as u8
-                    };
-                    Color::Rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
-                }
-                _ => a,
-            }
-        };
         let frac = if total <= 1 {
             0.0
         } else {
             (row as f32 / (total - 1) as f32).clamp(0.0, 1.0)
         };
         let color = if frac < 0.6 {
-            blend(self.palette.accent, self.palette.teal, frac / 0.6)
+            Self::blend_rgb(self.palette.accent, self.palette.teal, frac / 0.6)
         } else {
-            blend(self.palette.teal, self.palette.sage, (frac - 0.6) / 0.4)
+            Self::blend_rgb(self.palette.teal, self.palette.sage, (frac - 0.6) / 0.4)
         };
         Style::default().fg(color)
     }

@@ -126,6 +126,8 @@ impl Renderer<'_> {
             if let Some((level, text)) = heading(trimmed) {
                 let style = if level <= 2 {
                     self.paint(self.styles.heading())
+                } else if level == 3 {
+                    self.paint(self.styles.section_header())
                 } else {
                     self.paint(self.styles.bold())
                 };

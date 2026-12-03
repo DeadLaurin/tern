@@ -210,9 +210,17 @@ impl Modal {
 }
 
 /// The maximum modal card width.
-pub const MODAL_MAX_WIDTH: u16 = 104;
+pub const MODAL_MAX_WIDTH: u16 = 96;
 /// The minimum modal card width.
 pub const MODAL_MIN_WIDTH: u16 = 32;
+
+fn max_card_height(area: Rect) -> u16 {
+    if area.height >= 16 {
+        area.height.saturating_sub(4)
+    } else {
+        area.height.saturating_sub(2)
+    }
+}
 
 /// Computes the centered card rectangle for a modal of `body_rows` rows.
 pub fn card_rect(area: Rect, body_rows: usize) -> Rect {
@@ -224,10 +232,7 @@ pub fn card_rect(area: Rect, body_rows: usize) -> Rect {
     let desired = u16::try_from(body_rows)
         .unwrap_or(u16::MAX)
         .saturating_add(4);
-    let height = desired
-        .min(area.height.saturating_sub(2))
-        .max(4)
-        .min(area.height);
+    let height = desired.min(max_card_height(area)).max(4).min(area.height);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect {
@@ -245,39 +250,78 @@ pub fn modal_inner_width(area: Rect) -> usize {
         .saturating_sub(6)
         .clamp(MODAL_MIN_WIDTH, MODAL_MAX_WIDTH)
         .min(area.width);
-    // 2 border columns + 2 horizontal padding columns.
-    outer.saturating_sub(4).max(16) as usize
+    // 2 border columns + 4 horizontal padding columns (2 left, 2 right).
+    outer.saturating_sub(6).max(16) as usize
 }
 
 /// Computes the inner body row budget of a centered modal card for `area`.
 pub fn modal_inner_rows(area: Rect) -> usize {
-    area.height.saturating_sub(4).max(4) as usize
+    // 2 border rows + 2 vertical padding rows (1 top, 1 bottom).
+    max_card_height(area).saturating_sub(4).max(4) as usize
 }
 
-/// Draws a modal card into `area`, centered, over the cleared background.
+/// Draws a modal card centered inside `area`.
 pub fn draw_panel(frame: &mut Frame<'_>, area: Rect, view: &PanelView, styles: &Styles) {
-    if area.width == 0 || area.height == 0 {
+    draw_panel_in(frame, area, area, view, None, styles);
+}
+
+/// Draws an elevated modal card centered inside `host_area` while gently
+/// dimming the entire `full_area` backdrop so the sheet floats cleanly above
+/// the workspace without clipping into the side panel.
+pub fn draw_panel_in(
+    frame: &mut Frame<'_>,
+    full_area: Rect,
+    host_area: Rect,
+    view: &PanelView,
+    scroll: Option<(usize, usize, usize)>,
+    styles: &Styles,
+) {
+    if full_area.width == 0
+        || full_area.height == 0
+        || host_area.width == 0
+        || host_area.height == 0
+    {
         return;
     }
-    let rect = card_rect(area, view.body.len());
+    let rect = card_rect(host_area, view.body.len());
+
+    if !styles.plain {
+        dim_backdrop(frame, full_area, rect, styles);
+        clear_air_cushion(frame, host_area, rect);
+    }
+
     frame.render_widget(Clear, rect);
-    let padded_title = format!(" {} ", view.title.trim());
-    let title = if styles.plain {
-        Line::from(padded_title)
+    let title = styled_modal_title(&view.title, styles);
+    let padding = if rect.width >= 24 && rect.height >= 6 {
+        Padding::new(2, 2, 1, 1)
     } else {
-        Line::from(Span::styled(padded_title, styles.heading()))
+        Padding::horizontal(1)
     };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(styles.border())
-        .padding(Padding::horizontal(1))
+        .border_style(styles.modal_border_glow(0.0))
+        .padding(padding)
         .title(title);
     if !view.footer.is_empty() {
         block = block.title_bottom(Line::from(Span::styled(
             format!(" {} ", view.footer),
             styles.dim(),
         )));
+    }
+    if let Some((offset, visible, total)) = scroll
+        && total > visible
+        && rect.width >= 36
+    {
+        let start = offset + 1;
+        let end = (offset + visible).min(total);
+        let badge = format!(" {start}–{end} / {total} ");
+        let badge_style = if styles.plain {
+            ratatui::style::Style::default()
+        } else {
+            styles.teal()
+        };
+        block = block.title_bottom(Line::from(Span::styled(badge, badge_style)).right_aligned());
     }
     let inner = block.inner(rect);
     let body: Vec<Line<'static>> = view
@@ -288,6 +332,152 @@ pub fn draw_panel(frame: &mut Frame<'_>, area: Rect, view: &PanelView, styles: &
         .collect();
     let paragraph = Paragraph::new(body).block(block);
     frame.render_widget(paragraph, rect);
+
+    if !styles.plain {
+        apply_corner_glow(frame, rect, styles);
+    }
+    if let Some((offset, visible, total)) = scroll
+        && total > visible
+        && inner.height >= 3
+        && rect.width >= 24
+    {
+        draw_scrollbar(frame, rect, inner, offset, visible, total, styles);
+    }
+}
+
+fn styled_modal_title(raw: &str, styles: &Styles) -> Line<'static> {
+    let trimmed = raw.trim();
+    if styles.plain {
+        return Line::from(format!(" {trimmed} "));
+    }
+    if let Some((lead, tail)) = trimmed.split_once(" · ") {
+        Line::from(vec![
+            Span::styled(format!(" {lead} "), styles.heading()),
+            Span::styled(format!("· {tail} "), styles.teal()),
+        ])
+    } else {
+        Line::from(Span::styled(format!(" {trimmed} "), styles.heading()))
+    }
+}
+
+fn dim_backdrop(frame: &mut Frame<'_>, full_area: Rect, rect: Rect, styles: &Styles) {
+    let buf = frame.buffer_mut();
+    let right = rect.x.saturating_add(rect.width);
+    let bottom = rect.y.saturating_add(rect.height);
+    let max_x = full_area.x.saturating_add(full_area.width);
+    let max_y = full_area.y.saturating_add(full_area.height);
+    for y in full_area.y..max_y {
+        for x in full_area.x..max_x {
+            if x >= rect.x && x < right && y >= rect.y && y < bottom {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_style(styles.scrim_dim(cell.fg));
+            }
+        }
+    }
+}
+
+fn clear_air_cushion(frame: &mut Frame<'_>, host_area: Rect, rect: Rect) {
+    let host_right = host_area.x.saturating_add(host_area.width);
+    let host_bottom = host_area.y.saturating_add(host_area.height);
+    let left = rect.x.saturating_sub(1).max(host_area.x);
+    let top = rect.y.saturating_sub(1).max(host_area.y);
+    let right = rect
+        .x
+        .saturating_add(rect.width)
+        .saturating_add(1)
+        .min(host_right);
+    let bottom = rect
+        .y
+        .saturating_add(rect.height)
+        .saturating_add(1)
+        .min(host_bottom);
+    let cushion = Rect {
+        x: left,
+        y: top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    };
+    if cushion.width > 0 && cushion.height > 0 {
+        frame.render_widget(Clear, cushion);
+    }
+}
+
+fn apply_corner_glow(frame: &mut Frame<'_>, rect: Rect, styles: &Styles) {
+    if rect.width < 2 || rect.height < 2 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    let left = rect.x;
+    let right = rect.x + rect.width - 1;
+    let top = rect.y;
+    let bottom = rect.y + rect.height - 1;
+
+    let tint = |cell: &mut ratatui::buffer::Cell, x: u16, y: u16| {
+        if !matches!(cell.symbol(), "╭" | "╮" | "╰" | "╯" | "─" | "│") {
+            return;
+        }
+        let dx = x.saturating_sub(left).min(right.saturating_sub(x)) as f32;
+        let dy = y.saturating_sub(top).min(bottom.saturating_sub(y)) as f32;
+        let dist = (dx / 5.5).hypot(dy / 3.0);
+        let intensity = (1.0 - dist).max(0.0).powf(1.8);
+        cell.set_style(styles.modal_border_glow(intensity));
+    };
+
+    for x in left..=right {
+        if let Some(cell) = buf.cell_mut((x, top)) {
+            tint(cell, x, top);
+        }
+        if let Some(cell) = buf.cell_mut((x, bottom)) {
+            tint(cell, x, bottom);
+        }
+    }
+    for y in (top + 1)..bottom {
+        if let Some(cell) = buf.cell_mut((left, y)) {
+            tint(cell, left, y);
+        }
+        if let Some(cell) = buf.cell_mut((right, y)) {
+            tint(cell, right, y);
+        }
+    }
+}
+
+fn draw_scrollbar(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    inner: Rect,
+    offset: usize,
+    visible: usize,
+    total: usize,
+    styles: &Styles,
+) {
+    let track_h = inner.height as usize;
+    if track_h < 3 || total <= visible {
+        return;
+    }
+    let col = rect.x + rect.width.saturating_sub(2);
+    let thumb_h = ((visible * track_h) / total).clamp(1, track_h);
+    let max_offset = total.saturating_sub(visible).max(1);
+    let max_thumb_top = track_h.saturating_sub(thumb_h);
+    let thumb_top = (offset.min(max_offset) * max_thumb_top + max_offset / 2) / max_offset;
+    let buf = frame.buffer_mut();
+    let track_glyph = if styles.plain { "|" } else { "│" };
+    let thumb_glyph = if styles.plain { "#" } else { "┃" };
+    let track_style = styles.modal_border_glow(0.0);
+    let thumb_style = if styles.plain {
+        ratatui::style::Style::default()
+    } else {
+        styles.teal()
+    };
+    for row in 0..track_h {
+        let y = inner.y + row as u16;
+        if let Some(cell) = buf.cell_mut((col, y)) {
+            let is_thumb = row >= thumb_top && row < thumb_top + thumb_h;
+            cell.set_symbol(if is_thumb { thumb_glyph } else { track_glyph });
+            cell.set_style(if is_thumb { thumb_style } else { track_style });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -427,5 +617,51 @@ mod tests {
             Modal::Changelog(TextModal::new("x", Vec::new(), "")).title(),
             "What's new"
         );
+    }
+
+    #[test]
+    fn draw_panel_in_dims_backdrop_glows_corners_and_stays_inside_host() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+
+        let styles = Styles::dark();
+        let full = Rect::new(0, 0, 140, 36);
+        let host = Rect::new(0, 0, 102, 36);
+        let view = PanelView {
+            title: "What's New · tern exp-v0.8.2".into(),
+            footer: "↑↓ scroll · esc close".into(),
+            body: (0..28)
+                .map(|i| Line::from(format!("Entry line {i}")))
+                .collect(),
+        };
+        let backend = TestBackend::new(full.width, full.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                // Seed sidebar text outside host_area.
+                frame.render_widget(Paragraph::new("CONTEXT & STATS"), Rect::new(106, 1, 20, 1));
+                draw_panel_in(frame, full, host, &view, Some((0, 28, 120)), &styles);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // Sidebar text stays completely intact and softly dimmed behind the scrim.
+        let mut sidebar_row = String::new();
+        for x in 106..121 {
+            sidebar_row.push_str(buf[(x, 1)].symbol());
+            assert!(
+                buf[(x, 1)].modifier.contains(Modifier::DIM),
+                "expected dimmed sidebar scrim at col {x}"
+            );
+        }
+        assert_eq!(sidebar_row, "CONTEXT & STATS");
+
+        // Corner border cell has stronger glow color than the middle of the edge.
+        let rect = card_rect(host, view.body.len());
+        assert!(rect.x + rect.width <= host.width);
+        let corner_fg = buf[(rect.x, rect.y)].fg;
+        let mid_bottom_fg = buf[(rect.x + rect.width / 2, rect.y + rect.height - 1)].fg;
+        assert_ne!(corner_fg, mid_bottom_fg);
+        assert_eq!(corner_fg, styles.modal_border_glow(1.0).fg.unwrap());
     }
 }

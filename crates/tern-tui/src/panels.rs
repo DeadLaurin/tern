@@ -988,6 +988,10 @@ pub struct TextModal {
     pub scroll: usize,
     /// Last computed maximum scroll offset.
     max_scroll: usize,
+    /// Last rendered viewport height (wrapped rows).
+    last_visible: usize,
+    /// Last rendered total wrapped line count.
+    last_total: usize,
     /// Footer hint.
     pub footer: String,
 }
@@ -995,13 +999,16 @@ pub struct TextModal {
 impl TextModal {
     /// Builds a scrolling plain-text panel.
     pub fn new(title: impl Into<String>, lines: Vec<String>, footer: impl Into<String>) -> Self {
-        let max_scroll = lines.len().saturating_sub(1);
+        let total = lines.len();
+        let max_scroll = total.saturating_sub(1);
         Self {
             title: title.into(),
             lines,
             markdown: None,
             scroll: 0,
             max_scroll,
+            last_visible: 0,
+            last_total: total,
             footer: footer.into(),
         }
     }
@@ -1013,14 +1020,27 @@ impl TextModal {
         footer: impl Into<String>,
     ) -> Self {
         let md = markdown.into();
-        let max_scroll = md.lines().count().saturating_sub(1);
+        let total = md.lines().count();
+        let max_scroll = total.saturating_sub(1);
         Self {
             title: title.into(),
             lines: Vec::new(),
             markdown: Some(md),
             scroll: 0,
             max_scroll,
+            last_visible: 0,
+            last_total: total,
             footer: footer.into(),
+        }
+    }
+
+    /// Returns `(offset, visible, total)` when the modal content overflows its
+    /// viewport and can be scrolled.
+    pub fn scroll_info(&self) -> Option<(usize, usize, usize)> {
+        if self.last_total > self.last_visible && self.last_visible > 0 {
+            Some((self.scroll, self.last_visible, self.last_total))
+        } else {
+            None
         }
     }
 
@@ -1076,20 +1096,16 @@ impl TextModal {
         };
 
         let total = rendered.len();
+        self.last_total = total;
+        self.last_visible = rows;
         self.max_scroll = total.saturating_sub(rows);
         if self.scroll > self.max_scroll {
             self.scroll = self.max_scroll;
         }
         let body: Vec<Line<'static>> = rendered.into_iter().skip(self.scroll).take(rows).collect();
-        let footer = if total > rows {
-            let end = (self.scroll + body.len()).min(total);
-            format!("{} · {}-{}/{}", self.footer, self.scroll + 1, end, total)
-        } else {
-            self.footer.clone()
-        };
         PanelView {
             title: self.title.clone(),
-            footer,
+            footer: self.footer.clone(),
             body,
         }
     }

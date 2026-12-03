@@ -46,7 +46,7 @@ use crate::clipboard;
 use crate::commands::{self, Command, Parsed};
 use crate::editor::Editor;
 use crate::markdown::{self, MarkdownOptions};
-use crate::modals::{Modal, ModalAction, draw_panel, modal_inner_rows, modal_inner_width};
+use crate::modals::{Modal, ModalAction, draw_panel_in, modal_inner_rows, modal_inner_width};
 use crate::panels::{
     McpModal, McpServerRow, ModelChoice, RewindModal, RewindTurn, SessionRow, SessionsModal,
     SkillRow, SkillsModal, TextModal,
@@ -944,7 +944,7 @@ impl App {
             format!("What's New · tern {}", self.opts.version.trim())
         };
         let md = changelog_markdown(EMBEDDED_CHANGELOG);
-        let modal = TextModal::from_markdown(title, md, "↑↓ scroll · esc close");
+        let modal = TextModal::from_markdown(title, md, "↑↓ scroll · PgUp/PgDn page · esc close");
         self.modal = Some(Modal::Changelog(modal));
     }
 
@@ -4737,24 +4737,43 @@ impl App {
     }
 
     fn draw_overlays(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let inner_w = modal_inner_width(area);
-        let inner_rows = modal_inner_rows(area);
+        // Keep modals centered inside the main workspace pane when the right
+        // sidebar is visible so they never half-slice into the sidebar while
+        // the full-screen scrim elevates them cleanly above the entire UI.
+        let host_area = match self.layout.divider {
+            Some(divider) if divider.x > area.x.saturating_add(40) => Rect {
+                x: area.x,
+                y: area.y,
+                width: divider.x.saturating_sub(area.x),
+                height: area.height,
+            },
+            _ => area,
+        };
+        let inner_w = modal_inner_width(host_area);
+        let inner_rows = modal_inner_rows(host_area);
         if let Some(pending) = &mut self.approval {
             let view = pending.card.view(inner_w, &self.styles);
-            draw_panel(frame, area, &view, &self.styles);
+            draw_panel_in(frame, area, host_area, &view, None, &self.styles);
             return;
         }
         if let Some(pending) = &mut self.ask {
             let view = pending.card.view(inner_w, &self.styles);
-            draw_panel(frame, area, &view, &self.styles);
+            draw_panel_in(frame, area, host_area, &view, None, &self.styles);
             return;
         }
         if self.modal.is_some() {
-            let view = match self.modal.as_mut() {
-                Some(modal) => modal.view(inner_w, inner_rows, &self.styles),
+            let (view, scroll) = match self.modal.as_mut() {
+                Some(modal) => {
+                    let view = modal.view(inner_w, inner_rows, &self.styles);
+                    let scroll = match modal {
+                        Modal::Changelog(text) | Modal::Stats(text) => text.scroll_info(),
+                        _ => None,
+                    };
+                    (view, scroll)
+                }
                 None => return,
             };
-            draw_panel(frame, area, &view, &self.styles);
+            draw_panel_in(frame, area, host_area, &view, scroll, &self.styles);
         }
     }
 }
@@ -6557,9 +6576,16 @@ mod tests {
         assert!(text.contains("What's New"));
         assert!(text.contains("exp-v0.8.2"));
         assert!(
-            text.contains("1-"),
+            text.contains("1–"),
             "expected scroll indicator in footer: {text}"
         );
+
+        // In two-pane mode the modal must stay cleanly inside the main pane
+        // without slicing into the right sidebar labels.
+        let wide = screen(&mut app, 140, 40);
+        assert!(wide.contains("CONTEXT & STATS"));
+        assert!(wide.contains("SUB-AGENTS"));
+        assert!(wide.contains("What's New"));
 
         // Every wrapped line of the embedded changelog must fit strictly inside
         // narrow and wide modal widths without overflowing or clipping.
