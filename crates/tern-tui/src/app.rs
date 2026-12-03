@@ -931,8 +931,56 @@ impl App {
         }
         if needs_setup {
             app.open_setup(true);
+        } else {
+            app.maybe_show_upgrade_changelog();
         }
         app
+    }
+
+    fn open_changelog(&mut self) {
+        let title = if self.opts.version.trim().is_empty() {
+            "What's New".to_string()
+        } else {
+            format!("What's New · tern {}", self.opts.version.trim())
+        };
+        let lines = changelog_modal_lines(EMBEDDED_CHANGELOG);
+        let modal = TextModal::new(title, lines, "↑↓ scroll · esc close");
+        self.modal = Some(Modal::Changelog(modal));
+    }
+
+    fn maybe_show_upgrade_changelog(&mut self) {
+        let Some(cfg_dir) = self.opts.config_dir.as_ref() else {
+            return;
+        };
+        let pending_path = cfg_dir.join("pending_changelog");
+        let last_seen_path = cfg_dir.join("last_seen_version");
+        let current = self.opts.version.trim();
+        let has_pending = pending_path.is_file();
+        let mut should_show = has_pending;
+
+        if has_pending {
+            let _ = std::fs::remove_file(&pending_path);
+        }
+
+        let is_real_version = !current.is_empty()
+            && !current.eq_ignore_ascii_case("dev")
+            && !current.eq_ignore_ascii_case("test");
+        if is_real_version {
+            if let Ok(prev) = std::fs::read_to_string(&last_seen_path) {
+                let prev = prev.trim();
+                if !prev.is_empty() && prev != current {
+                    should_show = true;
+                }
+            }
+            if let Some(parent) = last_seen_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&last_seen_path, format!("{current}\n"));
+        }
+
+        if should_show {
+            self.open_changelog();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2885,14 +2933,7 @@ impl App {
             Command::Balance => self.refresh_balance(true),
             Command::GitHub(_) => self.handle_github(&args),
             Command::Cloudflare(_) => self.handle_cloudflare(&args),
-            Command::Changelog => {
-                let modal = TextModal::new(
-                    "What's new",
-                    vec![format!("tern {}", self.opts.version)],
-                    "esc close",
-                );
-                self.modal = Some(Modal::Changelog(modal));
-            }
+            Command::Changelog => self.open_changelog(),
             Command::Version => {
                 self.info(format!("tern {}", self.opts.version));
             }
@@ -4899,6 +4940,42 @@ fn sidebar_hit_test(state: &SidebarState, lines: &[Line<'_>], rect: Rect) -> Vec
     hits
 }
 
+const EMBEDDED_CHANGELOG: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../CHANGELOG.md"));
+
+fn changelog_modal_lines(raw: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut started = false;
+    for line in raw.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        if !started {
+            if trimmed.starts_with("## [") || trimmed.starts_with("## ") {
+                started = true;
+            } else {
+                continue;
+            }
+        }
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(heading.trim_matches(['[', ']']).to_string());
+        } else if let Some(sub) = trimmed.strip_prefix("### ") {
+            lines.push(format!("  {sub}"));
+        } else if trimmed.is_empty() {
+            if lines.last().is_some_and(|l| !l.is_empty()) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(format!("  {}", trimmed.replace("**", "")));
+        }
+    }
+    if lines.is_empty() {
+        lines.push("No changelog entries found.".to_string());
+    }
+    lines
+}
+
 const BLOCK_EMBLEM: [&str; 10] = [
     "▄▄▄▄                                 ▄",
     " ▀████▄                           ▄███",
@@ -6478,5 +6555,30 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert!(app.editor.value().starts_with('/'));
+    }
+
+    #[test]
+    fn changelog_embeds_release_notes_and_auto_opens_once_after_upgrade() {
+        let mut app = App::new(TuiOptions::default().with_version("exp-v0.8.2"));
+        type_text(&mut app, "/changelog");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Changelog(_))));
+        let text = screen(&mut app, 100, 32);
+        assert!(text.contains("What's New"));
+        assert!(text.contains("exp-v0.8.2"));
+
+        let cfg = tempfile::TempDir::new().unwrap();
+        std::fs::write(cfg.path().join("pending_changelog"), "exp-v0.8.2\n").unwrap();
+        let mut opts = TuiOptions::default().with_version("exp-v0.8.2");
+        opts.config_dir = Some(cfg.path().to_path_buf());
+        let upgraded = App::new(opts);
+        assert!(matches!(upgraded.modal, Some(Modal::Changelog(_))));
+        assert!(!cfg.path().join("pending_changelog").exists());
+
+        // Second launch with the same version should not auto-open again.
+        let mut opts2 = TuiOptions::default().with_version("exp-v0.8.2");
+        opts2.config_dir = Some(cfg.path().to_path_buf());
+        let repeat = App::new(opts2);
+        assert!(repeat.modal.is_none());
     }
 }
