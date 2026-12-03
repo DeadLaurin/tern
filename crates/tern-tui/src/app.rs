@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use tern_checkpoint::{RestoreResult, Store as CheckpointStore, TurnInfo};
 use tern_config::Config;
 use tern_context::SlashCommand;
@@ -628,17 +628,19 @@ pub struct SidebarHit {
 pub struct Layout {
     /// Whole terminal area.
     pub full: Rect,
-    /// Header row.
+    /// Legacy top header row (always empty to match Go's headerless layout).
     pub header: Rect,
     /// Transcript viewport.
     pub transcript: Rect,
+    /// Calm one-line activity/status notice above the editor.
+    pub notice: Rect,
     /// Queued-prompt banner.
     pub queue: Rect,
     /// Slash-command completion popup.
     pub slash: Rect,
     /// Editor box (including its border).
     pub editor: Rect,
-    /// Editor body (inside the border).
+    /// Editor body (inside the border and horizontal padding).
     pub editor_inner: Rect,
     /// Status bar.
     pub status: Rect,
@@ -3640,19 +3642,33 @@ impl App {
 
     fn welcome_lines(&self, width: usize) -> Vec<Line<'static>> {
         let styles = &self.styles;
+        let center = |line: Line<'static>| -> Line<'static> {
+            if styles.plain {
+                line
+            } else {
+                line.alignment(Alignment::Center)
+            }
+        };
         let mut lines: Vec<Line<'static>> = Vec::new();
         let height = self.layout.full.height;
-        if height == 0 || height >= 20 {
+        if (height == 0 || height >= 20) && width >= 40 {
             let emblem: &[&str] = if styles.plain {
                 &PLAIN_EMBLEM
             } else {
                 &BLOCK_EMBLEM
             };
+            let max_emblem_w = emblem
+                .iter()
+                .map(|line| display_width(line))
+                .max()
+                .unwrap_or(0);
             for line in emblem {
-                lines.push(Line::from(Span::styled(
-                    truncate(line, width),
+                let pad = max_emblem_w.saturating_sub(display_width(line));
+                let padded = format!("{line}{}", " ".repeat(pad));
+                lines.push(center(Line::from(Span::styled(
+                    truncate(&padded, width),
                     styles.quote(),
-                )));
+                ))));
             }
             lines.push(Line::default());
         }
@@ -3663,18 +3679,27 @@ impl App {
                 styles.dim(),
             ));
         }
-        lines.push(Line::from(heading));
+        lines.push(center(Line::from(heading)));
         let mut model = self.config.model.clone();
         if !self.config.reasoning_effort.is_empty() {
             model.push_str(&format!(" · {}", self.config.reasoning_effort));
         }
-        lines.push(Line::from(Span::styled(model, styles.accent())));
+        lines.push(center(Line::from(Span::styled(model, styles.accent()))));
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Ctrl+P model  ·  Shift+Tab effort  ·  /help commands",
-            styles.dim(),
-        )));
+        lines.push(center(Line::from(vec![
+            Span::styled("Ctrl+P".to_string(), styles.info()),
+            Span::styled(" model  ·  ".to_string(), styles.dim()),
+            Span::styled("Shift+Tab".to_string(), styles.info()),
+            Span::styled(" effort  ·  ".to_string(), styles.dim()),
+            Span::styled("/help".to_string(), styles.info()),
+            Span::styled(" commands".to_string(), styles.dim()),
+        ])));
         lines
+    }
+
+    fn has_status_notice(&self) -> bool {
+        let trimmed = self.status.trim();
+        self.running || (!trimmed.is_empty() && trimmed != "Ready")
     }
 
     // ------------------------------------------------------------------
@@ -3689,8 +3714,8 @@ impl App {
         }
         let layout = self.compute_layout(area);
         self.layout = layout;
-        self.draw_header(frame, layout);
         self.draw_transcript(frame, layout);
+        self.draw_notice(frame, layout);
         self.draw_queue(frame, layout);
         self.draw_slash(frame, layout);
         self.draw_editor(frame, layout);
@@ -3703,85 +3728,100 @@ impl App {
 
     fn compute_layout(&mut self, area: Rect) -> Layout {
         let two_pane = sidebar::is_two_pane(area.width as usize, self.sidebar_hidden);
-        let left_width = if two_pane {
-            sidebar::left_pane_width(area.width as usize) as u16
+        let (col_x, col_w, left_pane_w) = if two_pane {
+            let left_w = sidebar::left_pane_width(area.width as usize) as u16;
+            let inner_w = left_w.saturating_sub(2).max(1);
+            (area.x + 1, inner_w, left_w)
         } else {
-            area.width
+            let width = if area.width <= 80 {
+                area.width
+            } else {
+                area.width.saturating_sub(4).min(96)
+            }
+            .max(1);
+            let pad = area.width.saturating_sub(width) / 2;
+            (area.x + pad, width, area.width)
         };
-        let inner_width = left_width.saturating_sub(2) as usize;
+        let editor_inner_w = if self.styles.plain {
+            col_w as usize
+        } else {
+            col_w.saturating_sub(4).max(1) as usize
+        };
         // Rendering the editor records its hit-testing metadata.
-        let editor_lines = self.editor.render(inner_width, &self.styles).len() as u16;
+        let editor_lines = self.editor.render(editor_inner_w, &self.styles).len() as u16;
         let suggestion_lines = self.editor.render_suggestions(6, &self.styles).len() as u16;
 
-        let header = Rect {
-            x: area.x,
-            y: area.y,
-            width: left_width,
-            height: 1,
-        };
         let status = Rect {
-            x: area.x,
+            x: col_x,
             y: area.y + area.height.saturating_sub(1),
-            width: left_width,
+            width: col_w,
             height: 1,
         };
         let editor_height = (editor_lines + 2)
             .clamp(3, 12)
-            .min(area.height.saturating_sub(3).max(3));
+            .min(area.height.saturating_sub(2).max(3));
+        let notice_height = u16::from(self.has_status_notice());
         let queue_height = if self.queued.is_empty() { 0 } else { 2 };
         let slash_height = suggestion_lines.min(7);
-        let used = 1u16
-            .saturating_add(editor_height)
+        let used = notice_height
             .saturating_add(queue_height)
             .saturating_add(slash_height)
+            .saturating_add(editor_height)
             .saturating_add(1);
         let transcript_height = area.height.saturating_sub(used).max(1);
 
-        let mut y = area.y + 1;
+        let mut y = area.y;
         let transcript = Rect {
-            x: area.x,
+            x: col_x,
             y,
-            width: left_width,
+            width: col_w,
             height: transcript_height,
         };
         y += transcript_height;
-        let queue = Rect {
-            x: area.x,
+        let notice = Rect {
+            x: col_x,
             y,
-            width: left_width,
+            width: col_w,
+            height: notice_height,
+        };
+        y += notice_height;
+        let queue = Rect {
+            x: col_x,
+            y,
+            width: col_w,
             height: queue_height,
         };
         y += queue_height;
         let slash = Rect {
-            x: area.x,
+            x: col_x,
             y,
-            width: left_width,
+            width: col_w,
             height: slash_height,
         };
         y += slash_height;
         let editor = Rect {
-            x: area.x,
+            x: col_x,
             y,
-            width: left_width,
+            width: col_w,
             height: editor_height,
         };
         let editor_inner = Rect {
-            x: editor.x + 1,
+            x: editor.x + 2,
             y: editor.y + 1,
-            width: editor.width.saturating_sub(2),
+            width: editor.width.saturating_sub(4),
             height: editor.height.saturating_sub(2),
         };
         let (divider, sidebar_rect) = if two_pane {
             let divider = Rect {
-                x: area.x + left_width,
+                x: area.x + left_pane_w,
                 y: area.y,
                 width: 3,
                 height: area.height,
             };
             let sidebar_rect = Rect {
-                x: area.x + left_width + 3,
+                x: area.x + left_pane_w + 3,
                 y: area.y,
-                width: area.width.saturating_sub(left_width + 3),
+                width: area.width.saturating_sub(left_pane_w + 3),
                 height: area.height,
             };
             (Some(divider), Some(sidebar_rect))
@@ -3802,8 +3842,9 @@ impl App {
         };
         Layout {
             full: area,
-            header: clamp_rect(header),
+            header: Rect::default(),
             transcript: clamp_rect(transcript),
+            notice: clamp_rect(notice),
             queue: clamp_rect(queue),
             slash: clamp_rect(slash),
             editor: clamp_rect(editor),
@@ -3814,39 +3855,21 @@ impl App {
         }
     }
 
-    fn draw_header(&mut self, frame: &mut Frame<'_>, layout: Layout) {
-        if Layout::is_empty(layout.header) {
+    fn draw_notice(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.notice) {
             return;
         }
         let styles = &self.styles;
-        let mode = if self.config.permission_mode == "yolo" {
-            if styles.plain { "YOLO" } else { "YOLO !" }
+        let text = if self.running {
+            format!("{} {}", spinner(self.spinner), self.status.trim())
         } else {
-            self.config.permission_mode.as_str()
+            self.status.trim().to_string()
         };
-        let left = format!(
-            "tern {}  ·  {}{}  ·  {mode}",
-            truncate(&self.opts.version, 12),
-            truncate(&self.config.model, 32),
-            if self.config.reasoning_effort.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", self.config.reasoning_effort)
-            }
-        );
-        let right = if self.running {
-            format!("{} {}", spinner(self.spinner), truncate(&self.status, 40))
-        } else {
-            truncate(&self.status, 46)
-        };
-        let used = display_width(&left) + display_width(&right) + 2;
-        let padding = (layout.header.width as usize).saturating_sub(used);
-        let line = Line::from(vec![
-            Span::styled(truncate(&left, layout.header.width as usize), styles.dim()),
-            Span::styled(" ".repeat(padding), styles.dim()),
-            Span::styled(right, styles.dim()),
-        ]);
-        frame.render_widget(Paragraph::new(line), layout.header);
+        let line = Line::from(Span::styled(
+            truncate(&text, layout.notice.width as usize),
+            styles.dim(),
+        ));
+        frame.render_widget(Paragraph::new(line), layout.notice);
     }
 
     fn draw_transcript(&mut self, frame: &mut Frame<'_>, layout: Layout) {
@@ -3911,7 +3934,8 @@ impl App {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(self.styles.border());
+            .border_style(self.styles.border())
+            .padding(Padding::horizontal(1));
         frame.render_widget(Paragraph::new(lines).block(block), layout.editor);
     }
 
@@ -4369,20 +4393,43 @@ mod tests {
     }
 
     #[test]
-    fn renders_header_transcript_editor_and_status() {
+    fn renders_centered_welcome_transcript_editor_and_status() {
         let mut app = App::new(TuiOptions::default().with_version("0.8.0"));
         let text = screen(&mut app, 100, 30);
         assert!(text.contains("tern 0.8.0"));
         assert!(text.contains("deepseek-flash"));
         assert!(text.contains("Ask tern anything"));
         assert!(text.contains("^B panel"));
-        assert!(text.contains("Ready"));
         let layout = app.layout;
-        assert_eq!(layout.header.height, 1);
+        assert_eq!(layout.header.height, 0);
+        assert_eq!(layout.transcript.y, 0);
+        // Single-pane column is capped at 96 columns and centered inside 100 cols.
+        assert_eq!(layout.transcript.width, 96);
+        assert_eq!(layout.transcript.x, 2);
+        assert_eq!(layout.editor.x, 2);
+        assert_eq!(layout.editor.width, 96);
+        assert_eq!(layout.status.x, 2);
+        assert_eq!(layout.status.width, 96);
         assert_eq!(layout.status.y, 29);
         assert!(layout.transcript.height > 0);
         assert!(layout.editor.height >= 3);
         assert!(layout.sidebar.is_none());
+        // Verify the soaring-tern emblem and heading are horizontally centered at the top.
+        let rows: Vec<&str> = text.lines().collect();
+        let emblem_col = rows[0].find('▄').expect("emblem should start on row 0");
+        assert!(
+            (25..=35).contains(&emblem_col),
+            "emblem should be centered near col 31, got {emblem_col}"
+        );
+        let heading_row = rows
+            .iter()
+            .find(|r| r.contains("tern 0.8.0"))
+            .expect("heading row missing");
+        let heading_col = heading_row.find("tern 0.8.0").unwrap();
+        assert!(
+            (40..=50).contains(&heading_col),
+            "heading should be centered near col 45, got {heading_col}"
+        );
     }
 
     #[test]
