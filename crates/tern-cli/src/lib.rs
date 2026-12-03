@@ -93,7 +93,7 @@ pub async fn run(cli: Cli) -> i32 {
         }
     };
 
-    let env = match Env::detect(work_dir, env!("CARGO_PKG_VERSION")) {
+    let env = match Env::detect(work_dir, cli::BUILD_VERSION) {
         Ok(env) => env,
         Err(error) => {
             eprintln!("tern: {error}");
@@ -175,6 +175,17 @@ async fn dispatch_subcommand(
         Command::Policy => commands_cli::policy(env, &flags, out, err),
         Command::Version(args) => update::version(args, env, out, err).await,
         Command::Update(args) => update::run(args, env, out, err).await,
+        Command::Experimental(args) => match args.action {
+            cli::ExperimentalCommand::Update(upd) => {
+                let mapped = cli::UpdateArgs {
+                    channel: Some("experimental".to_string()),
+                    experimental: true,
+                    check: upd.check,
+                    force: upd.force,
+                };
+                update::run(mapped, env, out, err).await
+            }
+        },
         Command::Uninstall(args) => {
             let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
             let stdin = std::io::stdin();

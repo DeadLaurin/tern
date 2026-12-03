@@ -76,12 +76,18 @@ impl Transport for ReqwestTransport {
 /// A published release.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct Release {
-    /// Release tag (`v1.2.3`).
+    /// Release tag (`v1.2.3` or `exp-v0.8.1`).
     #[serde(default)]
     pub tag_name: String,
     /// Free-form release notes.
     #[serde(default)]
     pub body: String,
+    /// Whether this release is marked as a GitHub pre-release.
+    #[serde(default)]
+    pub prerelease: bool,
+    /// Whether this release is still a draft.
+    #[serde(default)]
+    pub draft: bool,
 }
 
 /// Options controlling an update.
@@ -90,9 +96,9 @@ pub struct UpdateOptions {
     pub repo: String,
     /// Version currently running.
     pub current_version: String,
-    /// Target OS.
+    /// Target OS (normalized to Go/release names: `darwin`, `linux`, `windows`).
     pub os: String,
-    /// Target architecture.
+    /// Target architecture (normalized to Go/release names: `arm64`, `amd64`).
     pub arch: String,
     /// GitHub API base.
     pub api_base: String,
@@ -102,8 +108,36 @@ pub struct UpdateOptions {
     pub target_path: Option<PathBuf>,
     /// Reinstall even when already up to date.
     pub force: bool,
+    /// Fetch the latest experimental Rust pre-release instead of stable.
+    pub experimental: bool,
     /// HTTP transport.
     pub transport: Arc<dyn Transport>,
+}
+
+/// Maps Rust `std::env::consts::OS` to tern's release asset OS name.
+pub fn normalize_release_os(os: &str) -> String {
+    match os.trim().to_ascii_lowercase().as_str() {
+        "macos" => "darwin".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Maps Rust `std::env::consts::ARCH` to tern's release asset arch name.
+pub fn normalize_release_arch(arch: &str) -> String {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" => "arm64".to_string(),
+        "x86_64" => "amd64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Reports whether a tag or version string belongs to the experimental channel.
+pub fn is_experimental_version(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    lower.starts_with("exp-")
+        || lower.starts_with("experimental-")
+        || lower.contains("-exp")
+        || lower.contains("experimental")
 }
 
 impl UpdateOptions {
@@ -116,25 +150,48 @@ impl UpdateOptions {
                 .filter(|repo| !repo.is_empty())
                 .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string()),
             current_version: current_version.into(),
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
+            os: normalize_release_os(std::env::consts::OS),
+            arch: normalize_release_arch(std::env::consts::ARCH),
             api_base: GITHUB_API_BASE.to_string(),
             download_base: GITHUB_DOWNLOAD_BASE.to_string(),
             target_path: None,
             force: false,
+            experimental: false,
             transport: Arc::new(ReqwestTransport::new()),
         }
     }
 }
 
-/// Runs `tern update`.
+/// Runs `tern update` (or `tern update experimental` / `tern experimental update`).
 pub async fn run(args: UpdateArgs, env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut experimental = args.experimental;
+    if let Some(channel) = args.channel.as_deref() {
+        match channel.trim().to_ascii_lowercase().as_str() {
+            "experimental" | "exp" | "rust" => experimental = true,
+            "stable" => experimental = false,
+            other => {
+                let _ = writeln!(
+                    err,
+                    "tern update: unknown channel {other:?} (expected \"experimental\" or \"stable\")"
+                );
+                return 2;
+            }
+        }
+    }
+
     let mut options = UpdateOptions::new(env.version.clone());
     options.force = args.force;
+    options.experimental = experimental;
     if let Err(error) = validate_update_repo(&options.repo) {
         let _ = writeln!(err, "tern update: {error}");
         return 1;
     }
+
+    let channel_label = if experimental {
+        "experimental"
+    } else {
+        "stable"
+    };
 
     if args.check {
         match check_for_update(&options).await {
@@ -142,12 +199,16 @@ pub async fn run(args: UpdateArgs, env: &Env, out: &mut dyn Write, err: &mut dyn
                 if available {
                     let _ = writeln!(
                         out,
-                        "Update available: {} (current {})",
+                        "Update available ({channel_label}): {} (current {})",
                         release.tag_name, options.current_version
                     );
                     print_release_notes(out, &release.tag_name, &release.body);
                 } else {
-                    let _ = writeln!(out, "tern is already up to date ({})", release.tag_name);
+                    let _ = writeln!(
+                        out,
+                        "tern is already up to date on {channel_label} ({})",
+                        release.tag_name
+                    );
                 }
                 0
             }
@@ -157,7 +218,11 @@ pub async fn run(args: UpdateArgs, env: &Env, out: &mut dyn Write, err: &mut dyn
             }
         }
     } else {
-        let _ = writeln!(out, "Checking for tern updates from {}...", options.repo);
+        let _ = writeln!(
+            out,
+            "Checking for tern {channel_label} updates from {}...",
+            options.repo
+        );
         match perform_update(&options).await {
             Ok((tag, updated)) => {
                 if updated {
@@ -204,14 +269,49 @@ pub async fn version(
     0
 }
 
-/// Fetches the latest release and reports whether it is newer.
+/// Fetches the latest release (stable or experimental) and reports whether an update is available.
 pub async fn check_for_update(options: &UpdateOptions) -> Result<(Release, bool), String> {
-    let release = latest_release(options).await?;
-    let available = is_newer_version(&release.tag_name, &options.current_version);
+    let release = resolve_target_release(options).await?;
+    let available = is_update_available(&release.tag_name, &options.current_version, options.experimental);
     Ok((release, available))
 }
 
-/// Fetches the latest release metadata.
+/// Reports whether installing `candidate` over `current` should proceed.
+///
+/// Cross-channel switches (stable ↔ experimental) are always treated as updates
+/// whenever the normalized tags differ. Within the same channel, semantic
+/// versions prevent silent downgrades.
+pub fn is_update_available(candidate: &str, current: &str, experimental: bool) -> bool {
+    let norm = |v: &str| v.trim().trim_start_matches('v').to_string();
+    let cand_norm = norm(candidate);
+    let curr_norm = norm(current);
+    if cand_norm == curr_norm {
+        return false;
+    }
+    let current_is_exp = is_experimental_version(current);
+    if experimental != current_is_exp {
+        return true;
+    }
+    if experimental {
+        return true;
+    }
+    if parse_version(current).is_some() {
+        is_newer_version(candidate, current)
+    } else {
+        true
+    }
+}
+
+/// Fetches the target release for `options` (latest stable or latest experimental prerelease).
+pub async fn resolve_target_release(options: &UpdateOptions) -> Result<Release, String> {
+    if options.experimental {
+        latest_experimental_release(options).await
+    } else {
+        latest_release(options).await
+    }
+}
+
+/// Fetches the latest stable release metadata.
 pub async fn latest_release(options: &UpdateOptions) -> Result<Release, String> {
     validate_update_repo(&options.repo)?;
     let url = format!(
@@ -229,13 +329,48 @@ pub async fn latest_release(options: &UpdateOptions) -> Result<Release, String> 
     Ok(release)
 }
 
+/// Fetches the latest published experimental pre-release from GitHub Releases.
+pub async fn latest_experimental_release(options: &UpdateOptions) -> Result<Release, String> {
+    validate_update_repo(&options.repo)?;
+    let url = format!(
+        "{}/repos/{}/releases?per_page=30",
+        options.api_base.trim_end_matches('/'),
+        options.repo
+    );
+    let body = options.transport.get(&url).await?;
+    let releases: Vec<Release> =
+        serde_json::from_slice(&body).map_err(|error| format!("decode releases: {error}"))?;
+    let chosen = releases
+        .iter()
+        .find(|rel| {
+            !rel.draft
+                && !rel.tag_name.trim().is_empty()
+                && (rel.prerelease || is_experimental_version(&rel.tag_name))
+                && is_experimental_version(&rel.tag_name)
+        })
+        .or_else(|| {
+            releases
+                .iter()
+                .find(|rel| !rel.draft && rel.prerelease && !rel.tag_name.trim().is_empty())
+        })
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "no experimental release published yet for {}",
+                options.repo
+            )
+        })?;
+    validate_release_tag(&chosen.tag_name)?;
+    Ok(chosen)
+}
+
 /// Downloads, verifies and installs a release.
 ///
 /// Returns the tag and whether the binary was replaced.
 pub async fn perform_update(options: &UpdateOptions) -> Result<(String, bool), String> {
-    let release = latest_release(options).await?;
+    let release = resolve_target_release(options).await?;
     let tag = release.tag_name.clone();
-    if !options.force && !is_newer_version(&tag, &options.current_version) {
+    if !options.force && !is_update_available(&tag, &options.current_version, options.experimental) {
         return Ok((tag, false));
     }
 
@@ -316,7 +451,9 @@ pub fn install_binary(target: &Path, binary: &[u8]) -> Result<(), String> {
 /// The release asset name for a platform.
 pub fn asset_name(tag: &str, os: &str, arch: &str) -> String {
     let version = tag.trim_start_matches('v');
-    match os {
+    let os = normalize_release_os(os);
+    let arch = normalize_release_arch(arch);
+    match os.as_str() {
         "windows" => format!("tern_{version}_{os}_{arch}.zip"),
         _ => format!("tern_{version}_{os}_{arch}.tar.gz"),
     }
@@ -689,6 +826,7 @@ mod tests {
             download_base: download.into(),
             target_path: Some(target.clone()),
             force: false,
+            experimental: false,
             transport,
         };
         let error = perform_update(&options).await.unwrap_err();
@@ -711,10 +849,49 @@ mod tests {
             download_base: "https://example.test/dl".into(),
             target_path: None,
             force: false,
+            experimental: false,
             transport,
         };
         let (tag, updated) = perform_update(&options).await.unwrap();
         assert_eq!(tag, "v1.0.0");
         assert!(!updated);
+    }
+
+    #[tokio::test]
+    async fn experimental_channel_selects_latest_exp_prerelease_and_normalizes_platform() {
+        assert_eq!(
+            asset_name("exp-v0.8.1", "macos", "aarch64"),
+            "tern_exp-v0.8.1_darwin_arm64.tar.gz"
+        );
+        assert_eq!(
+            asset_name("exp-v0.8.1", "linux", "x86_64"),
+            "tern_exp-v0.8.1_linux_amd64.tar.gz"
+        );
+
+        let transport = fake(&[(
+            "https://example.test/api/repos/o/r/releases?per_page=30",
+            r#"[
+                {"tag_name":"v0.8.1","prerelease":false,"draft":false,"body":"stable"},
+                {"tag_name":"exp-v0.8.1","prerelease":true,"draft":false,"body":"rust experimental"}
+            ]"#,
+        )]);
+        let options = UpdateOptions {
+            repo: "o/r".into(),
+            current_version: "v0.8.1".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            api_base: "https://example.test/api".into(),
+            download_base: "https://example.test/dl".into(),
+            target_path: None,
+            force: false,
+            experimental: true,
+            transport,
+        };
+        let (release, available) = check_for_update(&options).await.unwrap();
+        assert_eq!(release.tag_name, "exp-v0.8.1");
+        assert!(available);
+        // Switching back from experimental to stable is also offered without --force.
+        assert!(is_update_available("v0.8.1", "exp-v0.8.1", false));
+        assert!(!is_update_available("exp-v0.8.1", "exp-v0.8.1", true));
     }
 }

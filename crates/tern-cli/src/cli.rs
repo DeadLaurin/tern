@@ -23,11 +23,17 @@ pub enum OutputFormat {
     StreamJson,
 }
 
+/// Build version injected by release CI (`TERN_VERSION`) or Cargo package version.
+pub const BUILD_VERSION: &str = match option_env!("TERN_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Top-level `tern` command line.
 #[derive(Parser, Debug)]
 #[command(
     name = "tern",
-    version,
+    version = BUILD_VERSION,
     about = "A careful coding agent for the terminal",
     long_about = None,
     disable_help_subcommand = true,
@@ -235,8 +241,10 @@ pub enum Command {
     Policy,
     /// Print the version and check for updates.
     Version(VersionArgs),
-    /// Update the tern binary.
+    /// Update the tern binary (use `tern update experimental` for the Rust build).
     Update(UpdateArgs),
+    /// Experimental Rust channel commands (e.g. `tern experimental update`).
+    Experimental(ExperimentalArgs),
     /// Remove the tern binary and optionally its data.
     Uninstall(UninstallArgs),
 }
@@ -606,10 +614,42 @@ pub struct VersionArgs {
 /// `tern update` arguments.
 #[derive(Args, Debug, Clone, Default)]
 pub struct UpdateArgs {
+    /// Optional release channel: `experimental` (pure-Rust preview) or `stable`.
+    #[arg(value_name = "CHANNEL")]
+    pub channel: Option<String>,
+    /// Update to the latest experimental Rust pre-release build.
+    #[arg(long = "experimental")]
+    pub experimental: bool,
     /// Report whether an update is available without installing it.
     #[arg(long = "check")]
     pub check: bool,
     /// Reinstall the latest release even if already up to date.
+    #[arg(long = "force")]
+    pub force: bool,
+}
+
+/// `tern experimental` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct ExperimentalArgs {
+    /// Experimental subcommand.
+    #[command(subcommand)]
+    pub action: ExperimentalCommand,
+}
+
+/// Subcommands under `tern experimental`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum ExperimentalCommand {
+    /// Install or update to the latest experimental Rust pre-release binary.
+    Update(ExperimentalUpdateArgs),
+}
+
+/// `tern experimental update` arguments.
+#[derive(Args, Debug, Clone, Default)]
+pub struct ExperimentalUpdateArgs {
+    /// Report whether an experimental update is available without installing it.
+    #[arg(long = "check")]
+    pub check: bool,
+    /// Reinstall the latest experimental build even if already up to date.
     #[arg(long = "force")]
     pub force: bool,
 }
