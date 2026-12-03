@@ -272,7 +272,11 @@ pub async fn version(
 /// Fetches the latest release (stable or experimental) and reports whether an update is available.
 pub async fn check_for_update(options: &UpdateOptions) -> Result<(Release, bool), String> {
     let release = resolve_target_release(options).await?;
-    let available = is_update_available(&release.tag_name, &options.current_version, options.experimental);
+    let available = is_update_available(
+        &release.tag_name,
+        &options.current_version,
+        options.experimental,
+    );
     Ok((release, available))
 }
 
@@ -354,12 +358,7 @@ pub async fn latest_experimental_release(options: &UpdateOptions) -> Result<Rele
                 .find(|rel| !rel.draft && rel.prerelease && !rel.tag_name.trim().is_empty())
         })
         .cloned()
-        .ok_or_else(|| {
-            format!(
-                "no experimental release published yet for {}",
-                options.repo
-            )
-        })?;
+        .ok_or_else(|| format!("no experimental release published yet for {}", options.repo))?;
     validate_release_tag(&chosen.tag_name)?;
     Ok(chosen)
 }
@@ -370,7 +369,8 @@ pub async fn latest_experimental_release(options: &UpdateOptions) -> Result<Rele
 pub async fn perform_update(options: &UpdateOptions) -> Result<(String, bool), String> {
     let release = resolve_target_release(options).await?;
     let tag = release.tag_name.clone();
-    if !options.force && !is_update_available(&tag, &options.current_version, options.experimental) {
+    if !options.force && !is_update_available(&tag, &options.current_version, options.experimental)
+    {
         return Ok((tag, false));
     }
 

@@ -204,13 +204,13 @@
       <h1>tern</h1>
       <p class="tagline">A small, fast, minimalist terminal coding agent built for DeepSeek — also supporting OpenRouter, other cloud providers, local LLMs, and ACP agents.</p>
       <div class="meta">
-        <a href="https://github.com/DeadLaurin/tern/releases/latest" id="latestBadge" style="color:var(--sage);text-decoration:none;">v0.8.1</a>
+        <a href="https://github.com/DeadLaurin/tern/releases/latest" id="latestBadge" style="color:var(--sage);text-decoration:none;">v0.9.0</a>
         <span>·</span>
-        <a href="https://github.com/DeadLaurin/tern/tree/exp/rust-rewrite" style="color:var(--amber);text-decoration:none;">Rust preview (exp-v0.8.2)</a>
+        <span>pure Rust</span>
         <span>·</span>
-        <span>single static binary</span>
+        <span>single native binary</span>
         <span>·</span>
-        <span>~10ms startup</span>
+        <span>~4ms startup</span>
         <span>·</span>
         <span>macOS · Linux · Windows</span>
         <span>·</span>
@@ -223,14 +223,13 @@
       <div class="tabs" role="tablist">
         <button class="tab" role="tab" aria-selected="true" data-cmd="curl -fsSL https://tern.disgusting.work/install.sh | sh">macOS / Linux</button>
         <button class="tab" role="tab" aria-selected="false" data-cmd="irm https://tern.disgusting.work/install.ps1 | iex">Windows (PowerShell)</button>
-        <button class="tab" role="tab" aria-selected="false" data-cmd="tern experimental update">Experimental (Rust)</button>
-        <button class="tab" role="tab" aria-selected="false" data-cmd="git clone https://github.com/DeadLaurin/tern.git && cd tern && go install ./cmd/tern">From source</button>
+        <button class="tab" role="tab" aria-selected="false" data-cmd="git clone https://github.com/DeadLaurin/tern.git && cd tern && cargo install --path crates/tern-cli">From source (Rust)</button>
       </div>
       <div class="cmd-box">
         <code id="installCmd">curl -fsSL https://tern.disgusting.work/install.sh | sh</code>
         <button class="copy-btn" id="copyBtn" type="button">Copy</button>
       </div>
-      <p class="hint">SHA-256 verified from GitHub Releases · update anytime with <code>tern update</code> · try the experimental Rust rewrite with <code>tern experimental update</code> (or <code>tern update experimental</code>) · switch back with <code>tern update</code></p>
+      <p class="hint">SHA-256 verified from GitHub Releases · update anytime with <code>tern update</code> (seamlessly upgrades Go <code>v0.8.x</code> installs too) · legacy Go codebase archived on <a href="https://github.com/DeadLaurin/tern/tree/archive/go-legacy"><code>archive/go-legacy</code></a></p>
     </section>
 
     <section class="section">
@@ -260,14 +259,13 @@
     </section>
 
     <section class="section" id="changelog">
-      <h2>What's New <span id="clVer" style="color:var(--sage);font-family:var(--mono);font-size:0.85em;font-weight:500;">v0.8.1</span></h2>
+      <h2>What's New <span id="clVer" style="color:var(--sage);font-family:var(--mono);font-size:0.85em;font-weight:500;">v0.9.0</span></h2>
       <div id="clBody" class="card" style="padding:18px 20px;line-height:1.65;">
-        <p style="margin:0 0 8px;color:var(--text);"><strong>exp-v0.8.2</strong> <span style="color:var(--amber);font-family:var(--mono);font-size:0.8em;">[experimental · rust]</span> — Full Rust TUI &amp; Web UI parity: wired <code>/gh</code> &amp; <code>/cf</code> commands + sidebar widgets, prompt editor drag-to-select &amp; right-click / <code>Alt+C</code> copy, automatic multi-currency balance polling, coastal-tern Web UI overhaul with 60fps RAF streaming &amp; sticky scroll, and stripped/LTO release binaries. Install with <code>tern experimental update</code>.</p>
-        <p style="margin:0 0 8px;color:var(--muted);"><strong>exp-v0.8.1</strong> <span style="color:var(--amber);font-family:var(--mono);font-size:0.8em;">[experimental · rust]</span> — Pure-Rust 18-crate rewrite on <a href="https://github.com/DeadLaurin/tern/tree/exp/rust-rewrite"><code>exp/rust-rewrite</code></a> with a double-buffered <code>ratatui</code> TUI, <code>axum</code> Web UI, native <code>ignore</code>/<code>similar</code> tools, and 988 tests.</p>
-        <p style="margin:0 0 8px;color:var(--text);"><strong>v0.8.1</strong> — Added <code>tern experimental update</code> / <code>tern update experimental</code> to opt in to SHA-256 verified pure-Rust experimental builds from GitHub Pre-releases.</p>
+        <p style="margin:0 0 8px;color:var(--text);"><strong>v0.9.0</strong> <span style="color:var(--sage);font-family:var(--mono);font-size:0.8em;">[pure rust]</span> — Pure-Rust 18-crate rewrite graduated to <code>main</code>: 20–38% faster startup (~3.7 ms), 33–37% lower memory (~9 MiB RSS, zero GC pauses), double-buffered <code>ratatui</code> TUI with coastal-tern palette, corner-glow elevated modals, windowed slash menu, full <code>/gh</code> &amp; <code>/cf</code> parity, automatic balance polling, and 60fps coastal-tern Web UI. Legacy Go version archived on <code>archive/go-legacy</code>.</p>
+        <p style="margin:0 0 8px;color:var(--muted);"><strong>v0.8.1</strong> — Added <code>tern experimental update</code> channel support for SHA-256 verified Rust preview builds.</p>
         <p style="margin:0;color:var(--muted);"><strong>v0.8.0</strong> — Major security hardening &amp; reliability release: workspace trust boundary (<code>tern trust</code>), POSIX AST shell permission engine, loopback-by-default <code>tern serve</code> with auto-auth &amp; CSRF/SSRF protection, and deadlock/race elimination.</p>
       </div>
-      <p class="hint" style="margin-top:10px;"><a href="https://github.com/DeadLaurin/tern/blob/main/CHANGELOG.md">Read full CHANGELOG.md</a> · <a href="https://github.com/DeadLaurin/tern/releases">All GitHub Releases</a> · <a href="https://github.com/DeadLaurin/tern/tree/exp/rust-rewrite">Experimental Rust Branch</a></p>
+      <p class="hint" style="margin-top:10px;"><a href="https://github.com/DeadLaurin/tern/blob/main/CHANGELOG.md">Read full CHANGELOG.md</a> · <a href="https://github.com/DeadLaurin/tern/releases">All GitHub Releases</a> · <a href="https://github.com/DeadLaurin/tern/tree/archive/go-legacy">Archived Go Branch</a></p>
     </section>
 
     <section class="section">

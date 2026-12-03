@@ -267,8 +267,9 @@ impl Store {
         let session_id = session_id.trim();
         validate_session_id(session_id)?;
 
-        let abs_base = to_absolute(base_dir)
-            .map_err(|err| CheckpointError::InvalidPath(format!("{}: {err}", base_dir.display())))?;
+        let abs_base = to_absolute(base_dir).map_err(|err| {
+            CheckpointError::InvalidPath(format!("{}: {err}", base_dir.display()))
+        })?;
         let dir = abs_base.join(session_id);
         let blobs = dir.join(BLOBS_DIR_NAME);
         if !blobs.is_dir() {
@@ -349,7 +350,11 @@ impl Store {
                 timestamp: turn.timestamp,
                 summary: turn.summary.clone(),
                 file_count: turn.records.len(),
-                paths: turn.records.iter().map(|record| record.path.clone()).collect(),
+                paths: turn
+                    .records
+                    .iter()
+                    .map(|record| record.path.clone())
+                    .collect(),
             })
             .collect()
     }
@@ -422,11 +427,7 @@ pub fn commit_turn(turn: &TurnSnapshot) -> Result<(), CheckpointError> {
 }
 
 impl StoreInner {
-    fn record_before(
-        &self,
-        turn: &TurnSnapshot,
-        path: &Path,
-    ) -> Result<(), CheckpointError> {
+    fn record_before(&self, turn: &TurnSnapshot, path: &Path) -> Result<(), CheckpointError> {
         // Lock order: store state first, then the turn (also used by commit).
         let _state = lock(&self.state);
         let mut turn_state = lock(&turn.state);
@@ -689,7 +690,10 @@ fn validate_session_id(session_id: &str) -> Result<(), CheckpointError> {
     if session_id == "."
         || session_id == ".."
         || session_id.contains(['/', '\\'])
-        || Path::new(session_id).file_name().and_then(|name| name.to_str()) != Some(session_id)
+        || Path::new(session_id)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(session_id)
     {
         return Err(CheckpointError::InvalidSessionId(session_id.to_string()));
     }
@@ -774,12 +778,7 @@ fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Checkpoi
     outcome.map_err(CheckpointError::from)
 }
 
-fn write_temp_and_rename(
-    tmp: &Path,
-    path: &Path,
-    data: &[u8],
-    mode: u32,
-) -> io::Result<()> {
+fn write_temp_and_rename(tmp: &Path, path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -897,8 +896,7 @@ mod tests {
     }
 
     fn require_no_file(path: &Path) {
-        let absent = fs::metadata(path)
-            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
+        let absent = fs::metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
         assert!(absent, "expected {} to be absent", path.display());
     }
 
@@ -1193,10 +1191,7 @@ mod tests {
             turn.record_before(&file),
             Err(CheckpointError::TurnCommitted)
         ));
-        assert!(matches!(
-            turn.commit(),
-            Err(CheckpointError::TurnCommitted)
-        ));
+        assert!(matches!(turn.commit(), Err(CheckpointError::TurnCommitted)));
     }
 
     #[test]
@@ -1253,7 +1248,9 @@ mod tests {
         let file = work.join("rel.txt");
         write_test_file(&file, "rel", 0o644);
 
-        let _guard = CWD_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = CWD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let original = std::env::current_dir().unwrap();
         struct RestoreCwd(PathBuf);
         impl Drop for RestoreCwd {

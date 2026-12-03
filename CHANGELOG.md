@@ -4,6 +4,21 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.0] - 2026-12-03
+
+### Pure-Rust Graduation (`main`) — Full Rewrite, Faster Startup, Lower Memory, Polished TUI & Web UI
+- **Pure-Rust 18-crate workspace promoted to `main`**: graduated the complete Rust rewrite (`tern-safepath`, `tern-config`, `tern-theme`, `tern-provider`, `tern-checkpoint`, `tern-web`, `tern-ext`, `tern-permission`, `tern-session`, `tern-context`, `tern-integrations`, `tern-tools`, `tern-agent`, `tern-subagent`, `tern-acp`, `tern-serve`, `tern-tui`, `tern-cli`) to `main` with **1,015 passing tests**, full on-disk format compatibility (`config.toml`, `credentials.toml`, `trusted_workspaces.json`, `turns.json`, JSONL sessions, `theme.css`), and seamless `tern update` upgrades from Go `v0.8.x` and `exp-v0.8.x`. The legacy Go implementation is preserved on the `archive/go-legacy` branch.
+- **Measured runtime gains vs. Go `v0.8.1`** (Apple Silicon arm64, 40-run median):
+  - **20–38% faster CLI startup**: `3.71 ms` (`--version`) and `4.11 ms` (`config`) vs. Go's `6.02 ms` / `5.60 ms`, with up to **47% tighter p95 latency** and zero garbage-collection pauses.
+  - **33–37% lower peak memory**: `8.43–9.38 MiB` peak RSS vs. Go's `13.41–13.91 MiB`.
+  - **Lean LTO release binaries**: `[profile.release]` uses `lto = "thin"`, `strip = "symbols"`, and `opt-level = 3` (`17.99 MiB` / `7.68 MiB` `.tar.gz` with bundled `rustls`, `ratatui`, `axum`, `ignore`, `regex`, and `similar`).
+- **Polished `ratatui` + `crossterm` TUI**:
+  - **Coastal-tern visual system**: top-centered soaring-tern hero with vertical sky-cyan → ocean-teal → seafoam gradient, multi-tone status bar, state-aware composer border (slate / cyan / amber / coral), bold teal sidebar headers, transparent terminal background, and full `theme.css` / `NO_COLOR` support.
+  - **Elevated modals with corner glow**: full-screen dimmed backdrop scrim, clean air cushion, delicate true-color coastal corner glow, sidebar-safe positioning in two-pane mode (never slices into the right sidebar), wrapped Markdown `/changelog` with hairline scrollbar, and mouse-wheel scrolling.
+  - **Windowed slash-command menu**: typing `/` and scrolling keeps the active selection cleanly in view across all commands with aligned descriptions and scroll position hints.
+  - **Full mouse, clipboard, GitHub/Cloudflare & balance parity**: wrapped/multiline click-to-position, left-drag auto-copy, right-click copy, `Alt+C` / `Ctrl+C` selection copy, `/gh` & `/cf` commands + clickable sidebar rows, and automatic multi-currency balance polling.
+- **Coastal-tern Web UI (`tern serve`) overhaul**: matched the TUI's exact coastal palette and gradient hero, `@layer tern-tokens` `theme.css` overrides, 60fps `requestAnimationFrame`-coalesced streaming, sticky smart auto-scroll with `↓ Jump to bottom`, one-click message & code-block copy, right-click copy menu, `Alt+C` copy, live auto-refreshing balance, and full `/api/*` parity.
+
 ## [exp-v0.8.2] - 2026-12-03
 
 ### Experimental — Rust TUI & Web UI Full Parity + Lean Release Builds
