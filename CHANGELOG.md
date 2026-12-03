@@ -4,6 +4,12 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.1] - 2026-12-03
+
+### Fixed
+- **Native Windows & cross-platform self-update (`tern update`)**: replaced external `unzip` and `tar` shell-outs in `crates/tern-cli/src/update.rs` with built-in pure-Rust `.zip` (Store + Deflate + CRC-32 verification + Data Descriptor support) and `.tar.gz` extractors using `flate2`, eliminating `unzip is required to install this release: program not found` on Windows.
+- **Windows in-place binary replacement**: `install_binary` now moves a running `tern.exe` aside to `.old` before renaming the new binary into place (with automatic rollback on error), matching Go's Windows updater reliability.
+
 ## [v0.9.0] - 2026-12-03
 
 ### Pure-Rust Rewrite Graduated to `main`

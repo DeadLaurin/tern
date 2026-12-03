@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "tern-acp"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "tern-agent"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "tern-checkpoint"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "chrono",
  "hex",
@@ -2316,12 +2316,13 @@ dependencies = [
 
 [[package]]
 name = "tern-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
  "clap",
+ "flate2",
  "hex",
  "reqwest",
  "serde",
@@ -2354,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "tern-config"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -2371,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "tern-context"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "chrono",
  "ignore",
@@ -2386,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "tern-ext"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -2400,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "tern-integrations"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regex",
  "serde",
@@ -2415,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "tern-permission"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regex",
  "serde",
@@ -2428,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "tern-provider"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2445,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "tern-safepath"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -2453,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "tern-serve"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2490,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "tern-session"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "chrono",
  "fs2",
@@ -2504,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "tern-subagent"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2527,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "tern-theme"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "tempfile",
  "tern-safepath",
@@ -2536,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "tern-tools"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "globset",
@@ -2556,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "tern-tui"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2587,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "tern-web"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regex",
  "reqwest",

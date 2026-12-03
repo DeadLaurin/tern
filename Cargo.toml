@@ -22,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 license = "MIT"
 
@@ -93,6 +93,7 @@ sha2 = "0.10"
 hex = "0.4"
 rand = "0.9"
 base64 = "0.22"
+flate2 = "1.1"
 subtle = "2.6"
 libc = "0.2"
 

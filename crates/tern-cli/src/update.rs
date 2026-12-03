@@ -1,11 +1,13 @@
 //! `tern update` and `tern version` — self-update with checksum verification.
 
 use std::future::Future;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use flate2::Crc;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use sha2::{Digest, Sha256};
 
 use crate::Env;
@@ -442,10 +444,31 @@ pub fn install_binary(target: &Path, binary: &[u8]) -> Result<(), String> {
         std::fs::set_permissions(&temporary, permissions)
             .map_err(|error| format!("chmod {}: {error}", temporary.display()))?;
     }
-    std::fs::rename(&temporary, &final_path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("install {}: {error}", final_path.display())
-    })
+    if let Err(error) = std::fs::rename(&temporary, &final_path) {
+        // Windows refuses to overwrite a running executable directly, but it
+        // allows moving the running `.exe` aside to `.old` before renaming the
+        // replacement into place.
+        let mut backup = final_path.as_os_str().to_os_string();
+        backup.push(".old");
+        let backup = PathBuf::from(backup);
+        if let Err(remove_err) = std::fs::remove_file(&backup)
+            && remove_err.kind() != io::ErrorKind::NotFound
+        {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("install {}: {error}", final_path.display()));
+        }
+        if std::fs::rename(&final_path, &backup).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("install {}: {error}", final_path.display()));
+        }
+        if let Err(retry_err) = std::fs::rename(&temporary, &final_path) {
+            let _ = std::fs::rename(&backup, &final_path);
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("install {}: {retry_err}", final_path.display()));
+        }
+        let _ = std::fs::remove_file(&backup);
+    }
+    Ok(())
 }
 
 /// The release asset name for a platform.
@@ -464,61 +487,254 @@ pub fn binary_name() -> &'static str {
     if cfg!(windows) { "tern.exe" } else { "tern" }
 }
 
-/// Extracts `binary_name` from a `.tar.gz` or `.zip` archive.
+/// Extracts `binary` from an in-memory `.tar.gz` or `.zip` release archive
+/// without shelling out to external `unzip` or `tar` binaries.
 pub fn extract_binary(archive: &[u8], asset: &str, binary: &str) -> Result<Vec<u8>, String> {
-    let temp = std::env::temp_dir().join(format!("tern-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&temp);
-    std::fs::create_dir_all(&temp).map_err(|error| format!("create temp dir: {error}"))?;
-    let archive_path = temp.join(asset);
-    std::fs::write(&archive_path, archive).map_err(|error| format!("write archive: {error}"))?;
-
-    let result = if asset.ends_with(".zip") {
-        extract_zip(&archive_path, binary)
+    if asset.ends_with(".zip") {
+        extract_zip(archive, binary)
     } else {
-        extract_tar(&archive_path, &temp, binary)
-    };
-    let _ = std::fs::remove_dir_all(&temp);
-    result
+        extract_tar_gz(archive, binary)
+    }
 }
 
-fn extract_zip(path: &Path, binary: &str) -> Result<Vec<u8>, String> {
-    let output = std::process::Command::new("unzip")
-        .arg("-p")
-        .arg(path)
-        .arg(binary)
-        .output()
-        .map_err(|error| format!("unzip is required to install this release: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "unzip failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+fn archive_entry_matches(entry_name: &str, wanted: &str) -> bool {
+    let normalized = entry_name.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return false;
     }
-    if output.stdout.len() as u64 > MAX_UPDATE_BINARY_SIZE {
-        return Err("binary in archive is too large".to_string());
+    if trimmed
+        .split('/')
+        .any(|segment| segment == ".." || segment.is_empty())
+    {
+        return false;
     }
-    Ok(output.stdout)
+    let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if cfg!(windows) {
+        file_name.eq_ignore_ascii_case(wanted)
+    } else {
+        file_name == wanted
+    }
 }
 
-fn extract_tar(path: &Path, dir: &Path, binary: &str) -> Result<Vec<u8>, String> {
-    let status = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(path)
-        .arg("-C")
-        .arg(dir)
-        .arg(binary)
-        .status()
-        .map_err(|error| format!("tar is required to install this release: {error}"))?;
-    if !status.success() {
-        return Err("tar extraction failed".to_string());
+fn read_le_u16(buf: &[u8], offset: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+fn read_le_u32(buf: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn extract_zip(archive: &[u8], binary: &str) -> Result<Vec<u8>, String> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const LFH_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+
+    if archive.len() < 22 {
+        return Err("zip archive is truncated".to_string());
     }
-    let extracted = dir.join(binary);
-    let metadata =
-        std::fs::metadata(&extracted).map_err(|error| format!("read extracted binary: {error}"))?;
-    if metadata.len() > MAX_UPDATE_BINARY_SIZE {
-        return Err("binary in archive is too large".to_string());
+    let min_eocd = archive.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    for pos in (min_eocd..=archive.len() - 22).rev() {
+        if archive[pos..pos + 4] == EOCD_SIG {
+            let comment_len = read_le_u16(archive, pos + 20).unwrap_or(u16::MAX) as usize;
+            if pos + 22 + comment_len == archive.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
     }
-    std::fs::read(&extracted).map_err(|error| format!("read extracted binary: {error}"))
+    let eocd_pos = eocd_pos.ok_or_else(|| "zip archive missing central directory".to_string())?;
+    let entry_count = read_le_u16(archive, eocd_pos + 10)
+        .ok_or_else(|| "invalid zip entry count".to_string())? as usize;
+    let cd_size = read_le_u32(archive, eocd_pos + 12)
+        .ok_or_else(|| "invalid zip central directory size".to_string())?
+        as usize;
+    let cd_offset = read_le_u32(archive, eocd_pos + 16)
+        .ok_or_else(|| "invalid zip central directory offset".to_string())?
+        as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|end| *end <= eocd_pos)
+        .ok_or_else(|| "zip central directory out of bounds".to_string())?;
+
+    let mut cursor = cd_offset;
+    for _ in 0..entry_count {
+        if cursor + 46 > cd_end || archive[cursor..cursor + 4] != CD_SIG {
+            return Err("corrupt zip central directory entry".to_string());
+        }
+        let method = read_le_u16(archive, cursor + 10).unwrap_or(u16::MAX);
+        let expected_crc = read_le_u32(archive, cursor + 16).unwrap_or(0);
+        let compressed_size = read_le_u32(archive, cursor + 20).unwrap_or(0) as usize;
+        let uncompressed_size = read_le_u32(archive, cursor + 24).unwrap_or(0) as u64;
+        let name_len = read_le_u16(archive, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_le_u16(archive, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_le_u16(archive, cursor + 32).unwrap_or(0) as usize;
+        let external_attrs = read_le_u32(archive, cursor + 38).unwrap_or(0);
+        let local_offset = read_le_u32(archive, cursor + 42).unwrap_or(0) as usize;
+
+        let name_start = cursor + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|end| *end <= cd_end)
+            .ok_or_else(|| "zip entry name out of bounds".to_string())?;
+        let next = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .filter(|end| *end <= cd_end)
+            .ok_or_else(|| "zip entry metadata out of bounds".to_string())?;
+        let name = String::from_utf8_lossy(&archive[name_start..name_end]);
+        cursor = next;
+
+        // Skip Unix symlinks recorded in external attributes.
+        let unix_mode = (external_attrs >> 16) & 0o170_000;
+        if unix_mode == 0o120_000 {
+            continue;
+        }
+        if !archive_entry_matches(&name, binary) {
+            continue;
+        }
+        if uncompressed_size > MAX_UPDATE_BINARY_SIZE {
+            return Err("binary in archive is too large".to_string());
+        }
+        if local_offset + 30 > archive.len() || archive[local_offset..local_offset + 4] != LFH_SIG {
+            return Err("corrupt zip local file header".to_string());
+        }
+        let local_name_len = read_le_u16(archive, local_offset + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_le_u16(archive, local_offset + 28).unwrap_or(0) as usize;
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| "zip data offset overflow".to_string())?;
+        let data_end = data_start
+            .checked_add(compressed_size)
+            .filter(|end| *end <= archive.len())
+            .ok_or_else(|| "zip entry payload out of bounds".to_string())?;
+        let payload = &archive[data_start..data_end];
+
+        let out = match method {
+            0 => {
+                if payload.len() as u64 > MAX_UPDATE_BINARY_SIZE {
+                    return Err("binary in archive is too large".to_string());
+                }
+                payload.to_vec()
+            }
+            8 => {
+                let mut decoder = DeflateDecoder::new(payload).take(MAX_UPDATE_BINARY_SIZE + 1);
+                let mut buf = Vec::with_capacity(uncompressed_size.min(8 * 1024 * 1024) as usize);
+                decoder
+                    .read_to_end(&mut buf)
+                    .map_err(|error| format!("inflate zip entry: {error}"))?;
+                if buf.len() as u64 > MAX_UPDATE_BINARY_SIZE {
+                    return Err("binary in archive is too large".to_string());
+                }
+                buf
+            }
+            other => {
+                return Err(format!("unsupported zip compression method {other}"));
+            }
+        };
+
+        let mut crc = Crc::new();
+        crc.update(&out);
+        if crc.sum() != expected_crc {
+            return Err(format!(
+                "zip CRC-32 mismatch for {binary}: expected {expected_crc:#010x}, got {:#010x}",
+                crc.sum()
+            ));
+        }
+        return Ok(out);
+    }
+
+    Err(format!("release archive does not contain {binary}"))
+}
+
+fn parse_tar_size(field: &[u8]) -> Result<u64, String> {
+    if field.first().copied().unwrap_or(0) & 0x80 != 0 {
+        let mut size = 0u64;
+        for &byte in &field[1..] {
+            size = size
+                .checked_shl(8)
+                .and_then(|v| v.checked_add(u64::from(byte)))
+                .ok_or_else(|| "tar entry size overflow".to_string())?;
+        }
+        return Ok(size);
+    }
+    let text = std::str::from_utf8(field)
+        .map_err(|_| "invalid tar size header".to_string())?
+        .trim_matches(|ch: char| ch == '\0' || ch.is_ascii_whitespace());
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(text, 8).map_err(|_| format!("invalid octal tar size {text:?}"))
+}
+
+fn extract_tar_gz(archive: &[u8], binary: &str) -> Result<Vec<u8>, String> {
+    let mut decoder = GzDecoder::new(archive);
+    let mut header = [0u8; 512];
+
+    loop {
+        let mut filled = 0usize;
+        while filled < header.len() {
+            let read = decoder
+                .read(&mut header[filled..])
+                .map_err(|error| format!("decompress tar.gz archive: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 || header.iter().all(|&byte| byte == 0) {
+            break;
+        }
+        if filled < header.len() {
+            return Err("tar archive is truncated".to_string());
+        }
+
+        let raw_name = header[0..100].split(|&b| b == 0).next().unwrap_or_default();
+        let mut name = String::from_utf8_lossy(raw_name).into_owned();
+        if &header[257..262] == b"ustar" {
+            let raw_prefix = header[345..500]
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or_default();
+            if !raw_prefix.is_empty() {
+                let prefix = String::from_utf8_lossy(raw_prefix);
+                name = format!("{prefix}/{name}");
+            }
+        }
+        let size = parse_tar_size(&header[124..136])?;
+        let typeflag = header[156];
+        let is_regular = typeflag == b'0' || typeflag == 0;
+
+        if is_regular && archive_entry_matches(&name, binary) {
+            if size > MAX_UPDATE_BINARY_SIZE {
+                return Err("binary in archive is too large".to_string());
+            }
+            let mut out = vec![0u8; size as usize];
+            decoder
+                .read_exact(&mut out)
+                .map_err(|error| format!("read binary from tar.gz: {error}"))?;
+            return Ok(out);
+        }
+
+        let padded = size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| "tar entry padding overflow".to_string())?;
+        if padded > 0 {
+            let copied = io::copy(&mut decoder.by_ref().take(padded), &mut io::sink())
+                .map_err(|error| format!("skip tar entry: {error}"))?;
+            if copied < padded {
+                return Err("tar archive is truncated".to_string());
+            }
+        }
+    }
+
+    Err(format!("release archive does not contain {binary}"))
 }
 
 /// Parses `checksums.txt` and returns the digest for `asset`.
@@ -893,5 +1109,164 @@ mod tests {
         // Switching back from experimental to stable is also offered without --force.
         assert!(is_update_available("v0.8.1", "exp-v0.8.1", false));
         assert!(!is_update_available("exp-v0.8.1", "exp-v0.8.1", true));
+    }
+
+    fn build_test_zip(
+        entry_name: &str,
+        data: &[u8],
+        deflate: bool,
+        data_descriptor: bool,
+    ) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc_val = crc.sum();
+
+        let payload = if deflate {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        } else {
+            data.to_vec()
+        };
+        let method: u16 = if deflate { 8 } else { 0 };
+        let flags: u16 = if data_descriptor { 0x0008 } else { 0 };
+        let name_bytes = entry_name.as_bytes();
+
+        let mut out = Vec::new();
+        // Local File Header
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        if data_descriptor {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            out.extend_from_slice(&crc_val.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&payload);
+        if data_descriptor {
+            out.extend_from_slice(&[0x50, 0x4b, 0x07, 0x08]);
+            out.extend_from_slice(&crc_val.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        }
+
+        // Central Directory Header
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc_val.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+        let cd_size = out.len() as u32 - cd_offset;
+
+        // End of Central Directory
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn build_test_tar_gz(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let mut header = [0u8; 512];
+        let name_bytes = entry_name.as_bytes();
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        header[100..108].copy_from_slice(b"0000755\0");
+        let size_octal = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_octal.as_bytes());
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let checksum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn native_zip_and_tar_gz_extractors_work_without_external_tools() {
+        let payload = b"MZ-fake-tern-windows-binary-payload-0123456789".repeat(32);
+
+        // Deflate + Data Descriptor (matches PowerShell Compress-Archive / 7z).
+        let deflated = build_test_zip("tern.exe", &payload, true, true);
+        let extracted = extract_binary(&deflated, "tern_0.9.1_windows_amd64.zip", "tern.exe")
+            .expect("extract deflated zip");
+        assert_eq!(extracted, payload);
+
+        // Store (uncompressed) zip.
+        let stored = build_test_zip("./tern.exe", &payload, false, false);
+        let extracted = extract_binary(&stored, "tern_0.9.1_windows_amd64.zip", "tern.exe")
+            .expect("extract stored zip");
+        assert_eq!(extracted, payload);
+
+        // Zip-slip path is rejected.
+        let evil = build_test_zip("../tern.exe", &payload, false, false);
+        assert!(extract_binary(&evil, "tern_0.9.1_windows_amd64.zip", "tern.exe").is_err());
+
+        // Corrupt payload is caught by the CRC-32 check.
+        let mut bad_crc = stored.clone();
+        bad_crc[50] ^= 0xff;
+        let err = extract_binary(&bad_crc, "tern_0.9.1_windows_amd64.zip", "tern.exe")
+            .expect_err("corrupt zip payload must fail CRC check");
+        assert!(err.contains("CRC-32 mismatch"), "{err}");
+
+        // Native tar.gz extraction.
+        let tgz = build_test_tar_gz("./tern", &payload);
+        let extracted =
+            extract_binary(&tgz, "tern_0.9.1_linux_amd64.tar.gz", "tern").expect("extract tar.gz");
+        assert_eq!(extracted, payload);
+    }
+
+    #[test]
+    fn install_binary_replaces_existing_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("tern.exe");
+        std::fs::write(&target, b"old-binary").unwrap();
+        install_binary(&target, b"new-binary").expect("install");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
     }
 }
