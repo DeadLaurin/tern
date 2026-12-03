@@ -2319,9 +2319,14 @@ name = "tern-cli"
 version = "0.8.0-exp.1"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "chrono",
  "clap",
+ "hex",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tern-acp",
  "tern-agent",
@@ -2341,8 +2346,10 @@ dependencies = [
  "tern-tui",
  "tern-web",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -2522,11 +2529,9 @@ dependencies = [
 name = "tern-theme"
 version = "0.8.0-exp.1"
 dependencies = [
- "serde",
  "tempfile",
  "tern-safepath",
  "thiserror",
- "toml",
 ]
 
 [[package]]

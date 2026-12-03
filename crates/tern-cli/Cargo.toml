@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "tern_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "tern"
 path = "src/main.rs"
@@ -27,12 +31,19 @@ tern-tools.workspace = true
 tern-tui.workspace = true
 tern-web.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+chrono.workspace = true
+url.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
