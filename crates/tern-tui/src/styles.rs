@@ -81,35 +81,36 @@ impl Default for Palette {
 }
 
 impl Palette {
-    /// The calm neutral dark palette.
+    /// The coastal-tern dark palette: sky cyan, oceanic teal, seafoam sage,
+    /// warm amber, soft coral, and periwinkle reasoning on a transparent canvas.
     pub fn dark() -> Self {
         Self {
-            accent: Color::Rgb(0xE6, 0xEA, 0xF0),
-            teal: Color::Rgb(0xB8, 0xC0, 0xCC),
-            sage: Color::Rgb(0x8F, 0xBC, 0x8F),
-            amber: Color::Rgb(0xD8, 0xB4, 0x6A),
-            coral: Color::Rgb(0xD4, 0x7A, 0x84),
-            slate: Color::Rgb(0x8E, 0x96, 0xA4),
-            text: Color::Rgb(0xE2, 0xE6, 0xEC),
-            muted: Color::Rgb(0xA0, 0xA8, 0xB5),
-            subtle: Color::Rgb(0x6D, 0x76, 0x85),
-            border: Color::Rgb(0x43, 0x4B, 0x59),
+            accent: Color::Rgb(0x7D, 0xCF, 0xFF),
+            teal: Color::Rgb(0x5E, 0xC2, 0xB7),
+            sage: Color::Rgb(0x8B, 0xD5, 0x9C),
+            amber: Color::Rgb(0xF2, 0xC1, 0x6B),
+            coral: Color::Rgb(0xF0, 0x7A, 0x86),
+            slate: Color::Rgb(0xA6, 0x9B, 0xD4),
+            text: Color::Rgb(0xE6, 0xEC, 0xF5),
+            muted: Color::Rgb(0x9E, 0xAA, 0xBD),
+            subtle: Color::Rgb(0x6E, 0x7A, 0x8E),
+            border: Color::Rgb(0x4B, 0x5A, 0x72),
         }
     }
 
-    /// The Swiss-paper light palette: dense ink on paper.
+    /// The coastal-paper light palette: deep ocean accents on light paper.
     pub fn light() -> Self {
         Self {
-            accent: Color::Rgb(0x16, 0x15, 0x0F),
-            teal: Color::Rgb(0x4C, 0x49, 0x40),
-            sage: Color::Rgb(0x2D, 0x6A, 0x4F),
-            amber: Color::Rgb(0x9A, 0x67, 0x00),
-            coral: Color::Rgb(0xB4, 0x23, 0x18),
-            slate: Color::Rgb(0x4C, 0x49, 0x40),
-            text: Color::Rgb(0x16, 0x15, 0x0F),
-            muted: Color::Rgb(0x4C, 0x49, 0x40),
-            subtle: Color::Rgb(0x76, 0x70, 0x63),
-            border: Color::Rgb(0xB8, 0xB2, 0xA6),
+            accent: Color::Rgb(0x0E, 0x65, 0x99),
+            teal: Color::Rgb(0x0F, 0x76, 0x6E),
+            sage: Color::Rgb(0x1E, 0x7A, 0x4C),
+            amber: Color::Rgb(0xB4, 0x69, 0x0E),
+            coral: Color::Rgb(0xC8, 0x28, 0x29),
+            slate: Color::Rgb(0x69, 0x4E, 0xA3),
+            text: Color::Rgb(0x16, 0x18, 0x1D),
+            muted: Color::Rgb(0x4A, 0x52, 0x60),
+            subtle: Color::Rgb(0x75, 0x7E, 0x8C),
+            border: Color::Rgb(0xB4, 0xBE, 0xCC),
         }
     }
 
@@ -343,6 +344,42 @@ impl Styles {
     /// Secondary accent.
     pub fn teal(&self) -> Style {
         self.fg(self.palette.teal)
+    }
+
+    /// Bold section header for sidebar / panel dividers.
+    pub fn section_header(&self) -> Style {
+        self.modded(self.palette.teal, Modifier::BOLD)
+    }
+
+    /// Smooth vertical gradient across the welcome emblem (accent → teal → sage).
+    pub fn emblem_row(&self, row: usize, total: usize) -> Style {
+        if self.plain {
+            return Style::default();
+        }
+        let blend = |a: Color, b: Color, t: f32| -> Color {
+            match (a, b) {
+                (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
+                    let lerp = |x: u8, y: u8| -> u8 {
+                        (x as f32 + (y as f32 - x as f32) * t)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    };
+                    Color::Rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
+                }
+                _ => a,
+            }
+        };
+        let frac = if total <= 1 {
+            0.0
+        } else {
+            (row as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+        };
+        let color = if frac < 0.6 {
+            blend(self.palette.accent, self.palette.teal, frac / 0.6)
+        } else {
+            blend(self.palette.teal, self.palette.sage, (frac - 0.6) / 0.4)
+        };
+        Style::default().fg(color)
     }
 
     /// Success / additions.

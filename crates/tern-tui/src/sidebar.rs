@@ -267,28 +267,41 @@ fn header(title: &str, width: usize, styles: &Styles) -> Line<'static> {
         ));
     }
     Line::from(vec![
-        Span::styled(title.to_string(), styles.dim()),
+        Span::styled(title.to_string(), styles.section_header()),
         Span::styled(format!(" {}", "─".repeat(rule)), styles.border()),
     ])
 }
 
 fn render_context(state: &SidebarState, width: usize, styles: &Styles) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut model_line = if state.model.is_empty() {
-        "unknown".to_string()
+    let model_name = if state.model.is_empty() {
+        "unknown"
     } else {
-        state.model.clone()
+        state.model.as_str()
     };
+    let mut model_spans: Vec<Span<'static>> = Vec::new();
+    let mut remaining = width;
     if !state.provider.is_empty() {
-        model_line = format!("{} · {}", state.provider, model_line);
+        let prov = truncate(&state.provider, remaining);
+        remaining = remaining.saturating_sub(display_width(&prov));
+        model_spans.push(Span::styled(prov, styles.muted()));
+        if remaining >= 3 {
+            model_spans.push(Span::styled(" · ".to_string(), styles.dim()));
+            remaining = remaining.saturating_sub(3);
+        }
     }
-    if !state.effort.is_empty() {
-        model_line = format!("{model_line} · {}", state.effort);
+    if remaining > 0 {
+        let model = truncate(model_name, remaining);
+        remaining = remaining.saturating_sub(display_width(&model));
+        model_spans.push(Span::styled(model, styles.accent()));
     }
-    lines.push(Line::from(Span::styled(
-        truncate(&model_line, width),
-        styles.status_value(),
-    )));
+    if !state.effort.is_empty() && remaining > 3 {
+        model_spans.push(Span::styled(" · ".to_string(), styles.dim()));
+        remaining = remaining.saturating_sub(3);
+        let effort = truncate(&state.effort, remaining);
+        model_spans.push(Span::styled(effort, styles.amber()));
+    }
+    lines.push(Line::from(model_spans));
 
     if !state.version.is_empty() {
         match &state.update_available {
@@ -303,10 +316,13 @@ fn render_context(state: &SidebarState, width: usize, styles: &Styles) -> Vec<Li
         }
     }
     if !state.branch.is_empty() {
-        lines.push(Line::from(Span::styled(
-            truncate(&format!("branch {}", state.branch), width),
-            styles.dim(),
-        )));
+        lines.push(Line::from(vec![
+            Span::styled("branch ".to_string(), styles.dim()),
+            Span::styled(
+                truncate(&state.branch, width.saturating_sub(7)),
+                styles.sage(),
+            ),
+        ]));
     }
 
     let bar_width = if width < 36 { 10 } else { 12 };

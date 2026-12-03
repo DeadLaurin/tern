@@ -3662,12 +3662,13 @@ impl App {
                 .map(|line| display_width(line))
                 .max()
                 .unwrap_or(0);
-            for line in emblem {
+            let total_rows = emblem.len();
+            for (row, line) in emblem.iter().enumerate() {
                 let pad = max_emblem_w.saturating_sub(display_width(line));
                 let padded = format!("{line}{}", " ".repeat(pad));
                 lines.push(center(Line::from(Span::styled(
                     truncate(&padded, width),
-                    styles.quote(),
+                    styles.emblem_row(row, total_rows),
                 ))));
             }
             lines.push(Line::default());
@@ -3680,19 +3681,25 @@ impl App {
             ));
         }
         lines.push(center(Line::from(heading)));
-        let mut model = self.config.model.clone();
+        let mut model_spans = vec![Span::styled(self.config.model.clone(), styles.teal())];
         if !self.config.reasoning_effort.is_empty() {
-            model.push_str(&format!(" · {}", self.config.reasoning_effort));
+            model_spans.push(Span::styled(" · ".to_string(), styles.dim()));
+            model_spans.push(Span::styled(
+                self.config.reasoning_effort.clone(),
+                styles.amber(),
+            ));
         }
-        lines.push(center(Line::from(Span::styled(model, styles.accent()))));
+        lines.push(center(Line::from(model_spans)));
         lines.push(Line::default());
         lines.push(center(Line::from(vec![
-            Span::styled("Ctrl+P".to_string(), styles.info()),
-            Span::styled(" model  ·  ".to_string(), styles.dim()),
-            Span::styled("Shift+Tab".to_string(), styles.info()),
-            Span::styled(" effort  ·  ".to_string(), styles.dim()),
-            Span::styled("/help".to_string(), styles.info()),
-            Span::styled(" commands".to_string(), styles.dim()),
+            Span::styled("Ctrl+P".to_string(), styles.accent()),
+            Span::styled(" model".to_string(), styles.muted()),
+            Span::styled("  ·  ".to_string(), styles.dim()),
+            Span::styled("Shift+Tab".to_string(), styles.accent()),
+            Span::styled(" effort".to_string(), styles.muted()),
+            Span::styled("  ·  ".to_string(), styles.dim()),
+            Span::styled("/help".to_string(), styles.accent()),
+            Span::styled(" commands".to_string(), styles.muted()),
         ])));
         lines
     }
@@ -3860,15 +3867,17 @@ impl App {
             return;
         }
         let styles = &self.styles;
-        let text = if self.running {
-            format!("{} {}", spinner(self.spinner), self.status.trim())
+        let width = layout.notice.width as usize;
+        let line = if self.running {
+            let spin = spinner(self.spinner);
+            let msg = truncate(self.status.trim(), width.saturating_sub(display_width(spin) + 1));
+            Line::from(vec![
+                Span::styled(format!("{spin} "), styles.amber()),
+                Span::styled(msg, styles.muted()),
+            ])
         } else {
-            self.status.trim().to_string()
+            Line::from(Span::styled(truncate(self.status.trim(), width), styles.muted()))
         };
-        let line = Line::from(Span::styled(
-            truncate(&text, layout.notice.width as usize),
-            styles.dim(),
-        ));
         frame.render_widget(Paragraph::new(line), layout.notice);
     }
 
@@ -3931,10 +3940,19 @@ impl App {
         let lines = self
             .editor
             .render(layout.editor_inner.width as usize, &self.styles);
+        let border_style = if self.config.permission_mode == "yolo" {
+            self.styles.coral()
+        } else if self.running {
+            self.styles.amber()
+        } else if !self.editor.is_empty() {
+            self.styles.accent()
+        } else {
+            self.styles.border()
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(self.styles.border())
+            .border_style(border_style)
             .padding(Padding::horizontal(1));
         frame.render_widget(Paragraph::new(lines).block(block), layout.editor);
     }
@@ -3944,72 +3962,112 @@ impl App {
             return;
         }
         let styles = &self.styles;
-        let mode = if self.config.permission_mode == "yolo" {
+        let mode_str = self.config.permission_mode.as_str();
+        let mode_label = if mode_str == "yolo" {
             if styles.plain { "YOLO" } else { "YOLO !" }
         } else {
-            self.config.permission_mode.as_str()
+            mode_str
         };
-        let mut segments: Vec<(String, Option<StatusAction>)> = Vec::new();
+        let mode_style = match mode_str {
+            "yolo" => styles.status_alert(),
+            "plan" => styles.teal(),
+            "auto-edit" => styles.sage(),
+            _ => styles.muted(),
+        };
+
+        let mut segments: Vec<(Vec<Span<'static>>, String, Option<StatusAction>)> = Vec::new();
+        let model_text = truncate(&self.config.model, 28);
+        let mut model_spans = vec![Span::styled(model_text.clone(), styles.status_accent())];
+        let mut model_plain = model_text;
+        if !self.config.reasoning_effort.is_empty() {
+            let effort_part = format!(" ({})", self.config.reasoning_effort);
+            model_spans.push(Span::styled(effort_part.clone(), styles.amber()));
+            model_plain.push_str(&effort_part);
+        }
+        segments.push((model_spans, model_plain, Some(StatusAction::Model)));
         segments.push((
-            format!(
-                "{}{}",
-                truncate(&self.config.model, 28),
-                if self.config.reasoning_effort.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", self.config.reasoning_effort)
-                }
-            ),
-            Some(StatusAction::Model),
+            vec![Span::styled(mode_label.to_string(), mode_style)],
+            mode_label.to_string(),
+            Some(StatusAction::Yolo),
         ));
-        segments.push((mode.to_string(), Some(StatusAction::Yolo)));
         if let Some(git) = &self.sidebar.git
             && !git.branch.is_empty()
         {
-            segments.push((truncate(&git.branch, 20), None));
+            let branch = truncate(&git.branch, 20);
+            segments.push((
+                vec![Span::styled(branch.clone(), styles.sage())],
+                branch,
+                None,
+            ));
         }
         if self.sidebar.tokens_per_sec > 0.0 {
-            segments.push((format_tokens_per_sec(self.sidebar.tokens_per_sec), None));
-        }
-        if self.config.permission_mode != "yolo" {
-            segments.push(("^Y yolo".to_string(), Some(StatusAction::Yolo)));
-        }
-        segments.push(("^B panel".to_string(), Some(StatusAction::Panel)));
-        if !self.queued.is_empty() {
+            let speed = format_tokens_per_sec(self.sidebar.tokens_per_sec);
             segments.push((
-                format!("{} queued", self.queued.len()),
+                vec![Span::styled(speed.clone(), styles.amber())],
+                speed,
+                None,
+            ));
+        }
+        if mode_str != "yolo" {
+            let label = "^Y yolo".to_string();
+            segments.push((
+                vec![Span::styled(label.clone(), styles.info())],
+                label,
+                Some(StatusAction::Yolo),
+            ));
+        }
+        {
+            let label = "^B panel".to_string();
+            segments.push((
+                vec![Span::styled(label.clone(), styles.info())],
+                label,
+                Some(StatusAction::Panel),
+            ));
+        }
+        if !self.queued.is_empty() {
+            let label = format!("{} queued", self.queued.len());
+            segments.push((
+                vec![Span::styled(label.clone(), styles.warn())],
+                label,
                 Some(StatusAction::Queue),
             ));
         }
         if !self.follow_tail {
-            segments.push(("↓ scrolled up".to_string(), Some(StatusAction::Bottom)));
+            let label = "↓ scrolled up".to_string();
+            segments.push((
+                vec![Span::styled(label.clone(), styles.warn())],
+                label,
+                Some(StatusAction::Bottom),
+            ));
         }
-        let mut text = String::new();
+
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut used_width = 0usize;
         let mut hits = Vec::new();
-        for (index, (segment, action)) in segments.iter().enumerate() {
+        for (index, (seg_spans, plain_text, action)) in segments.into_iter().enumerate() {
             if index > 0 {
-                text.push_str(" · ");
+                spans.push(Span::styled(" · ".to_string(), styles.dim()));
+                used_width += 3;
             }
-            let start = layout.status.x as usize + display_width(&text);
-            text.push_str(segment);
-            let end = layout.status.x as usize + display_width(&text);
+            let start = layout.status.x as usize + used_width;
+            let seg_w = display_width(&plain_text);
+            spans.extend(seg_spans);
+            used_width += seg_w;
+            let end = layout.status.x as usize + used_width;
             if let Some(action) = action {
                 hits.push(StatusHit {
                     start: start as u16,
                     end: end as u16,
-                    action: *action,
+                    action,
                 });
             }
         }
         self.status_hits = hits;
-        let padded = format!(
-            "{text}{}",
-            " ".repeat((layout.status.width as usize).saturating_sub(display_width(&text)))
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(padded, styles.status_value()))),
-            layout.status,
-        );
+        let pad = (layout.status.width as usize).saturating_sub(used_width);
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), styles.status_value()));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), layout.status);
     }
 
     fn draw_sidebar(&mut self, frame: &mut Frame<'_>, divider: Rect, rect: Rect) {
