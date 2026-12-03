@@ -699,19 +699,20 @@ fn protected_glob_root(path: &str) -> Option<String> {
 }
 
 fn is_protected_root(path: &str) -> bool {
+    let normalized = to_slash(&safepath::normalize_for_comparison(path));
     PROTECTED_ROOTS.iter().any(|root| {
         if root.is_empty() || path.is_empty() {
             *root == path
         } else {
-            safepath::normalize_for_comparison(root) == safepath::normalize_for_comparison(path)
+            to_slash(&safepath::normalize_for_comparison(root)) == normalized
         }
     })
 }
 
 fn is_protected_prefix(path: &str) -> bool {
-    let normalized = safepath::normalize_for_comparison(path);
+    let normalized = to_slash(&safepath::normalize_for_comparison(path));
     PROTECTED_PREFIXES.iter().any(|prefix| {
-        let normalized_prefix = safepath::normalize_for_comparison(prefix);
+        let normalized_prefix = to_slash(&safepath::normalize_for_comparison(prefix));
         normalized == normalized_prefix || normalized.starts_with(&format!("{normalized_prefix}/"))
     })
 }
