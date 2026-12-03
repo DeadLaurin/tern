@@ -1,0 +1,23 @@
+[package]
+name = "tern-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+reqwest.workspace = true
+scraper.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints.cargo]
+# `regex` is provided by the workspace dependency set but the port needs no
+# regular expressions (HTML parsing uses `scraper`, URL parsing uses `url`).
+unused_dependencies = "allow"
