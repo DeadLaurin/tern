@@ -1,1 +1,560 @@
-//! `tern-tui` — experimental Rust port of tern.
+//! `tern-tui` — tern's interactive terminal user interface.
+//!
+//! A pure-Rust `ratatui` + `crossterm` port of the Bubble Tea UI in
+//! `internal/tui`. The design is a double-buffered cell grid: [`App`] owns all
+//! state and renders one [`ratatui::Frame`] per pass, so a slow terminal can
+//! never block the agent loop.
+//!
+//! # Modules
+//!
+//! * [`styles`] — the CSS-theme-aware [`styles::Palette`] and semantic styles.
+//! * [`markdown`] — streaming-friendly Markdown → [`ratatui::text::Line`].
+//! * [`editor`] — the multiline prompt editor with history and completion.
+//! * [`clipboard`] — OSC 52 and platform clipboard helpers.
+//! * [`sidebar`] — the toggleable inspector.
+//! * [`commands`] — the slash-command registry and parser.
+//! * [`panels`], [`git_panel`], [`agents_panel`], [`setup_modal`],
+//!   [`approvals`] — interactive overlays.
+//! * [`modals`] — overlay dispatch and card rendering.
+//! * [`app`] — [`App`], [`app::TuiOptions`], layout and rendering.
+//!
+//! # Example
+//!
+//! ```no_run
+//! # async fn run() -> anyhow::Result<()> {
+//! use tern_tui::{App, TuiOptions};
+//!
+//! let options = TuiOptions::default().with_version("0.8.0");
+//! let mut app = App::new(options);
+//! assert!(!app.should_quit());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`run`] wires the app to the terminal, the agent loop, sessions,
+//! checkpoints, the theme system, custom commands and skills.
+
+pub mod agents_panel;
+pub mod app;
+pub mod approvals;
+pub mod clipboard;
+pub mod commands;
+pub mod editor;
+pub mod git_panel;
+pub mod markdown;
+pub mod modals;
+pub mod panels;
+pub mod setup_modal;
+pub mod sidebar;
+pub mod styles;
+pub mod util;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::EventStream;
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+pub use agents_panel::{AgentPeekModal, AgentsModal};
+pub use app::{
+    App, AppMsg, Entry, EntryKind, Layout, PendingApproval, PendingAsk, QueuedMessage, SetupCallback,
+    SidebarHit, StatusAction, StatusHit, SteerHandler, ThinkingMode, ToolsMode, TuiOptions,
+    TurnReport, TurnRequest, TurnSpawner, ValueHook,
+};
+pub use approvals::{ApprovalCard, ApprovalDecision, AskCard, AskResolution};
+pub use clipboard::{ClipboardError, ClipboardMethod, ClipboardOptions, Platform};
+pub use commands::{
+    BUILTIN_COMMANDS, Command, CommandError, CommandSpec, HelpItem, Parsed, complete, help_items,
+    parse,
+};
+pub use editor::Editor;
+pub use git_panel::{GitAction, GitModal};
+pub use markdown::{MarkdownOptions, render as render_markdown};
+pub use modals::{Modal, ModalAction};
+pub use panels::{
+    HelpModal, McpModal, McpServerRow, ModelChoice, ModelModal, ModelSort, PanelView, RewindModal,
+    RewindTurn, SessionRow, SessionsModal, SkillRow, SkillsModal, TextModal,
+};
+pub use setup_modal::{ProviderOption, SetupAction, SetupModal, SetupResult, SetupStep};
+pub use sidebar::{AgentRow, GitFile, GitSummary, SidebarState, SidebarTarget};
+pub use styles::{Palette, Styles, ThemeBase};
+
+use app::git_summary;
+
+/// Runs the interactive TUI until the user quits.
+///
+/// The function owns the terminal (alternate screen + raw mode + mouse
+/// capture), streams `crossterm` events, ticks the UI at 100 ms, and forwards
+/// agent events, approvals and `ask_user` prompts through an unbounded channel.
+/// The terminal is always restored before returning.
+pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
+    normalize_options(&mut opts);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppMsg>();
+    let mut app = App::new(opts.clone());
+    app.attach_channel(tx.clone());
+
+    // --- Session, checkpoints and todos ---------------------------------
+    let data_dir = tern_config::data_dir().ok();
+    let session_store = data_dir
+        .as_ref()
+        .and_then(|dir| tern_session::Store::new(dir).ok())
+        .map(Arc::new);
+    let session = opts.session_id.trim().to_string();
+    let active_session = session_store.as_ref().and_then(|store| {
+        if session.is_empty() {
+            None
+        } else {
+            store.open(&session).ok().map(Arc::new)
+        }
+    });
+    if let Some(session) = &active_session {
+        opts.session_id = session.id().to_string();
+        app.opts.session_id = opts.session_id.clone();
+    }
+    if let Some(store) = &session_store {
+        app.set_session_store(store.clone());
+    }
+    let checkpoints = match (&data_dir, active_session.as_ref()) {
+        (Some(dir), Some(session)) => {
+            tern_checkpoint::Store::new(dir, session.id()).ok()
+        }
+        _ => None,
+    };
+    if let Some(store) = &checkpoints {
+        app.set_checkpoints(Arc::new(store.clone()));
+    }
+    let todos = Arc::new(tern_tools::TodoStore::new());
+    if !opts.todos.is_empty() {
+        let _ = todos.replace(opts.todos.clone());
+    }
+    app.set_todos(todos.clone());
+
+    // --- Agent and sub-agents -------------------------------------------
+    let provider = build_provider(&opts.config);
+    let registry = tern_tools::Registry::new();
+    let permission = Arc::new(tern_permission::Engine::new(tern_permission::Policy {
+        mode: tern_permission::Mode::parse(&opts.config.permission_mode).unwrap_or_default(),
+        web: tern_permission::WebPolicy::parse(&opts.config.web_permission).unwrap_or_default(),
+        work_dir: Some(opts.work_dir.clone()),
+        ..tern_permission::Policy::default()
+    }));
+
+    let subagent_tx = tx.clone();
+    let subagent_manager = Arc::new(tern_subagent::Manager::new(tern_subagent::Config {
+        max_agents: usize::try_from(opts.config.max_agents).unwrap_or(4),
+        max_depth: usize::try_from(opts.config.max_agent_depth).unwrap_or(1),
+        max_cost_usd: opts.config.max_cost_usd,
+        max_steps: usize::try_from(opts.config.max_steps).unwrap_or(250),
+        model: opts.config.model.clone(),
+        reasoning_effort: opts.config.reasoning_effort.clone(),
+        work_dir: opts.work_dir.clone(),
+        shell: (!opts.config.shell.trim().is_empty()).then(|| opts.config.shell.clone()),
+        global_config_dir: opts.config_dir.clone().unwrap_or_default(),
+        provider: provider.clone(),
+        registry: Some(registry.clone()),
+        permission: Some(permission.as_ref().clone()),
+        session: active_session.clone(),
+        emit: Some(Arc::new(move |event| {
+            let _ = subagent_tx.send(AppMsg::Subagent(event));
+        })),
+        definitions: tern_subagent::builtin_agents(),
+        search_backend: opts.config.search_backend.clone(),
+        search_endpoint: opts.config.search_endpoint.clone(),
+        ..tern_subagent::Config::default()
+    }));
+    let approval_tx = tx.clone();
+    subagent_manager
+        .approvals()
+        .set_approver(Arc::new(tern_subagent::FnApprover::new(
+            move |request: tern_subagent::ApprovalRequest,
+                  _cancel: tokio_util::sync::CancellationToken| {
+                let tx = approval_tx.clone();
+                Box::pin(async move {
+                    let (responder, response) = tokio::sync::oneshot::channel();
+                    let label = if request.agent_type.is_empty() {
+                        request.tool_name.clone()
+                    } else {
+                        format!("{} · {}", request.agent_type, request.tool_name)
+                    };
+                    let reason = if request.reason.trim().is_empty() {
+                        request.task_description.clone()
+                    } else {
+                        format!("{}: {}", request.task_description, request.reason)
+                    };
+                    let agent_request = tern_agent::ApprovalRequest {
+                        tool_name: label,
+                        reason,
+                        path: Some(request.detail.clone()).filter(|detail| !detail.is_empty()),
+                        diff: request.diff_preview,
+                        ..tern_agent::ApprovalRequest::default()
+                    };
+                    if tx
+                        .send(AppMsg::Approval {
+                            request: agent_request,
+                            responder: Some(responder),
+                        })
+                        .is_err()
+                    {
+                        return Ok::<bool, tern_subagent::ApprovalError>(false);
+                    }
+                    match response.await {
+                        Ok(ApprovalDecision::Deny) | Err(_) => {
+                            Ok::<bool, tern_subagent::ApprovalError>(false)
+                        }
+                        Ok(_) => Ok::<bool, tern_subagent::ApprovalError>(true),
+                    }
+                }) as tern_subagent::ApprovalFuture
+            },
+        )));
+    registry.register(Arc::new(tern_subagent::TaskTool::new(
+        subagent_manager.clone(),
+    )));
+
+    let ask_user = Arc::new(TuiAskUser { tx: tx.clone() });
+    let event_tx = tx.clone();
+    let approve_tx = tx.clone();
+    let agent = tern_agent::Agent::new(
+        tern_agent::AgentOptions::default()
+            .with_config(opts.config.clone())
+            .with_registry(registry)
+            .with_permissions(permission)
+            .with_work_dir(&opts.work_dir)
+            .with_todos(todos.clone())
+            .with_on_event(Arc::new(move |event: &tern_agent::Event| {
+                let _ = event_tx.send(AppMsg::Agent(event.clone()));
+            }))
+            .with_on_approve(Arc::new(move |request: tern_agent::ApprovalRequest| {
+                let tx = approve_tx.clone();
+                Box::pin(async move {
+                    let (responder, response) = tokio::sync::oneshot::channel();
+                    if tx
+                        .send(AppMsg::Approval {
+                            request,
+                            responder: Some(responder),
+                        })
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                    match response.await {
+                        Ok(ApprovalDecision::Deny) | Err(_) => Ok(false),
+                        Ok(_) => Ok(true),
+                    }
+                }) as futures::future::BoxFuture<'static, Result<bool, tern_agent::AgentError>>
+            }))
+            .with_ask_user(ask_user)
+            .with_provider_opt(provider)
+            .with_session_opt(active_session)
+            .with_checkpoints_opt(checkpoints.clone()),
+    );
+    let runtime = tokio::runtime::Handle::current();
+    app.set_agent(agent.clone(), runtime.clone());
+
+    let turn_agent = agent.clone();
+    app.set_spawner(Arc::new(move |request: TurnRequest| {
+        let agent = turn_agent.clone();
+        tokio::spawn(async move {
+            match agent
+                .run_turn(request.text, Vec::new(), request.cancel)
+                .await
+            {
+                Ok(result) => {
+                    let _ = request.sender.send(AppMsg::TurnDone {
+                        turn: request.turn,
+                        report: Box::new(TurnReport::from(result)),
+                    });
+                }
+                Err(error) => {
+                    let _ = request.sender.send(AppMsg::TurnFailed {
+                        turn: request.turn,
+                        message: error.to_string(),
+                        cancelled: error.is_cancelled(),
+                    });
+                }
+            }
+        });
+    }));
+    let steer_agent = agent.clone();
+    app.set_steerer(Arc::new(move |text: &str| steer_agent.steer(text)));
+    let model_agent = agent.clone();
+    app.set_model_hook(Arc::new(move |model: &str| model_agent.set_model(model)));
+    let effort_agent = agent.clone();
+    app.set_effort_hook(Arc::new(move |effort: &str| {
+        effort_agent.set_reasoning_effort(effort)
+    }));
+    let permission_agent = agent.clone();
+    app.set_permission_hook(Arc::new(move |mode: &str| {
+        if let Ok(mode) = tern_permission::Mode::parse(mode) {
+            permission_agent.set_permission_mode(mode);
+        }
+    }));
+
+    // First git snapshot, best effort and non-blocking.
+    if !opts.work_dir.as_os_str().is_empty() {
+        let work = opts.work_dir.clone();
+        let git_tx = tx.clone();
+        tokio::spawn(async move {
+            let status = tern_integrations::git::status(&work).await;
+            let _ = git_tx.send(AppMsg::GitStatus(git_summary(status)));
+        });
+    }
+
+    // --- Event loop -----------------------------------------------------
+    let mut terminal = ratatui::init();
+    {
+        let mut stdout = std::io::stdout();
+        let _ = crossterm::execute!(
+            stdout,
+            crossterm::event::EnableMouseCapture,
+            crossterm::event::EnableBracketedPaste
+        );
+    }
+    let mut mouse_captured = true;
+    let mut events = EventStream::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result: anyhow::Result<()> = loop {
+        if let Err(error) = terminal.draw(|frame| app.draw(frame)) {
+            break Err(error.into());
+        }
+        tokio::select! {
+            maybe = events.next() => {
+                match maybe {
+                    Some(Ok(event)) => app.handle_event(event),
+                    Some(Err(error)) => app.handle_msg(AppMsg::Error(format!("input: {error}"))),
+                    None => break Ok(()),
+                }
+            }
+            message = rx.recv() => {
+                match message {
+                    Some(message) => app.handle_msg(message),
+                    None => break Ok(()),
+                }
+            }
+            _ = ticker.tick() => {
+                app.handle_msg(AppMsg::Tick);
+                if app.tick.is_multiple_of(50) && !app.running && !opts.work_dir.as_os_str().is_empty() {
+                    let work = opts.work_dir.clone();
+                    let git_tx = tx.clone();
+                    tokio::spawn(async move {
+                        let status = tern_integrations::git::status(&work).await;
+                        let _ = git_tx.send(AppMsg::GitStatus(git_summary(status)));
+                    });
+                }
+            }
+        }
+        if app.mouse_disabled != !mouse_captured {
+            mouse_captured = !app.mouse_disabled;
+                let mut stdout = std::io::stdout();
+            let _ = if mouse_captured {
+                crossterm::execute!(stdout, crossterm::event::EnableMouseCapture)
+            } else {
+                crossterm::execute!(stdout, crossterm::event::DisableMouseCapture)
+            };
+        }
+        if app.should_quit() {
+            break Ok(());
+        }
+    };
+    {
+        let mut stdout = std::io::stdout();
+        let _ = crossterm::execute!(
+            stdout,
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableBracketedPaste
+        );
+    }
+    ratatui::restore();
+    result
+}
+
+fn normalize_options(opts: &mut TuiOptions) {
+    if opts.work_dir.as_os_str().is_empty() {
+        opts.work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    }
+    if let Ok(absolute) = std::path::absolute(&opts.work_dir) {
+        opts.work_dir = absolute;
+    }
+    if opts.config_dir.is_none() {
+        opts.config_dir = tern_config::config_dir().ok();
+    }
+    if opts.theme.is_none() {
+        let config_dir = opts.config_dir.clone().unwrap_or_default();
+        opts.theme = tern_theme::load(config_dir, &opts.work_dir).ok();
+    }
+    if opts.commands.is_empty() {
+        opts.commands =
+            tern_context::load_commands(&opts.work_dir, opts.config_dir.as_deref())
+                .unwrap_or_default();
+    }
+    if opts.skills.is_empty() {
+        opts.skills = tern_context::skills::list_skills(&opts.work_dir, opts.config_dir.as_deref())
+            .map(|skills| skills.iter().map(SkillRow::from).collect())
+            .unwrap_or_default();
+    }
+    if opts.version.is_empty() {
+        opts.version = "dev".to_string();
+    }
+    // The interactive binary always restores the prompt history.
+    opts.load_history = true;
+    let requires_key = tern_config::providers::lookup_provider(&opts.config.provider)
+        .map(|preset| preset.requires_key)
+        .unwrap_or(true);
+    if requires_key && opts.config.api_key.trim().is_empty() {
+        opts.needs_setup = true;
+    }
+}
+
+pub(crate) fn build_provider(
+    config: &tern_config::Config,
+) -> Option<Arc<dyn tern_provider::Provider>> {
+    let preset = tern_config::providers::lookup_provider(&config.provider);
+    let requires_key = preset.map(|preset| preset.requires_key).unwrap_or(true);
+    let api_key = config.api_key.trim();
+    if requires_key && api_key.is_empty() {
+        return None;
+    }
+    let headers = preset
+        .map(|preset| preset.extra_headers_map())
+        .unwrap_or_default();
+    let client = tern_provider::DeepSeekClient::new_openai_compat(
+        &config.provider,
+        &config.base_url,
+        api_key,
+        headers,
+    );
+    Some(Arc::new(client))
+}
+
+struct TuiAskUser {
+    tx: mpsc::UnboundedSender<AppMsg>,
+}
+
+impl tern_tools::AskUser for TuiAskUser {
+    fn ask<'life0, 'async_trait>(
+        &'life0 self,
+        question: String,
+        options: Vec<String>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<String, tern_tools::ToolError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (responder, response) = tokio::sync::oneshot::channel();
+            if tx
+                .send(AppMsg::AskUser {
+                    question,
+                    options,
+                    responder: Some(responder),
+                })
+                .is_err()
+            {
+                return Err(tern_tools::ToolError::new(
+                    "ask_user",
+                    "the UI is no longer running",
+                ));
+            }
+            match response.await {
+                Ok(answer) if !answer.trim().is_empty() => Ok(answer),
+                Ok(_) => Err(tern_tools::ToolError::new(
+                    "ask_user",
+                    "the user dismissed the question",
+                )),
+                Err(_) => Err(tern_tools::ToolError::new(
+                    "ask_user",
+                    "the question was cancelled",
+                )),
+            }
+        })
+    }
+}
+
+/// Helper trait so `AgentOptions` construction reads linearly in [`run`].
+trait AgentOptionsExt {
+    fn with_provider_opt(self, provider: Option<Arc<dyn tern_provider::Provider>>) -> Self;
+    fn with_session_opt(self, session: Option<Arc<tern_session::Session>>) -> Self;
+    fn with_checkpoints_opt(self, checkpoints: Option<tern_checkpoint::Store>) -> Self;
+}
+
+impl AgentOptionsExt for tern_agent::AgentOptions {
+    fn with_provider_opt(mut self, provider: Option<Arc<dyn tern_provider::Provider>>) -> Self {
+        if let Some(provider) = provider {
+            self = self.with_provider(provider);
+        }
+        self
+    }
+
+    fn with_session_opt(mut self, session: Option<Arc<tern_session::Session>>) -> Self {
+        if let Some(session) = session {
+            self = self.with_session(session);
+        }
+        self
+    }
+
+    fn with_checkpoints_opt(mut self, checkpoints: Option<tern_checkpoint::Store>) -> Self {
+        if let Some(checkpoints) = checkpoints {
+            self = self.with_checkpoints(checkpoints);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_options_are_in_memory() {
+        let opts = TuiOptions::default();
+        assert!(opts.config_dir.is_none());
+        assert!(!opts.needs_setup);
+        assert_eq!(opts.version, "dev");
+        assert!(opts.models.is_empty());
+    }
+
+    #[test]
+    fn options_builder_sets_fields() {
+        let opts = TuiOptions::default()
+            .with_version("1.2.3")
+            .with_work_dir("/tmp/ws")
+            .with_config_dir("/tmp/cfg")
+            .with_context_window(4096)
+            .with_no_color(true)
+            .with_history(true);
+        assert_eq!(opts.version, "1.2.3");
+        assert_eq!(opts.work_dir, PathBuf::from("/tmp/ws"));
+        assert_eq!(opts.config_dir, Some(PathBuf::from("/tmp/cfg")));
+        assert_eq!(opts.context_window, 4096);
+        assert!(opts.no_color);
+        assert!(opts.load_history);
+    }
+
+    #[test]
+    fn provider_requires_a_key_unless_local() {
+        let mut config = tern_config::Config::default();
+        config.api_key.clear();
+        assert!(build_provider(&config).is_none());
+        config.api_key = "sk-test".to_string();
+        assert!(build_provider(&config).is_some());
+        config.provider = "ollama".to_string();
+        config.api_key.clear();
+        assert!(build_provider(&config).is_some());
+    }
+
+    #[test]
+    fn cancellation_tokens_start_active() {
+        let token = tokio_util::sync::CancellationToken::new();
+        assert!(!token.is_cancelled());
+    }
+}

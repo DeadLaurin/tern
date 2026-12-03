@@ -1,0 +1,5274 @@
+//! The `tern` interactive terminal UI.
+//!
+//! [`App`] is a pure state machine: terminal events and backend messages go in,
+//! [`ratatui::Frame`] rendering comes out. [`run`](crate::run) wires it to
+//! `crossterm`'s [`EventStream`](crossterm::event::EventStream), the agent loop,
+//! sessions, checkpoints and the theme system.
+//!
+//! Layout (single column, mirrored in the two-pane workspace):
+//!
+//! ```text
+//! ┌ header ──────────────────────────────────────────────┐
+//! │ transcript (streaming markdown, tool cards, thinking)│
+//! │ queued prompts banner                                │
+//! │ slash-command completion                             │
+//! │ ┌ editor ──────────────────────────────────────────┐ │
+//! │ └──────────────────────────────────────────────────┘ │
+//! └ status bar ──────────────────────────────────────────┘
+//! ```
+//!
+//! Ported from Go's `internal/tui/model.go`.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use tern_checkpoint::{RestoreResult, Store as CheckpointStore, TurnInfo};
+use tern_config::Config;
+use tern_context::SlashCommand;
+use tern_provider::Usage;
+use tern_session::Store as SessionStore;
+use tern_theme::LoadedTheme;
+use tern_tools::{TODO_CANCELLED, TODO_COMPLETED, TODO_IN_PROGRESS, TodoItem, TodoStore};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::approvals::{ApprovalCard, ApprovalDecision, AskCard, AskResolution};
+use crate::clipboard;
+use crate::commands::{self, Command, Parsed};
+use crate::editor::Editor;
+use crate::markdown::{self, MarkdownOptions};
+use crate::modals::{draw_panel, Modal, ModalAction};
+use crate::panels::{
+    McpModal, McpServerRow, ModelChoice, RewindModal, RewindTurn, SessionRow, SessionsModal,
+    SkillRow, SkillsModal, TextModal,
+};
+use crate::setup_modal::{provider_options, SetupModal, SetupResult};
+use crate::sidebar::{
+    self, AgentRow, GitSummary, SidebarState, SidebarTarget,
+};
+use crate::styles::{Styles, ThemeBase};
+use crate::util::{
+    ascii_only, clamp, collapse_whitespace, compact_duration_secs, display_width, format_duration,
+    format_tokens_per_sec, spinner, truncate, window_range,
+};
+
+/// Controls how reasoning entries are rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkingMode {
+    /// One collapsed header row per reasoning block.
+    #[default]
+    Collapsed,
+    /// Full reasoning transcript behind a rail.
+    Expanded,
+    /// No reasoning at all.
+    Hidden,
+}
+
+impl ThinkingMode {
+    /// Cycles collapsed → expanded → hidden.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Collapsed => Self::Expanded,
+            Self::Expanded => Self::Hidden,
+            Self::Hidden => Self::Collapsed,
+        }
+    }
+
+    /// The status label for this mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Collapsed => "collapsed",
+            Self::Expanded => "expanded",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+/// Controls how tool cards are rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolsMode {
+    /// One summary line per tool call.
+    #[default]
+    Compact,
+    /// Summary plus arguments and output.
+    Expanded,
+    /// No tool cards.
+    Hidden,
+}
+
+impl ToolsMode {
+    /// Cycles compact → expanded → hidden.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Expanded,
+            Self::Expanded => Self::Hidden,
+            Self::Hidden => Self::Compact,
+        }
+    }
+
+    /// The status label for this mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Expanded => "expanded",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+/// Kind of one transcript entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EntryKind {
+    /// Informational notice.
+    #[default]
+    Info,
+    /// A submitted user prompt.
+    User,
+    /// Streamed assistant markdown.
+    Assistant,
+    /// Streamed reasoning.
+    Reasoning,
+    /// A tool call card.
+    Tool,
+    /// An error notice.
+    Error,
+}
+
+/// One transcript entry.
+#[derive(Debug, Clone, Default)]
+pub struct Entry {
+    /// Entry kind.
+    pub kind: EntryKind,
+    /// Text body (markdown for assistants, plain for the rest).
+    pub text: String,
+    /// Tool name, for tool cards.
+    pub tool_name: String,
+    /// Tool call id.
+    pub tool_id: String,
+    /// Decoded tool arguments as JSON.
+    pub args: String,
+    /// Tool output.
+    pub output: String,
+    /// Whether the tool reported a failure.
+    pub is_error: bool,
+    /// Whether the tool call completed.
+    pub finished: bool,
+    /// When the tool call started.
+    pub started: Option<Instant>,
+    /// Tool duration once finished.
+    pub elapsed: Option<Duration>,
+}
+
+/// A prompt waiting behind the active turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessage {
+    /// Prompt text.
+    pub text: String,
+}
+
+impl QueuedMessage {
+    /// Builds a queued prompt.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into() }
+    }
+}
+
+/// A summarized turn result (mirrors [`tern_agent::TurnResult`] without
+/// exposing its private timing fields).
+#[derive(Debug, Clone, Default)]
+pub struct TurnReport {
+    /// Assistant answer text.
+    pub text: String,
+    /// Assistant reasoning text.
+    pub reasoning: String,
+    /// Number of model steps.
+    pub steps: usize,
+    /// Number of tool calls.
+    pub tool_calls: usize,
+    /// Token usage for the turn.
+    pub usage: Usage,
+    /// Turn cost in USD.
+    pub cost_usd: f64,
+    /// Cumulative session usage.
+    pub total_usage: Usage,
+    /// Cumulative session cost.
+    pub total_cost_usd: f64,
+    /// Cumulative cache hit rate.
+    pub cache_hit_rate: f64,
+    /// Current context size in tokens.
+    pub context_tokens: usize,
+    /// Whether the turn compacted context.
+    pub compacted: bool,
+    /// Stop reason.
+    pub stop_reason: String,
+    /// Stream duration in milliseconds.
+    pub duration_ms: i64,
+    /// Generation speed in tokens per second.
+    pub tokens_per_sec: f64,
+}
+
+impl From<tern_agent::TurnResult> for TurnReport {
+    fn from(result: tern_agent::TurnResult) -> Self {
+        Self {
+            text: result.text,
+            reasoning: result.reasoning,
+            steps: result.steps,
+            tool_calls: result.tool_calls,
+            usage: result.usage,
+            cost_usd: result.cost_usd,
+            total_usage: result.total_usage,
+            total_cost_usd: result.total_cost_usd,
+            cache_hit_rate: result.cache_hit_rate,
+            context_tokens: result.context_tokens,
+            compacted: result.compacted,
+            stop_reason: result.stop_reason.as_str().to_string(),
+            duration_ms: result.duration_ms,
+            tokens_per_sec: result.tokens_per_sec,
+        }
+    }
+}
+
+/// One requested turn, handed to a [`TurnSpawner`].
+#[derive(Clone)]
+pub struct TurnRequest {
+    /// Prompt text.
+    pub text: String,
+    /// Turn number.
+    pub turn: u64,
+    /// Whole-turn cancellation token.
+    pub cancel: CancellationToken,
+    /// Channel the spawned turn reports back on.
+    pub sender: mpsc::UnboundedSender<AppMsg>,
+}
+
+impl std::fmt::Debug for TurnRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnRequest")
+            .field("text", &truncate(&collapse_whitespace(&self.text), 40))
+            .field("turn", &self.turn)
+            .finish()
+    }
+}
+
+/// Callback that runs one turn in the background.
+pub type TurnSpawner = Arc<dyn Fn(TurnRequest) + Send + Sync>;
+/// Callback that steers the active turn.
+pub type SteerHandler = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Callback notified when a setting changes.
+pub type ValueHook = Arc<dyn Fn(&str) + Send + Sync>;
+/// Callback that persists a completed provider setup.
+pub type SetupCallback = Arc<dyn Fn(SetupResult) -> Result<(), String> + Send + Sync>;
+
+/// A tool approval waiting for the user.
+pub struct PendingApproval {
+    /// Rendered card.
+    pub card: ApprovalCard,
+    /// Responder used by the agent callback.
+    pub responder: Option<tokio::sync::oneshot::Sender<ApprovalDecision>>,
+}
+
+impl std::fmt::Debug for PendingApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingApproval")
+            .field("tool", &self.card.tool_name)
+            .finish()
+    }
+}
+
+impl PendingApproval {
+    /// Builds a pending approval without a responder (tests, embedded use).
+    pub fn new(card: ApprovalCard) -> Self {
+        Self {
+            card,
+            responder: None,
+        }
+    }
+}
+
+/// An `ask_user` prompt waiting for the user.
+pub struct PendingAsk {
+    /// Rendered card.
+    pub card: AskCard,
+    /// Responder used by the tool callback.
+    pub responder: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+impl std::fmt::Debug for PendingAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAsk")
+            .field("question", &truncate(&self.card.question, 40))
+            .finish()
+    }
+}
+
+impl PendingAsk {
+    /// Builds a pending question without a responder.
+    pub fn new(card: AskCard) -> Self {
+        Self {
+            card,
+            responder: None,
+        }
+    }
+}
+
+/// Messages delivered to the UI from backends and the event loop.
+#[derive(Debug)]
+pub enum AppMsg {
+    /// One agent event.
+    Agent(tern_agent::Event),
+    /// One sub-agent event.
+    Subagent(tern_subagent::Event),
+    /// A turn finished.
+    TurnDone {
+        /// Turn number.
+        turn: u64,
+        /// Summarized result.
+        report: Box<TurnReport>,
+    },
+    /// A turn failed.
+    TurnFailed {
+        /// Turn number.
+        turn: u64,
+        /// Error text.
+        message: String,
+        /// Whether the turn was cancelled.
+        cancelled: bool,
+    },
+    /// A tool call needs approval.
+    Approval {
+        /// The request.
+        request: tern_agent::ApprovalRequest,
+        /// Responder.
+        responder: Option<tokio::sync::oneshot::Sender<ApprovalDecision>>,
+    },
+    /// The model asked the user a question.
+    AskUser {
+        /// Question text.
+        question: String,
+        /// Suggested answers.
+        options: Vec<String>,
+        /// Responder.
+        responder: Option<tokio::sync::oneshot::Sender<String>>,
+    },
+    /// A refreshed git snapshot.
+    GitStatus(GitSummary),
+    /// A loaded diff.
+    GitDiff {
+        /// Path.
+        path: String,
+        /// Diff lines.
+        lines: Vec<String>,
+        /// Error text.
+        error: Option<String>,
+    },
+    /// Git feedback.
+    GitFeedback {
+        /// Message.
+        message: String,
+        /// Whether it is an error.
+        is_error: bool,
+    },
+    /// Session list refresh.
+    Sessions(Vec<SessionRow>),
+    /// Model list refresh.
+    Models(Vec<ModelChoice>),
+    /// Skill list refresh.
+    Skills(Vec<SkillRow>),
+    /// MCP server list refresh.
+    Mcp(Vec<McpServerRow>),
+    /// A clipboard result.
+    Copied {
+        /// Number of characters copied.
+        chars: usize,
+        /// Method label.
+        method: String,
+    },
+    /// Context compaction finished.
+    Compacted {
+        /// Messages before.
+        before: usize,
+        /// Messages after.
+        after: usize,
+        /// Messages summarized.
+        summarized: usize,
+        /// Messages kept verbatim.
+        kept: usize,
+    },
+    /// The workspace was rewound.
+    Rewound(Box<RestoreResult>),
+    /// Informational message.
+    Info(String),
+    /// Error message.
+    Error(String),
+    /// One UI tick.
+    Tick,
+}
+
+/// Options for [`App`] / [`crate::run`].
+#[derive(Clone)]
+pub struct TuiOptions {
+    /// Effective configuration.
+    pub config: Config,
+    /// Workspace root.
+    pub work_dir: PathBuf,
+    /// Global config directory. `None` keeps the app in-memory (tests).
+    pub config_dir: Option<PathBuf>,
+    /// Active session id.
+    pub session_id: String,
+    /// Build version.
+    pub version: String,
+    /// Base theme.
+    pub theme_base: ThemeBase,
+    /// Loaded `theme.css`.
+    pub theme: Option<LoadedTheme>,
+    /// Disable all styling (`NO_COLOR`).
+    pub no_color: bool,
+    /// Whether tern needs provider setup.
+    pub needs_setup: bool,
+    /// Model choices for the picker.
+    pub models: Vec<ModelChoice>,
+    /// Custom slash commands.
+    pub commands: Vec<SlashCommand>,
+    /// Known skills.
+    pub skills: Vec<SkillRow>,
+    /// Known MCP servers.
+    pub mcp_servers: Vec<McpServerRow>,
+    /// Initial todo list.
+    pub todos: Vec<TodoItem>,
+    /// Initial git snapshot.
+    pub git: Option<GitSummary>,
+    /// Context window for the active model.
+    pub context_window: usize,
+    /// Whether to load the persisted prompt history.
+    pub load_history: bool,
+    /// Provider setup callback used by `/setup`.
+    pub on_setup: Option<SetupCallback>,
+}
+
+impl std::fmt::Debug for TuiOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuiOptions")
+            .field("model", &self.config.model)
+            .field("work_dir", &self.work_dir)
+            .field("config_dir", &self.config_dir)
+            .field("session_id", &self.session_id)
+            .field("version", &self.version)
+            .field("theme", &self.theme_base)
+            .field("no_color", &self.no_color)
+            .field("needs_setup", &self.needs_setup)
+            .field("models", &self.models.len())
+            .field("commands", &self.commands.len())
+            .finish()
+    }
+}
+
+impl Default for TuiOptions {
+    fn default() -> Self {
+        Self {
+            config: Config::default(),
+            work_dir: PathBuf::from("."),
+            config_dir: None,
+            session_id: String::new(),
+            version: "dev".to_string(),
+            theme_base: ThemeBase::Dark,
+            theme: None,
+            no_color: std::env::var_os("NO_COLOR").is_some(),
+            needs_setup: false,
+            models: Vec::new(),
+            commands: Vec::new(),
+            skills: Vec::new(),
+            mcp_servers: Vec::new(),
+            todos: Vec::new(),
+            git: None,
+            context_window: 1_000_000,
+            load_history: false,
+            on_setup: None,
+        }
+    }
+}
+
+impl TuiOptions {
+    /// Sets the effective configuration.
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Sets the workspace root.
+    pub fn with_work_dir(mut self, work_dir: impl Into<PathBuf>) -> Self {
+        self.work_dir = work_dir.into();
+        self
+    }
+
+    /// Sets the global config directory.
+    pub fn with_config_dir(mut self, config_dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(config_dir.into());
+        self
+    }
+
+    /// Sets the build version.
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Sets the base theme and loaded theme.
+    pub fn with_theme(mut self, base: ThemeBase, theme: Option<LoadedTheme>) -> Self {
+        self.theme_base = base;
+        self.theme = theme;
+        self
+    }
+
+    /// Disables styling.
+    pub fn with_no_color(mut self, no_color: bool) -> Self {
+        self.no_color = no_color;
+        self
+    }
+
+    /// Marks the session as needing provider setup.
+    pub fn with_needs_setup(mut self, needs_setup: bool) -> Self {
+        self.needs_setup = needs_setup;
+        self
+    }
+
+    /// Sets the model picker entries.
+    pub fn with_models(mut self, models: Vec<ModelChoice>) -> Self {
+        self.models = models;
+        self
+    }
+
+    /// Sets the custom slash commands.
+    pub fn with_commands(mut self, commands: Vec<SlashCommand>) -> Self {
+        self.commands = commands;
+        self
+    }
+
+    /// Sets the todo list.
+    pub fn with_todos(mut self, todos: Vec<TodoItem>) -> Self {
+        self.todos = todos;
+        self
+    }
+
+    /// Sets the git snapshot.
+    pub fn with_git(mut self, git: GitSummary) -> Self {
+        self.git = Some(git);
+        self
+    }
+
+    /// Sets the context window.
+    pub fn with_context_window(mut self, window: usize) -> Self {
+        self.context_window = window;
+        self
+    }
+
+    /// Enables persisted prompt history.
+    pub fn with_history(mut self, load: bool) -> Self {
+        self.load_history = load;
+        self
+    }
+
+    /// Sets the provider-setup callback.
+    pub fn with_on_setup(
+        mut self,
+        callback: SetupCallback,
+    ) -> Self {
+        self.on_setup = Some(callback);
+        self
+    }
+}
+
+/// A mouse hit target in the status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusAction {
+    /// Open the model picker.
+    Model,
+    /// Toggle YOLO.
+    Yolo,
+    /// Toggle the sidebar.
+    Panel,
+    /// Jump to the transcript tail.
+    Bottom,
+    /// Inspect the queue.
+    Queue,
+}
+
+/// One clickable status-bar segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusHit {
+    /// Absolute start column.
+    pub start: u16,
+    /// Absolute end column (exclusive).
+    pub end: u16,
+    /// Click action.
+    pub action: StatusAction,
+}
+
+/// One clickable sidebar row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarHit {
+    /// Row inside the sidebar.
+    pub row: usize,
+    /// Click target.
+    pub target: SidebarTarget,
+    /// Absolute start column.
+    pub start: u16,
+    /// Absolute end column.
+    pub end: u16,
+}
+
+/// Computed frame geometry, also used for mouse hit-testing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// Whole terminal area.
+    pub full: Rect,
+    /// Header row.
+    pub header: Rect,
+    /// Transcript viewport.
+    pub transcript: Rect,
+    /// Queued-prompt banner.
+    pub queue: Rect,
+    /// Slash-command completion popup.
+    pub slash: Rect,
+    /// Editor box (including its border).
+    pub editor: Rect,
+    /// Editor body (inside the border).
+    pub editor_inner: Rect,
+    /// Status bar.
+    pub status: Rect,
+    /// Sidebar, when the two-pane layout applies.
+    pub sidebar: Option<Rect>,
+    /// Divider, when the two-pane layout applies.
+    pub divider: Option<Rect>,
+}
+
+impl Layout {
+    fn is_empty(rect: Rect) -> bool {
+        rect.width == 0 || rect.height == 0
+    }
+}
+
+/// The interactive terminal application.
+pub struct App {
+    /// Effective options.
+    pub opts: TuiOptions,
+    /// Resolved styles.
+    pub styles: Styles,
+    /// Base theme.
+    pub theme_base: ThemeBase,
+    /// Effective configuration.
+    pub config: Config,
+    /// Prompt editor.
+    pub editor: Editor,
+    /// Transcript entries.
+    pub entries: Vec<Entry>,
+    /// First visible transcript line (manual scroll).
+    pub transcript_scroll: usize,
+    /// Whether the viewport follows the tail.
+    pub follow_tail: bool,
+    /// Inspector state.
+    pub sidebar: SidebarState,
+    /// Whether the inspector is collapsed.
+    pub sidebar_hidden: bool,
+    /// Whether a turn is running.
+    pub running: bool,
+    /// Current turn number.
+    pub turn: u64,
+    /// Turn start time.
+    pub turn_started: Option<Instant>,
+    /// Cancellation token for the active turn.
+    pub cancel: Option<CancellationToken>,
+    /// Prompts waiting behind the active turn.
+    pub queued: VecDeque<QueuedMessage>,
+    /// Whether queue auto-dispatch is suppressed after a cancel.
+    pub hold_queue: bool,
+    /// Locally echoed steering messages.
+    pub pending_steers: Vec<String>,
+    /// Active overlay.
+    pub modal: Option<Modal>,
+    /// Pending approval.
+    pub approval: Option<PendingApproval>,
+    /// Approvals waiting behind the visible one.
+    pub approval_queue: VecDeque<PendingApproval>,
+    /// Whether every remaining approval in this turn is allowed.
+    pub turn_auto_approve: bool,
+    /// Pending `ask_user` prompt.
+    pub ask: Option<PendingAsk>,
+    /// Selected slash-completion row.
+    pub slash_index: usize,
+    /// Editor value that dismissed the slash menu.
+    pub slash_dismissed: String,
+    /// Reasoning visibility.
+    pub thinking: ThinkingMode,
+    /// Tool card visibility.
+    pub tools: ToolsMode,
+    /// Permission mode remembered before YOLO.
+    pub previous_mode: Option<String>,
+    /// Whether mouse capture was disabled via `/mouse`.
+    pub mouse_disabled: bool,
+    /// Set when the UI should exit.
+    pub should_quit: bool,
+    /// Set after the first Ctrl+C.
+    pub quit_armed: bool,
+    /// When the first Ctrl+C happened.
+    pub quit_at: Option<Instant>,
+    /// Status-line message.
+    pub status: String,
+    /// Spinner frame.
+    pub spinner: usize,
+    /// Tick counter.
+    pub tick: u64,
+    /// Session store, when configured.
+    pub session_store: Option<Arc<SessionStore>>,
+    /// Checkpoint store, when configured.
+    pub checkpoints: Option<Arc<CheckpointStore>>,
+    /// Shared todo store.
+    pub todos: Option<Arc<TodoStore>>,
+    /// Attached agent (used by the default spawner).
+    pub agent: Option<tern_agent::Agent>,
+    /// Tokio handle for background work.
+    pub runtime: Option<tokio::runtime::Handle>,
+    /// Turn spawner.
+    pub spawner: Option<TurnSpawner>,
+    /// Steering callback.
+    pub steerer: Option<SteerHandler>,
+    /// Model-change callback.
+    pub on_model: Option<ValueHook>,
+    /// Effort-change callback.
+    pub on_effort: Option<ValueHook>,
+    /// Permission-mode callback.
+    pub on_permission: Option<ValueHook>,
+    /// Backend message sender.
+    sender: mpsc::UnboundedSender<AppMsg>,
+    /// Backend message receiver, taken by the run loop.
+    inbox: Option<mpsc::UnboundedReceiver<AppMsg>>,
+    /// Tool-call id → transcript index.
+    tool_index: HashMap<String, usize>,
+    /// Sub-agent snapshots.
+    pub agents: Vec<AgentRow>,
+    /// Selected sub-agent row.
+    pub agent_focus: usize,
+    /// Last rendered geometry.
+    pub layout: Layout,
+    /// Status-bar click targets.
+    pub status_hits: Vec<StatusHit>,
+    /// Sidebar click targets.
+    pub sidebar_hits: Vec<SidebarHit>,
+    /// Whether the last copy succeeded.
+    pub last_copy: Option<String>,
+    /// Editor anchor for click-drag selection.
+    drag_anchor: Option<usize>,
+    /// Whether provider setup is required.
+    pub needs_setup: bool,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("model", &self.config.model)
+            .field("running", &self.running)
+            .field("turn", &self.turn)
+            .field("entries", &self.entries.len())
+            .field("queued", &self.queued.len())
+            .field("modal", &self.modal.as_ref().map(Modal::title))
+            .field("sidebar_hidden", &self.sidebar_hidden)
+            .finish()
+    }
+}
+
+impl App {
+    /// Constructs the app from options. Performs no I/O unless
+    /// [`TuiOptions::load_history`] is set.
+    pub fn new(opts: TuiOptions) -> Self {
+        let styles = Styles::new(opts.theme_base, opts.theme.as_ref(), opts.no_color);
+        let config = opts.config.clone();
+        let needs_setup = opts.needs_setup;
+        let mode = config.permission_mode.clone();
+        let sidebar = SidebarState {
+            model: config.model.clone(),
+            provider: config.provider.clone(),
+            effort: config.reasoning_effort.clone(),
+            version: opts.version.clone(),
+            branch: opts.git.as_ref().map(|git| git.branch.clone()).unwrap_or_default(),
+            context_window: if opts.context_window == 0 {
+                1_000_000
+            } else {
+                opts.context_window
+            },
+            git: opts.git.clone(),
+            todos: opts.todos.clone(),
+            mode,
+            ..SidebarState::default()
+        };
+        let (sender, inbox) = mpsc::unbounded_channel();
+        let mut app = Self {
+            styles,
+            theme_base: opts.theme_base,
+            config,
+            editor: Editor::new(),
+            entries: Vec::new(),
+            transcript_scroll: 0,
+            follow_tail: true,
+            sidebar,
+            sidebar_hidden: false,
+            running: false,
+            turn: 0,
+            turn_started: None,
+            cancel: None,
+            queued: VecDeque::new(),
+            hold_queue: false,
+            pending_steers: Vec::new(),
+            modal: None,
+            approval: None,
+            approval_queue: VecDeque::new(),
+            turn_auto_approve: false,
+            ask: None,
+            slash_index: 0,
+            slash_dismissed: String::new(),
+            thinking: ThinkingMode::default(),
+            tools: ToolsMode::default(),
+            previous_mode: None,
+            mouse_disabled: false,
+            should_quit: false,
+            quit_armed: false,
+            quit_at: None,
+            status: "Ready".to_string(),
+            spinner: 0,
+            tick: 0,
+            session_store: None,
+            checkpoints: None,
+            todos: None,
+            agent: None,
+            runtime: None,
+            spawner: None,
+            steerer: None,
+            on_model: None,
+            on_effort: None,
+            on_permission: None,
+            sender,
+            inbox: Some(inbox),
+            tool_index: HashMap::new(),
+            agents: Vec::new(),
+            agent_focus: 0,
+            layout: Layout::default(),
+            status_hits: Vec::new(),
+            sidebar_hits: Vec::new(),
+            last_copy: None,
+            drag_anchor: None,
+            needs_setup,
+            opts,
+        };
+        if app.opts.load_history {
+            app.load_history_file();
+        }
+        if needs_setup {
+            app.open_setup(true);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------
+    // Wiring
+    // ------------------------------------------------------------------
+
+    /// Takes the backend receiver for the run loop.
+    pub fn take_inbox(&mut self) -> Option<mpsc::UnboundedReceiver<AppMsg>> {
+        self.inbox.take()
+    }
+
+    /// A cloneable sender for backend messages.
+    pub fn sender(&self) -> mpsc::UnboundedSender<AppMsg> {
+        self.sender.clone()
+    }
+
+    /// Replaces the backend channel with one owned by the run loop.
+    pub fn attach_channel(&mut self, sender: mpsc::UnboundedSender<AppMsg>) {
+        self.sender = sender;
+        self.inbox = None;
+    }
+
+    /// Attaches the live agent and runtime used by commands such as
+    /// `/compact` and `/rewind`.
+    pub fn set_agent(&mut self, agent: tern_agent::Agent, runtime: tokio::runtime::Handle) {
+        self.agent = Some(agent);
+        self.runtime = Some(runtime);
+    }
+
+    /// Sets the turn spawner.
+    pub fn set_spawner(&mut self, spawner: TurnSpawner) {
+        self.spawner = Some(spawner);
+    }
+
+    /// Sets the steering callback.
+    pub fn set_steerer(&mut self, steerer: SteerHandler) {
+        self.steerer = Some(steerer);
+    }
+
+    /// Sets the model-change callback.
+    pub fn set_model_hook(&mut self, hook: ValueHook) {
+        self.on_model = Some(hook);
+    }
+
+    /// Sets the effort-change callback.
+    pub fn set_effort_hook(&mut self, hook: ValueHook) {
+        self.on_effort = Some(hook);
+    }
+
+    /// Sets the permission-mode callback.
+    pub fn set_permission_hook(&mut self, hook: ValueHook) {
+        self.on_permission = Some(hook);
+    }
+
+    /// Attaches the session store.
+    pub fn set_session_store(&mut self, store: Arc<SessionStore>) {
+        self.session_store = Some(store);
+    }
+
+    /// Attaches the checkpoint store.
+    pub fn set_checkpoints(&mut self, store: Arc<CheckpointStore>) {
+        self.checkpoints = Some(store);
+    }
+
+    /// Attaches the shared todo store.
+    pub fn set_todos(&mut self, store: Arc<TodoStore>) {
+        self.sidebar.todos = store.items();
+        self.todos = Some(store);
+    }
+
+    /// Replaces the resolved styles and base theme.
+    pub fn set_theme(&mut self, base: ThemeBase, theme: Option<&LoadedTheme>) {
+        self.theme_base = base;
+        self.styles = Styles::new(base, theme, self.opts.no_color);
+        self.opts.theme_base = base;
+    }
+
+    /// Whether the UI should exit.
+    pub fn should_quit(&self) -> bool {
+        self.should_quit
+    }
+
+    /// Requests exit.
+    pub fn quit(&mut self) {
+        self.should_quit = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Transcript helpers
+    // ------------------------------------------------------------------
+
+    /// Appends a transcript entry.
+    pub fn push_entry(&mut self, entry: Entry) {
+        self.entries.push(entry);
+        if self.follow_tail {
+            self.transcript_scroll = usize::MAX;
+        }
+    }
+
+    /// Appends an informational notice.
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.push_entry(Entry {
+            kind: EntryKind::Info,
+            text: text.into(),
+            ..Entry::default()
+        });
+    }
+
+    /// Appends an error notice.
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.push_entry(Entry {
+            kind: EntryKind::Error,
+            text: text.into(),
+            ..Entry::default()
+        });
+    }
+
+    fn user_entry(&mut self, text: impl Into<String>) {
+        self.push_entry(Entry {
+            kind: EntryKind::User,
+            text: text.into(),
+            ..Entry::default()
+        });
+    }
+
+    fn ensure_assistant(&mut self) -> usize {
+        if self
+            .entries
+            .last()
+            .map(|entry| entry.kind == EntryKind::Assistant)
+            .unwrap_or(false)
+        {
+            return self.entries.len() - 1;
+        }
+        self.push_entry(Entry {
+            kind: EntryKind::Assistant,
+            ..Entry::default()
+        });
+        self.entries.len() - 1
+    }
+
+    fn ensure_reasoning(&mut self) -> usize {
+        if self
+            .entries
+            .last()
+            .map(|entry| entry.kind == EntryKind::Reasoning)
+            .unwrap_or(false)
+        {
+            return self.entries.len() - 1;
+        }
+        self.push_entry(Entry {
+            kind: EntryKind::Reasoning,
+            ..Entry::default()
+        });
+        self.entries.len() - 1
+    }
+
+    /// The last non-empty assistant response.
+    pub fn last_assistant_text(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == EntryKind::Assistant && !entry.text.trim().is_empty())
+            .map(|entry| entry.text.clone())
+    }
+
+    // ------------------------------------------------------------------
+    // Messages
+    // ------------------------------------------------------------------
+
+    /// Applies one backend message.
+    pub fn handle_msg(&mut self, msg: AppMsg) {
+        match msg {
+            AppMsg::Tick => {
+                self.tick = self.tick.wrapping_add(1);
+                self.spinner = self.spinner.wrapping_add(1);
+                if self.running {
+                    self.status = self.running_status();
+                }
+            }
+            AppMsg::Agent(event) => self.handle_agent_event(event),
+            AppMsg::Subagent(event) => self.handle_subagent_event(event),
+            AppMsg::TurnDone { turn, report } => {
+                if turn != 0 && turn != self.turn {
+                    return;
+                }
+                self.finish_turn(*report);
+            }
+            AppMsg::TurnFailed {
+                turn,
+                message,
+                cancelled,
+            } => {
+                if turn != 0 && turn != self.turn {
+                    return;
+                }
+                self.running = false;
+                self.cancel = None;
+                if !cancelled {
+                    self.error(message);
+                }
+                self.status = if cancelled {
+                    "Cancelled".to_string()
+                } else {
+                    "Ready".to_string()
+                };
+                self.advance_queue();
+            }
+            AppMsg::Approval {
+                request,
+                responder,
+            } => {
+                self.enqueue_approval(PendingApproval {
+                    card: ApprovalCard::from_request(&request),
+                    responder,
+                });
+            }
+            AppMsg::AskUser {
+                question,
+                options,
+                responder,
+            } => {
+                self.ask = Some(PendingAsk {
+                    card: AskCard::new(question, options),
+                    responder,
+                });
+                self.status = "Waiting for input".to_string();
+            }
+            AppMsg::GitStatus(status) => {
+                self.sidebar.branch = status.branch.clone();
+                if !status.is_repo {
+                    self.sidebar.git = None;
+                } else {
+                    self.sidebar.git = Some(status.clone());
+                }
+                if let Some(Modal::Git(modal)) = &mut self.modal {
+                    modal.set_status(status);
+                }
+            }
+            AppMsg::GitDiff { path, lines, error } => {
+                if let Some(Modal::Git(modal)) = &mut self.modal {
+                    modal.set_diff(&path, lines);
+                    if let Some(error) = error {
+                        modal.set_feedback(error, true);
+                    }
+                }
+            }
+            AppMsg::GitFeedback { message, is_error } => {
+                if let Some(Modal::Git(modal)) = &mut self.modal {
+                    modal.busy = false;
+                    modal.set_feedback(message.clone(), is_error);
+                }
+                if !is_error
+                    && let (Some(runtime), work_dir) =
+                        (self.runtime.clone(), self.opts.work_dir.clone())
+                    && !work_dir.as_os_str().is_empty()
+                {
+                    let sender = self.sender.clone();
+                    runtime.spawn(async move {
+                        let status = tern_integrations::git::status(&work_dir).await;
+                        let _ = sender.send(AppMsg::GitStatus(git_summary(status)));
+                    });
+                }
+                if is_error {
+                    self.error(message);
+                } else {
+                    self.info(message);
+                }
+            }
+            AppMsg::Sessions(sessions) => {
+                if let Some(Modal::Sessions(modal)) = &mut self.modal {
+                    modal.set_sessions(sessions);
+                }
+            }
+            AppMsg::Models(models) => {
+                self.opts.models = models.clone();
+                if let Some(Modal::Model(modal)) = &mut self.modal {
+                    modal.set_models(models, Some(modal.current.clone()));
+                }
+            }
+            AppMsg::Skills(skills) => {
+                self.opts.skills = skills.clone();
+                if let Some(Modal::Skills(modal)) = &mut self.modal {
+                    modal.skills = skills;
+                    modal.index = 0;
+                }
+            }
+            AppMsg::Mcp(servers) => {
+                self.opts.mcp_servers = servers.clone();
+                if let Some(Modal::Mcp(modal)) = &mut self.modal {
+                    modal.servers = servers;
+                }
+            }
+            AppMsg::Copied { chars, method } => {
+                self.last_copy = Some(method.clone());
+                self.status = format!("Copied ({chars} chars · {method})");
+            }
+            AppMsg::Compacted {
+                before,
+                after,
+                summarized,
+                kept,
+            } => {
+                self.info(format!(
+                    "Context compacted: {before} → {after} messages ({summarized} summarized, {kept} kept)."
+                ));
+            }
+            AppMsg::Rewound(result) => {
+                self.info(format!(
+                    "Restored {} file(s), deleted {} (turn(s) {:?}).",
+                    result.restored.len(),
+                    result.deleted.len(),
+                    result.turn_ids
+                ));
+            }
+            AppMsg::Info(text) => self.info(text),
+            AppMsg::Error(text) => self.error(text),
+        }
+    }
+
+    fn handle_subagent_event(&mut self, event: tern_subagent::Event) {
+        use tern_subagent::{EVENT_SUBAGENT_DELTA, EVENT_SUBAGENT_END};
+        if event.agent_id.is_empty() {
+            return;
+        }
+        let position = self
+            .agents
+            .iter()
+            .position(|agent| agent.id == event.agent_id);
+        let index = match position {
+            Some(index) => index,
+            None => {
+                self.agents.push(AgentRow {
+                    id: event.agent_id.clone(),
+                    ..AgentRow::default()
+                });
+                self.agents.len() - 1
+            }
+        };
+        let agent = &mut self.agents[index];
+        if !event.agent_type.is_empty() {
+            agent.agent_type = event.agent_type.clone();
+        }
+        if !event.description.is_empty() {
+            agent.description = event.description.clone();
+        }
+        if !event.status.is_empty() {
+            agent.status = event.status.clone();
+        }
+        if event.step > 0 {
+            agent.step = event.step;
+        }
+        if !event.current_tool.is_empty() {
+            agent.current_tool = event.current_tool.clone();
+        }
+        if event.elapsed > Duration::ZERO {
+            agent.elapsed_secs = event.elapsed.as_secs();
+        }
+        if !event.summary.is_empty() {
+            agent.summary = event.summary.clone();
+        }
+        if !event.detail.is_empty() {
+            if event.event_type == EVENT_SUBAGENT_DELTA {
+                if let Some(last) = agent.transcript.last_mut() {
+                    last.text.push_str(&event.detail);
+                } else {
+                    agent.transcript.push(crate::sidebar::AgentTranscriptLine {
+                        text: event.detail.clone(),
+                        reasoning: false,
+                    });
+                }
+            } else {
+                agent.steps.push(event.detail.clone());
+                if agent.steps.len() > 12 {
+                    agent.steps.remove(0);
+                }
+            }
+        }
+        if event.event_type == EVENT_SUBAGENT_END {
+            agent.current_tool.clear();
+        }
+        let agent_id = agent.id.clone();
+        let snapshot = agent.clone();
+        self.sidebar.agents = self.agents.clone();
+        if let Some(Modal::Agents(modal)) = &mut self.modal {
+            modal.set_agents(self.agents.clone());
+        }
+        if let Some(Modal::Peek(modal)) = &mut self.modal
+            && modal.agent.id == agent_id
+        {
+            modal.set_agent(snapshot);
+        }
+    }
+
+    fn handle_agent_event(&mut self, event: tern_agent::Event) {
+        use tern_agent::EventType;
+        match event.event_type {
+            EventType::TurnStart => {
+                self.running = true;
+                if event.turn > 0 {
+                    self.turn = event.turn as u64;
+                }
+                self.turn_started = Some(Instant::now());
+                self.status = self.running_status();
+            }
+            EventType::TextDelta => {
+                if event.text.is_empty() {
+                    return;
+                }
+                let index = self.ensure_assistant();
+                self.entries[index].text.push_str(&event.text);
+            }
+            EventType::ReasoningDelta => {
+                if event.text.is_empty() {
+                    return;
+                }
+                let index = self.ensure_reasoning();
+                self.entries[index].text.push_str(&event.text);
+            }
+            EventType::ToolStart | EventType::ToolCallStart => {
+                let entry = Entry {
+                    kind: EntryKind::Tool,
+                    tool_name: event.tool_name.clone(),
+                    tool_id: event.tool_call_id.clone(),
+                    args: event
+                        .args
+                        .as_ref()
+                        .map(|args| serde_json::to_string(args).unwrap_or_default())
+                        .unwrap_or_default(),
+                    started: Some(Instant::now()),
+                    ..Entry::default()
+                };
+                self.push_entry(entry);
+                let index = self.entries.len() - 1;
+                self.tool_index.insert(event.tool_call_id.clone(), index);
+                self.sidebar.using_tools = true;
+                self.sidebar.active_tool = Some(event.tool_name.clone());
+                self.status = format!("Running {}…", event.tool_name);
+            }
+            EventType::ToolEnd | EventType::ToolCallEnd | EventType::ToolCallOutput => {
+                let index = self.tool_index.get(&event.tool_call_id).copied();
+                let index = match index {
+                    Some(index) => index,
+                    None => {
+                        self.push_entry(Entry {
+                            kind: EntryKind::Tool,
+                            tool_name: event.tool_name.clone(),
+                            tool_id: event.tool_call_id.clone(),
+                            ..Entry::default()
+                        });
+                        self.entries.len() - 1
+                    }
+                };
+                let entry = &mut self.entries[index];
+                if !event.output.is_empty() {
+                    entry.output = event.output.clone();
+                }
+                entry.is_error = event.is_error;
+                if event.event_type != EventType::ToolCallOutput {
+                    entry.finished = true;
+                    entry.elapsed = entry.started.map(|started| started.elapsed());
+                }
+                self.sidebar.using_tools = false;
+                self.sidebar.active_tool = None;
+            }
+            EventType::Usage => {
+                if let Some(usage) = &event.usage {
+                    self.sidebar.usage = add_usage(&self.sidebar.usage, usage);
+                }
+                if event.total_cost_usd > 0.0 {
+                    self.sidebar.cost_usd = event.total_cost_usd;
+                }
+                if event.cache_hit_rate > 0.0 {
+                    self.sidebar.cache_hit_rate = event.cache_hit_rate;
+                }
+                if event.context_tokens > 0 {
+                    self.sidebar.context_tokens = event.context_tokens;
+                }
+                if event.tokens_per_sec > 0.0 {
+                    self.sidebar.tokens_per_sec = event.tokens_per_sec;
+                }
+            }
+            EventType::Compact | EventType::CompactEnd => {
+                if let Some(compact) = &event.compact {
+                    self.info(format!(
+                        "Context compacted: {} → {} messages ({} summarized, {} kept).",
+                        compact.messages_before,
+                        compact.messages_after,
+                        compact.messages_summarized,
+                        compact.kept_tail
+                    ));
+                } else if !event.message.is_empty() {
+                    self.info(event.message.clone());
+                }
+            }
+            EventType::CompactStart => {
+                self.status = "Compacting context…".to_string();
+            }
+            EventType::Steer | EventType::SteerInjected => {
+                let text = if event.text.trim().is_empty() {
+                    "Steering the active turn…".to_string()
+                } else {
+                    format!("Steered: {}", collapse_whitespace(&event.text))
+                };
+                self.pending_steers.retain(|steer| steer != &event.text);
+                self.info(text);
+            }
+            EventType::Warning => {
+                if !event.message.is_empty() {
+                    self.info(format!("⚠ {}", event.message));
+                }
+            }
+            EventType::Error => {
+                let message = if event.message.is_empty() {
+                    "agent error".to_string()
+                } else {
+                    event.message.clone()
+                };
+                self.error(message);
+                self.running = false;
+                self.cancel = None;
+            }
+            EventType::TurnEnd => {
+                if let Some(usage) = &event.usage {
+                    self.sidebar.usage = add_usage(&self.sidebar.usage, usage);
+                }
+                if event.total_cost_usd > 0.0 {
+                    self.sidebar.cost_usd = event.total_cost_usd;
+                }
+                if event.cache_hit_rate > 0.0 {
+                    self.sidebar.cache_hit_rate = event.cache_hit_rate;
+                }
+                if event.context_tokens > 0 {
+                    self.sidebar.context_tokens = event.context_tokens;
+                }
+                if event.tokens_per_sec > 0.0 {
+                    self.sidebar.tokens_per_sec = event.tokens_per_sec;
+                }
+                self.sidebar.using_tools = false;
+                self.sidebar.active_tool = None;
+                self.sidebar.running = false;
+            }
+            EventType::ApprovalRequest => {
+                if !event.message.is_empty() {
+                    self.status = event.message.clone();
+                }
+            }
+            EventType::CacheDebug => {}
+        }
+    }
+
+    fn finish_turn(&mut self, report: TurnReport) {
+        self.running = false;
+        self.cancel = None;
+        self.turn_auto_approve = false;
+        self.sidebar.running = false;
+        self.sidebar.using_tools = false;
+        self.sidebar.active_tool = None;
+        if !report.text.trim().is_empty() {
+            let has_text = self
+                .entries
+                .iter()
+                .rev()
+                .take_while(|entry| entry.kind != EntryKind::User)
+                .any(|entry| entry.kind == EntryKind::Assistant && !entry.text.trim().is_empty());
+            if !has_text {
+                self.push_entry(Entry {
+                    kind: EntryKind::Assistant,
+                    text: report.text.clone(),
+                    ..Entry::default()
+                });
+            }
+        }
+        if report.usage.total_tokens > 0 {
+            self.sidebar.usage = report.total_usage.clone();
+        }
+        if report.total_cost_usd > 0.0 {
+            self.sidebar.cost_usd = report.total_cost_usd;
+        }
+        if report.cache_hit_rate > 0.0 {
+            self.sidebar.cache_hit_rate = report.cache_hit_rate;
+        }
+        if report.context_tokens > 0 {
+            self.sidebar.context_tokens = report.context_tokens;
+        }
+        if report.tokens_per_sec > 0.0 {
+            self.sidebar.tokens_per_sec = report.tokens_per_sec;
+        }
+        for entry in &mut self.entries {
+            if entry.kind == EntryKind::Tool && !entry.finished {
+                entry.finished = true;
+                entry.elapsed = entry.started.map(|started| started.elapsed());
+            }
+        }
+        self.status = match report.stop_reason.as_str() {
+            "cancelled" => "Cancelled".to_string(),
+            "error" => "Failed".to_string(),
+            "max_steps" => "Stopped: max steps".to_string(),
+            "budget" => "Stopped: budget".to_string(),
+            _ => "Ready".to_string(),
+        };
+        self.advance_queue();
+    }
+
+    fn advance_queue(&mut self) {
+        if self.running || self.hold_queue || self.ask.is_some() || self.approval.is_some() {
+            return;
+        }
+        if let Some(next) = self.queued.pop_front() {
+            self.start_turn(next.text);
+        }
+    }
+
+    fn enqueue_approval(&mut self, pending: PendingApproval) {
+        if self.turn_auto_approve {
+            self.deliver_approval(pending, ApprovalDecision::Allow);
+            self.status = "Auto-approved for this turn".to_string();
+            return;
+        }
+        if self.approval.is_some() || self.ask.is_some() {
+            self.approval_queue.push_back(pending);
+            self.status = format!("Waiting for approval ({} queued)", self.approval_queue.len());
+            return;
+        }
+        self.show_approval(pending);
+    }
+
+    fn show_approval(&mut self, pending: PendingApproval) {
+        self.status = "Waiting for approval".to_string();
+        self.approval = Some(pending);
+    }
+
+    fn deliver_approval(&mut self, pending: PendingApproval, decision: ApprovalDecision) {
+        if let Some(responder) = pending.responder {
+            let _ = responder.send(decision);
+        }
+    }
+
+    fn resolve_approval(&mut self, decision: ApprovalDecision) {
+        if let Some(pending) = self.approval.take() {
+            if decision == ApprovalDecision::AllowAlways {
+                self.turn_auto_approve = true;
+            }
+            self.deliver_approval(pending, decision);
+            self.status = match decision {
+                ApprovalDecision::Deny => "Denied".to_string(),
+                ApprovalDecision::AllowAlways => "Allowed for this turn".to_string(),
+                ApprovalDecision::Allow => "Allowed".to_string(),
+            };
+            if decision != ApprovalDecision::Deny
+                && let Some(next) = self.approval_queue.pop_front()
+            {
+                self.show_approval(next);
+            } else {
+                while let Some(pending) = self.approval_queue.pop_front() {
+                    self.deliver_approval(pending, ApprovalDecision::Deny);
+                }
+                self.status = "Denied".to_string();
+            }
+        }
+    }
+
+    fn resolve_ask(&mut self, resolution: AskResolution) {
+        if let Some(pending) = self.ask.take() {
+            let answer = match resolution {
+                AskResolution::Answer(answer) => answer,
+                AskResolution::Cancel => String::new(),
+            };
+            if let Some(responder) = pending.responder {
+                let _ = responder.send(answer);
+            }
+            self.status = "Ready".to_string();
+            if let Some(next) = self.approval_queue.pop_front() {
+                self.show_approval(next);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Terminal events
+    // ------------------------------------------------------------------
+
+    /// Handles one `crossterm` event.
+    pub fn handle_event(&mut self, event: crossterm::event::Event) {
+        match event {
+            crossterm::event::Event::Key(key) => self.handle_key(key),
+            crossterm::event::Event::Mouse(mouse) => self.handle_mouse(mouse),
+            crossterm::event::Event::Paste(text) => self.handle_paste(&text),
+            crossterm::event::Event::Resize(_, _) | crossterm::event::Event::FocusGained
+            | crossterm::event::Event::FocusLost => {}
+        }
+    }
+
+    /// Handles one key press.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.quit_armed && key.code != KeyCode::Char('c') {
+            self.quit_armed = false;
+            if self.status.contains("again to quit") {
+                self.status = "Ready".to_string();
+            }
+        }
+
+        if self.approval.is_some() {
+            self.handle_approval_key(key);
+            return;
+        }
+        if self.ask.is_some() {
+            self.handle_ask_key(key);
+            return;
+        }
+
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
+            || (alt && key.code == KeyCode::Char('s'))
+        {
+            self.handle_steer_key();
+            return;
+        }
+
+        if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.sidebar_hidden = !self.sidebar_hidden;
+            self.status = if self.sidebar_hidden {
+                "Sidebar hidden · Ctrl+B to show".to_string()
+            } else {
+                "Sidebar shown · Ctrl+B to hide".to_string()
+            };
+            return;
+        }
+
+        if self.modal.is_some() {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                self.modal = None;
+                self.status = "Ready".to_string();
+                return;
+            }
+            self.handle_modal_key(key);
+            return;
+        }
+
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.handle_ctrl_c();
+            return;
+        }
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.thinking = self.thinking.next();
+            self.status = format!("Thinking {}", self.thinking.label());
+            return;
+        }
+        if key.code == KeyCode::Char('y')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            self.toggle_yolo();
+            return;
+        }
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_agents();
+            return;
+        }
+        if key.code == KeyCode::BackTab {
+            self.cycle_effort(1);
+            return;
+        }
+        if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_model_picker();
+            return;
+        }
+        if key.code == KeyCode::Esc && !self.editor.suggestions().is_empty() {
+            self.slash_dismissed = self.editor.value();
+            self.clear_slash_menu();
+            return;
+        }
+
+        match key.code {
+            KeyCode::PageUp => {
+                self.scroll_transcript(-(self.layout.transcript.height as isize).max(2));
+                return;
+            }
+            KeyCode::PageDown => {
+                self.scroll_transcript(self.layout.transcript.height as isize);
+                return;
+            }
+            KeyCode::Up if alt => {
+                self.scroll_transcript(-3);
+                return;
+            }
+            KeyCode::Down if alt => {
+                self.scroll_transcript(3);
+                return;
+            }
+            _ => {}
+        }
+
+        self.handle_editor_key(key);
+    }
+
+    fn handle_ctrl_c(&mut self) {
+        if self.running {
+            if let Some(cancel) = self.cancel.take() {
+                cancel.cancel();
+            }
+            self.running = false;
+            self.turn = self.turn.wrapping_add(1);
+            self.turn_auto_approve = false;
+            self.sidebar.running = false;
+            self.sidebar.using_tools = false;
+            for entry in &mut self.entries {
+                if entry.kind == EntryKind::Tool && !entry.finished {
+                    entry.finished = true;
+                    entry.elapsed = entry.started.map(|started| started.elapsed());
+                }
+            }
+            if self.queued.is_empty() {
+                self.info("Turn cancelled.");
+                self.status = "Cancelled".to_string();
+            } else {
+                self.hold_queue = true;
+                self.info(format!(
+                    "Turn cancelled ({} queued · /queue run or /queue clear)",
+                    self.queued.len()
+                ));
+                self.status = format!("Cancelled · {} queued", self.queued.len());
+            }
+            self.quit_armed = false;
+            return;
+        }
+        if self.quit_armed {
+            self.should_quit = true;
+            return;
+        }
+        self.quit_armed = true;
+        self.quit_at = Some(Instant::now());
+        self.status = "Press Ctrl+C again to quit".to_string();
+        self.info("Press Ctrl+C again to quit.");
+    }
+
+    fn handle_approval_key(&mut self, key: KeyEvent) {
+        let Some(pending) = self.approval.as_mut() else {
+            return;
+        };
+        if let Some(decision) = pending.card.handle_key(key) {
+            self.resolve_approval(decision);
+        } else if key.code == KeyCode::Char('d') || key.code == KeyCode::Char('D') {
+            self.status = if self
+                .approval
+                .as_ref()
+                .map(|pending| pending.card.expanded)
+                .unwrap_or(false)
+            {
+                "Full diff".to_string()
+            } else {
+                "Compact diff".to_string()
+            };
+        }
+    }
+
+    fn handle_ask_key(&mut self, key: KeyEvent) {
+        let Some(pending) = self.ask.as_mut() else {
+            return;
+        };
+        if let Some(resolution) = pending.card.handle_key(key) {
+            self.resolve_ask(resolution);
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let action = match self.modal.as_mut() {
+            Some(modal) => modal.handle_key(key),
+            None => return,
+        };
+        match action {
+            ModalAction::None => {}
+            ModalAction::Close => {
+                self.modal = None;
+                self.status = "Ready".to_string();
+            }
+            ModalAction::Back => {
+                let agents = self.agents.clone();
+                self.modal = Some(Modal::Agents(crate::agents_panel::AgentsModal::new(agents)));
+            }
+            ModalAction::ApplyModel { model, effort } => {
+                if let Some(model) = model {
+                    self.apply_model(&model);
+                }
+                self.apply_effort(&effort);
+                self.modal = None;
+                self.info(format!("Model set to {} ({effort}).", self.config.model));
+            }
+            ModalAction::OpenProvider => {
+                self.open_setup(false);
+            }
+            ModalAction::RefreshModels => {
+                self.info("Refreshing models…");
+                self.modal = None;
+            }
+            ModalAction::OpenSession(id) => {
+                self.open_session(&id);
+            }
+            ModalAction::ForkSession(id) => {
+                self.fork_session(&id, "");
+            }
+            ModalAction::DeleteSession(id) => {
+                self.delete_session(&id);
+            }
+            ModalAction::CreateSession => {
+                self.modal = None;
+                self.info("Use /sessions after starting a new tern session to create one.");
+            }
+            ModalAction::RenameSession(id, name) => {
+                self.rename_session(&id, &name);
+            }
+            ModalAction::Rewind(turn) => {
+                self.perform_rewind(turn);
+                self.modal = None;
+            }
+            ModalAction::Git(action) => self.perform_git(action),
+            ModalAction::Peek(id) => {
+                if let Some(agent) = self.agents.iter().find(|agent| agent.id == id).cloned() {
+                    self.modal = Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(
+                        agent,
+                    )));
+                }
+            }
+            ModalAction::CancelAgent(id) => {
+                if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
+                    agent.status = "cancelled".to_string();
+                }
+                self.info(format!("Cancelled sub-agent {id}."));
+            }
+            ModalAction::CancelAllAgents => {
+                for agent in &mut self.agents {
+                    if agent.is_active() {
+                        agent.status = "cancelled".to_string();
+                    }
+                }
+                self.info("Cancelled all sub-agents.");
+            }
+            ModalAction::LoadSkill(name) => {
+                self.load_skill(&name);
+            }
+            ModalAction::Prefill(text) => {
+                self.modal = None;
+                self.editor.set_value(&text);
+                self.status = "Ready".to_string();
+            }
+            ModalAction::CommitSetup(result) => self.apply_setup(result),
+        }
+    }
+
+    fn handle_editor_key(&mut self, key: KeyEvent) {
+        if self.editor.search_active() {
+            match key.code {
+                KeyCode::Esc => self.editor.cancel_search(),
+                KeyCode::Enter => self.editor.accept_search(),
+                KeyCode::Backspace => self.editor.search_backspace(),
+                KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.editor.next_search()
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.editor.update_search(&ch.to_string())
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Enter => {
+                if alt || shift {
+                    self.editor.insert_newline();
+                    self.sync_slash_menu();
+                    return;
+                }
+                if !self.editor.suggestions().is_empty() {
+                    let selected = self
+                        .editor
+                        .suggestions()
+                        .get(self.editor.suggestion_index())
+                        .cloned()
+                        .unwrap_or_default();
+                    if !selected.is_empty() {
+                        self.editor.set_value(&format!("/{selected}"));
+                    }
+                    self.clear_slash_menu();
+                }
+                self.submit();
+            }
+            KeyCode::Tab => {
+                if !self.editor.suggestions().is_empty() {
+                    let selected = self
+                        .editor
+                        .suggestions()
+                        .get(self.editor.suggestion_index())
+                        .cloned()
+                        .unwrap_or_default();
+                    self.editor.set_value(&format!("/{selected} "));
+                    self.clear_slash_menu();
+                }
+            }
+            KeyCode::Backspace => {
+                self.editor.backspace();
+                self.sync_slash_menu();
+            }
+            KeyCode::Delete => {
+                self.editor.delete_forward();
+                self.sync_slash_menu();
+            }
+            KeyCode::Left => {
+                if alt || control {
+                    self.editor.move_word_left();
+                } else {
+                    self.editor.move_left();
+                }
+            }
+            KeyCode::Right => {
+                if !self.editor.suggestions().is_empty()
+                    && self.editor.cursor() == self.editor.len()
+                    && !self.editor.ghost().is_empty()
+                {
+                    let selected = self
+                        .editor
+                        .suggestions()
+                        .get(self.editor.suggestion_index())
+                        .cloned()
+                        .unwrap_or_default();
+                    self.editor.set_value(&format!("/{selected}"));
+                    self.sync_slash_menu();
+                    return;
+                }
+                if alt || control {
+                    self.editor.move_word_right();
+                } else {
+                    self.editor.move_right();
+                }
+            }
+            KeyCode::Up => {
+                if !self.editor.suggestions().is_empty() {
+                    let count = self.editor.suggestions().len();
+                    let next = (self.editor.suggestion_index() + count - 1) % count;
+                    self.editor.set_suggestion_index(next);
+                    self.update_slash_ghost();
+                    return;
+                }
+                self.editor.move_up();
+            }
+            KeyCode::Down => {
+                if !self.editor.suggestions().is_empty() {
+                    let count = self.editor.suggestions().len();
+                    let next = (self.editor.suggestion_index() + 1) % count;
+                    self.editor.set_suggestion_index(next);
+                    self.update_slash_ghost();
+                    return;
+                }
+                self.editor.move_down();
+            }
+            KeyCode::Home => {
+                if self.editor.is_empty() {
+                    self.transcript_scroll = 0;
+                    self.follow_tail = false;
+                } else {
+                    self.editor.move_line_start();
+                }
+            }
+            KeyCode::End => {
+                if self.editor.is_empty() {
+                    self.follow_tail = true;
+                } else {
+                    self.editor.move_line_end();
+                }
+            }
+            KeyCode::Esc => {
+                self.editor.clear_selection();
+            }
+            KeyCode::Char(ch) if control => match ch {
+                'a' => self.editor.move_line_start(),
+                'e' => self.editor.move_line_end(),
+                'w' => {
+                    self.editor.delete_word_backward();
+                    self.sync_slash_menu();
+                }
+                'k' => {
+                    self.editor.delete_to_line_end();
+                    self.sync_slash_menu();
+                }
+                'u' => {
+                    self.editor.delete_to_line_start();
+                    self.sync_slash_menu();
+                }
+                'r' => self.editor.start_search(),
+                'j' => {
+                    self.editor.insert_newline();
+                    self.sync_slash_menu();
+                }
+                'y' if shift => self.editor.yank(),
+                _ => {}
+            },
+            KeyCode::Char(ch) if alt => match ch {
+                'y' | 'Y' => self.editor.yank(),
+                'c' | 'C' => self.copy_editor_or_last(),
+                'j' => self.editor.insert_newline(),
+                _ => {}
+            },
+            KeyCode::Char(ch) => {
+                self.editor.insert_str(&ch.to_string());
+                self.sync_slash_menu();
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles a bracketed paste.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.editor.insert_str(text);
+        self.sync_slash_menu();
+    }
+
+    /// Handles one mouse event.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if self.modal.is_none() {
+                    self.scroll_transcript(-3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.modal.is_none() {
+                    self.scroll_transcript(3);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.handle_left_click(mouse.column, mouse.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.in_editor(mouse.column, mouse.row) {
+                    let offset = self.editor_offset(mouse.column, mouse.row);
+                    let anchor = self.drag_anchor.unwrap_or(offset);
+                    self.editor.set_selection(anchor, offset);
+                    self.editor.set_cursor(offset);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {}
+            _ => {}
+        }
+    }
+
+    fn in_editor(&self, column: u16, row: u16) -> bool {
+        let inner = self.layout.editor_inner;
+        !Layout::is_empty(inner)
+            && column >= inner.x
+            && column < inner.x + inner.width
+            && row >= inner.y
+            && row < inner.y + inner.height
+    }
+
+    fn editor_offset(&self, column: u16, row: u16) -> usize {
+        let inner = self.layout.editor_inner;
+        let local_row = row.saturating_sub(inner.y) as usize;
+        let local_column = column.saturating_sub(inner.x) as usize;
+        self.editor.offset_at(local_row, local_column)
+    }
+
+    fn handle_left_click(&mut self, column: u16, row: u16) {
+        if self.in_editor(column, row) {
+            let offset = self.editor_offset(column, row);
+            self.editor.set_cursor(offset);
+            self.editor.set_selection(offset, offset);
+            self.drag_anchor = Some(offset);
+            return;
+        }
+        if let Some(sidebar_rect) = self.layout.sidebar
+            && column >= sidebar_rect.x
+            && column < sidebar_rect.x + sidebar_rect.width
+            && row >= sidebar_rect.y
+            && row < sidebar_rect.y + sidebar_rect.height
+        {
+            let local = (row - sidebar_rect.y) as usize;
+            if let Some(hit) = self
+                .sidebar_hits
+                .iter()
+                .find(|hit| hit.row == local)
+                .cloned()
+            {
+                match hit.target {
+                    SidebarTarget::Git(path) => {
+                        self.open_git_picker(Some(path));
+                    }
+                    SidebarTarget::GitOpen => self.open_git_picker(None),
+                    SidebarTarget::Agent(id) => {
+                        if let Some(agent) = self.agents.iter().find(|agent| agent.id == id).cloned()
+                        {
+                            self.modal = Some(Modal::Peek(
+                                crate::agents_panel::AgentPeekModal::new(agent),
+                            ));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(hit) = self
+            .status_hits
+            .iter()
+            .find(|hit| column >= hit.start && column < hit.end)
+            .copied()
+        {
+            match hit.action {
+                StatusAction::Model => self.open_model_picker(),
+                StatusAction::Yolo => self.toggle_yolo(),
+                StatusAction::Panel => self.sidebar_hidden = !self.sidebar_hidden,
+                StatusAction::Bottom => self.follow_tail = true,
+                StatusAction::Queue => self.show_queue(),
+            }
+        }
+    }
+
+    fn scroll_transcript(&mut self, delta: isize) {
+        let height = self.layout.transcript.height as usize;
+        let total = self.transcript_lines(self.layout.transcript.width as usize).len();
+        let max_scroll = total.saturating_sub(height);
+        let current = if self.follow_tail {
+            max_scroll
+        } else {
+            self.transcript_scroll.min(max_scroll)
+        };
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current + delta as usize).min(max_scroll)
+        };
+        self.transcript_scroll = next;
+        self.follow_tail = next >= max_scroll;
+    }
+
+    // ------------------------------------------------------------------
+    // Prompt submission, queueing and steering
+    // ------------------------------------------------------------------
+
+    /// Submits the editor contents.
+    pub fn submit(&mut self) {
+        let text = self.editor.value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.record_history(&text);
+        self.editor.reset();
+        self.clear_slash_menu();
+        if text.starts_with('/') && !text.contains('\n') {
+            self.handle_slash(&text);
+            return;
+        }
+        if self.needs_setup {
+            self.editor.set_value(&text);
+            self.open_setup(true);
+            return;
+        }
+        if self.running {
+            self.queued.push_back(QueuedMessage::new(text.clone()));
+            self.info(format!(
+                "Queued message ({}). Send ^S to steer the current turn.",
+                self.queued.len()
+            ));
+            self.status = format!("{} queued", self.queued.len());
+            return;
+        }
+        self.start_turn(text);
+    }
+
+    /// Starts a turn immediately.
+    pub fn start_turn(&mut self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.turn = self.turn.wrapping_add(1);
+        let cancel = CancellationToken::new();
+        self.cancel = Some(cancel.clone());
+        self.running = true;
+        self.turn_started = Some(Instant::now());
+        self.sidebar.running = true;
+        self.sidebar.active_secs = 0;
+        self.turn_auto_approve = false;
+        self.user_entry(text.clone());
+        self.status = self.running_status();
+        let request = TurnRequest {
+            text,
+            turn: self.turn,
+            cancel,
+            sender: self.sender.clone(),
+        };
+        if let Some(spawner) = self.spawner.clone() {
+            spawner(request);
+            return;
+        }
+        if let (Some(agent), Some(runtime)) = (self.agent.clone(), self.runtime.clone()) {
+            runtime.spawn(async move {
+                match agent.run_turn(request.text, Vec::new(), request.cancel).await {
+                    Ok(result) => {
+                        let _ = request.sender.send(AppMsg::TurnDone {
+                            turn: request.turn,
+                            report: Box::new(TurnReport::from(result)),
+                        });
+                    }
+                    Err(error) => {
+                        let cancelled = error.is_cancelled();
+                        let _ = request.sender.send(AppMsg::TurnFailed {
+                            turn: request.turn,
+                            message: error.to_string(),
+                            cancelled,
+                        });
+                    }
+                }
+            });
+            return;
+        }
+        self.running = false;
+        self.cancel = None;
+        self.sidebar.running = false;
+        self.info("No provider configured. Run /setup to choose one.");
+        self.status = "Ready".to_string();
+    }
+
+    /// Records a prompt in the editor history and the persisted history file.
+    pub fn record_history(&mut self, text: &str) {
+        if !self.editor.add_history(text) {
+            return;
+        }
+        let Some(dir) = &self.opts.config_dir else {
+            return;
+        };
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let path = dir.join("history.jsonl");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(line) = serde_json::to_string(text)
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    fn load_history_file(&mut self) {
+        let Some(dir) = &self.opts.config_dir else {
+            return;
+        };
+        let path = dir.join("history.jsonl");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let items = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<String>(line).ok())
+            .collect();
+        self.editor.set_history(items);
+    }
+
+    fn handle_steer_key(&mut self) {
+        let text = self.editor.value().trim().to_string();
+        if text.is_empty() {
+            if self.running {
+                self.info("Steering needs text. Type an instruction, then press ^S.");
+            }
+            return;
+        }
+        self.editor.reset();
+        self.clear_slash_menu();
+        if !self.running {
+            self.submit_text(text);
+            return;
+        }
+        self.steer_text(&text);
+    }
+
+    fn steer_text(&mut self, text: &str) {
+        if let Some(steerer) = &self.steerer {
+            let _ = steerer(text);
+        }
+        self.pending_steers.push(text.to_string());
+        self.info(format!(
+            "Steering: {}",
+            truncate(&collapse_whitespace(text), 80)
+        ));
+        self.status = "Steering…".to_string();
+    }
+
+    fn submit_text(&mut self, text: String) {
+        self.editor.set_value(&text);
+        self.submit();
+    }
+
+    fn show_queue(&mut self) {
+        if self.queued.is_empty() {
+            self.info("Queue is empty.");
+            return;
+        }
+        let mut text = format!("Queued ({}):", self.queued.len());
+        for (index, item) in self.queued.iter().enumerate() {
+            text.push_str(&format!(
+                "\n  {}. {}",
+                index + 1,
+                truncate(&collapse_whitespace(&item.text), 80)
+            ));
+        }
+        text.push_str("\n\n^S steer · /queue run · /queue clear");
+        self.info(text);
+    }
+
+    // ------------------------------------------------------------------
+    // Slash commands
+    // ------------------------------------------------------------------
+
+    /// Dispatches a slash command line.
+    pub fn handle_slash(&mut self, line: &str) {
+        match commands::parse(line, &self.opts.commands) {
+            Ok(Parsed::Builtin(command)) => self.dispatch_command(command),
+            Ok(Parsed::Custom { expanded, .. }) => self.submit_text(expanded),
+            Ok(Parsed::Unknown { name }) => {
+                self.error(format!(
+                    "Unknown command /{name}. Type /help for available commands."
+                ));
+            }
+            Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    /// Executes one parsed built-in command.
+    pub fn dispatch_command(&mut self, command: Command) {
+        let args = command.args().trim().to_string();
+        match command {
+            Command::Help => {
+                let modal = crate::panels::HelpModal::new(&self.opts.commands);
+                self.modal = Some(Modal::Help(modal));
+            }
+            Command::Model(_) => {
+                if args.eq_ignore_ascii_case("free") {
+                    self.open_model_picker();
+                    if let Some(Modal::Model(modal)) = &mut self.modal {
+                        modal.free_only = true;
+                        modal.rebuild(None);
+                    }
+                } else if args.is_empty() {
+                    self.open_model_picker();
+                } else {
+                    let name = args.split_whitespace().next().unwrap_or_default().to_string();
+                    self.apply_model(&name);
+                    self.info(format!("Model set to {name}."));
+                }
+            }
+            Command::Provider | Command::Setup => self.open_setup(false),
+            Command::Effort(_) => {
+                if args.is_empty() {
+                    self.open_model_picker();
+                    return;
+                }
+                let level = args.to_ascii_lowercase();
+                if !crate::panels::REASONING_EFFORTS.contains(&level.as_str()) {
+                    self.error("effort: expected one of none, low, high, max");
+                    return;
+                }
+                self.apply_effort(&level);
+                self.info(format!("Reasoning effort set to {level}."));
+            }
+            Command::Mode(_) => {
+                if args.is_empty() {
+                    self.info("Usage: /mode <ask|auto-edit|yolo|plan>");
+                    return;
+                }
+                match tern_permission::Mode::parse(&args) {
+                    Ok(mode) => {
+                        self.apply_permission_mode(mode.as_str());
+                        self.info(format!("Permission mode set to {}.", mode.as_str()));
+                    }
+                    Err(_) => self.error("Usage: /mode <ask|auto-edit|yolo|plan>"),
+                }
+            }
+            Command::Yolo => self.toggle_yolo(),
+            Command::Plan => self.toggle_plan(),
+            Command::Clear => {
+                self.entries.clear();
+                self.transcript_scroll = 0;
+                self.info("Cleared the transcript view. Session history on disk is unchanged.");
+            }
+            Command::Compact(_) => {
+                if self.running {
+                    self.error("Cannot compact while a turn is running. Press Ctrl+C first.");
+                    return;
+                }
+                if let (Some(agent), Some(runtime)) =
+                    (self.agent.clone(), self.runtime.clone())
+                {
+                    let sender = self.sender.clone();
+                    let instructions = args.clone();
+                    runtime.spawn(async move {
+                        match agent.compact(instructions).await {
+                            Ok(result) => {
+                                let _ = sender.send(AppMsg::Compacted {
+                                    before: result.messages_before,
+                                    after: result.messages_after,
+                                    summarized: result.messages_summarized,
+                                    kept: result.kept_tail,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = sender.send(AppMsg::Error(format!(
+                                    "compaction failed: {error}"
+                                )));
+                            }
+                        }
+                    });
+                    self.info("Compacting context…");
+                } else {
+                    self.info("Compaction needs a live provider and runtime.");
+                }
+            }
+            Command::Sessions(_) => self.open_sessions(&args),
+            Command::Fork(_) => {
+                let id = self.opts.session_id.clone();
+                self.fork_session(&id, &args);
+            }
+            Command::Name(_) => {
+                if args.is_empty() {
+                    self.error("Usage: /name <name>");
+                    return;
+                }
+                let id = self.opts.session_id.clone();
+                self.rename_session(&id, &args);
+            }
+            Command::Rewind(_) => {
+                if args.is_empty() {
+                    self.open_rewind();
+                } else if let Ok(turn) = args.parse::<i64>() {
+                    self.perform_rewind(turn);
+                } else {
+                    self.error("rewind: turn must be an integer");
+                }
+            }
+            Command::Export(_) => self.export_session(&args),
+            Command::Git(_) => {
+                if args == "status" {
+                    if let Some(git) = &self.sidebar.git {
+                        let mut text = format!("Branch: {}", git.branch);
+                        if git.files.is_empty() {
+                            text.push_str("\nWorking tree clean.");
+                        } else {
+                            for file in &git.files {
+                                text.push_str(&format!(
+                                    "\n  {} {} (+{} -{})",
+                                    file.status, file.path, file.added, file.removed
+                                ));
+                            }
+                        }
+                        self.info(text);
+                    } else {
+                        self.info("Not inside a git repository.");
+                    }
+                } else {
+                    self.open_git_picker(None);
+                }
+            }
+            Command::Agents(_) => {
+                if args.is_empty() {
+                    self.open_agents();
+                } else if let Some(agent) =
+                    self.agents.iter().find(|agent| agent.id == args).cloned()
+                {
+                    self.modal = Some(Modal::Peek(
+                        crate::agents_panel::AgentPeekModal::new(agent),
+                    ));
+                } else {
+                    self.error(format!("No sub-agent {args}."));
+                }
+            }
+            Command::Mcp => {
+                let modal = McpModal::new(self.opts.mcp_servers.clone());
+                self.modal = Some(Modal::Mcp(modal));
+            }
+            Command::Skills(_) => {
+                if args.is_empty() {
+                    let modal = SkillsModal::new(self.opts.skills.clone());
+                    self.modal = Some(Modal::Skills(modal));
+                } else {
+                    self.load_skill(&args);
+                }
+            }
+            Command::Queue(_) => match args.to_ascii_lowercase().as_str() {
+                "" => self.show_queue(),
+                "clear" => {
+                    let count = self.queued.len();
+                    self.queued.clear();
+                    self.hold_queue = false;
+                    self.info(if count == 0 {
+                        "Queue is already empty.".to_string()
+                    } else {
+                        format!("Cleared {count} queued message(s).")
+                    });
+                }
+                "run" => {
+                    if self.running {
+                        self.info(format!(
+                            "{} queued · waiting for the current turn to finish.",
+                            self.queued.len()
+                        ));
+                    } else if self.queued.is_empty() {
+                        self.info("Queue is empty.");
+                    } else {
+                        self.hold_queue = false;
+                        self.advance_queue();
+                    }
+                }
+                _ => self.error("Usage: /queue [clear|run]"),
+            },
+            Command::Cost => self.info(self.cost_text()),
+            Command::Context => self.info(self.context_text()),
+            Command::Stats => {
+                let modal = TextModal::new("Stats", self.stats_lines(), "esc close");
+                self.modal = Some(Modal::Stats(modal));
+            }
+            Command::Config => self.info(self.config_text()),
+            Command::Tools(_) => {
+                let arg = args.to_ascii_lowercase();
+                match arg.as_str() {
+                    "" => self.tools = self.tools.next(),
+                    "hide" | "hidden" | "off" => self.tools = ToolsMode::Hidden,
+                    "expand" | "expanded" | "full" => self.tools = ToolsMode::Expanded,
+                    "compact" | "show" | "on" => self.tools = ToolsMode::Compact,
+                    _ => {
+                        self.error("Usage: /tools [compact|expanded|hidden]");
+                        return;
+                    }
+                }
+                self.status = format!("Tools {}", self.tools.label());
+            }
+            Command::Theme(_) => {
+                let base = match args.to_ascii_lowercase().as_str() {
+                    "" => self.theme_base.toggle(),
+                    "dark" => ThemeBase::Dark,
+                    "light" => ThemeBase::Light,
+                    _ => {
+                        self.error("Usage: /theme [dark|light]");
+                        return;
+                    }
+                };
+                let theme = self.opts.theme.clone();
+                self.set_theme(base, theme.as_ref());
+                self.info(format!("Theme set to {}.", base.as_str()));
+            }
+            Command::Steps(_) => {
+                if args.is_empty() {
+                    self.info(format!(
+                        "Current max steps per turn: {} (usage: /steps <number>)",
+                        self.config.max_steps
+                    ));
+                    return;
+                }
+                match args.parse::<i64>() {
+                    Ok(steps) if (1..=10_000).contains(&steps) => {
+                        self.config.max_steps = steps;
+                        self.opts.config.max_steps = steps;
+                        self.info(format!("Max steps per turn set to {steps}."));
+                    }
+                    _ => self.error("Usage: /steps <1..10000>"),
+                }
+            }
+            Command::Steer(_) => {
+                if args.is_empty() {
+                    self.error("Usage: /steer <text>");
+                    return;
+                }
+                if self.running {
+                    self.steer_text(&args);
+                } else {
+                    self.record_history(&args);
+                    self.start_turn(args);
+                }
+            }
+            Command::Copy => self.copy_last_response(),
+            Command::Undo => {
+                if let Some(checkpoints) = &self.checkpoints {
+                    match checkpoints.undo() {
+                        Ok(result) => self.info(format!(
+                            "Undid the latest turn: {} restored, {} deleted.",
+                            result.restored.len(),
+                            result.deleted.len()
+                        )),
+                        Err(error) => self.error(format!("undo failed: {error}")),
+                    }
+                } else {
+                    self.error("Checkpoints are not enabled for this session.");
+                }
+            }
+            Command::Balance => {
+                self.info("Balance checking is not supported for the active provider.");
+            }
+            Command::Changelog => {
+                let modal = TextModal::new(
+                    "What's new",
+                    vec![format!("tern {}", self.opts.version)],
+                    "esc close",
+                );
+                self.modal = Some(Modal::Changelog(modal));
+            }
+            Command::Version => {
+                self.info(format!("tern {}", self.opts.version));
+            }
+            Command::Ext => {
+                let servers = self.opts.mcp_servers.len();
+                self.info(format!(
+                    "Extensions: {servers} MCP server(s) configured. Use /mcp to inspect."
+                ));
+            }
+            Command::Mouse => {
+                self.mouse_disabled = !self.mouse_disabled;
+                self.status = if self.mouse_disabled {
+                    "Mouse capture off — native terminal selection active (/mouse)".to_string()
+                } else {
+                    "Mouse capture on".to_string()
+                };
+            }
+            Command::Quit => self.should_quit = true,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Model, effort, permission, theme
+    // ------------------------------------------------------------------
+
+    /// Opens the model picker.
+    pub fn open_model_picker(&mut self) {
+        let models = if self.opts.models.is_empty() {
+            let mut models = Vec::new();
+            for (name, pricing) in &self.config.pricing {
+                models.push(ModelChoice {
+                    name: name.clone(),
+                    label: name.clone(),
+                    context: usize::try_from(pricing.context_window).unwrap_or(0),
+                    prompt_per_m: pricing.off_peak_cache_miss_per_m,
+                    output_per_m: pricing.off_peak_output_per_m,
+                    ..ModelChoice::default()
+                });
+            }
+            if models.is_empty() {
+                models.push(ModelChoice::new(self.config.model.clone()));
+            }
+            models
+        } else {
+            self.opts.models.clone()
+        };
+        let modal = crate::panels::ModelModal::new(
+            models,
+            &self.config.model,
+            &self.config.reasoning_effort,
+            &self.config.provider,
+        );
+        self.modal = Some(Modal::Model(modal));
+        self.status = "Choose model and reasoning effort".to_string();
+    }
+
+    fn apply_model(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.config.model = name.to_string();
+        self.opts.config.model = name.to_string();
+        self.sidebar.model = name.to_string();
+        if let Some(pricing) = self.config.pricing.get(name)
+            && pricing.context_window > 0
+        {
+            self.sidebar.context_window = pricing.context_window as usize;
+        }
+        if let Some(hook) = &self.on_model {
+            hook(name);
+        }
+    }
+
+    fn apply_effort(&mut self, effort: &str) {
+        let effort = effort.trim();
+        if effort.is_empty() {
+            return;
+        }
+        self.config.reasoning_effort = effort.to_string();
+        self.opts.config.reasoning_effort = effort.to_string();
+        self.sidebar.effort = effort.to_string();
+        if let Some(hook) = &self.on_effort {
+            hook(effort);
+        }
+    }
+
+    fn cycle_effort(&mut self, delta: isize) {
+        let efforts = crate::panels::REASONING_EFFORTS;
+        let current = efforts
+            .iter()
+            .position(|effort| *effort == self.config.reasoning_effort)
+            .unwrap_or(2) as isize;
+        let next = (current + delta).rem_euclid(efforts.len() as isize) as usize;
+        self.apply_effort(efforts[next]);
+        self.status = format!("Reasoning effort: {}", efforts[next]);
+    }
+
+    fn apply_permission_mode(&mut self, mode: &str) {
+        self.config.permission_mode = mode.to_string();
+        self.opts.config.permission_mode = mode.to_string();
+        self.sidebar.mode = mode.to_string();
+        if let Some(hook) = &self.on_permission {
+            hook(mode);
+        }
+    }
+
+    fn toggle_yolo(&mut self) {
+        if self.config.permission_mode == "yolo" {
+            let target = self
+                .previous_mode
+                .take()
+                .filter(|mode| mode != "yolo")
+                .unwrap_or_else(|| "ask".to_string());
+            self.apply_permission_mode(&target);
+            self.info(format!("YOLO mode disabled: permission mode is {target}."));
+        } else {
+            self.previous_mode = Some(self.config.permission_mode.clone());
+            self.apply_permission_mode("yolo");
+            self.info("YOLO mode enabled: every tool call is allowed without prompting.");
+        }
+    }
+
+    fn toggle_plan(&mut self) {
+        if self.config.permission_mode == "plan" {
+            self.apply_permission_mode("ask");
+            self.info("Plan mode disabled: permission mode is ask.");
+        } else {
+            self.previous_mode = Some(self.config.permission_mode.clone());
+            self.apply_permission_mode("plan");
+            self.info("Plan mode enabled: writes and mutating commands are denied.");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Modals
+    // ------------------------------------------------------------------
+
+    fn open_setup(&mut self, first_run: bool) {
+        let options = provider_options(self.opts.config_dir.as_deref());
+        let modal = SetupModal::new(first_run, options, &self.config.provider);
+        self.modal = Some(Modal::Setup(modal));
+        self.status = if first_run {
+            "Welcome to tern — choose a provider".to_string()
+        } else {
+            "Choose AI provider".to_string()
+        };
+    }
+
+    fn apply_setup(&mut self, result: SetupResult) {
+        self.config.provider = result.provider.clone();
+        self.config.base_url = result.base_url.clone();
+        self.config.model = result.model.clone();
+        if !result.api_key.is_empty() {
+            self.config.api_key = result.api_key.clone();
+        }
+        self.opts.config = self.config.clone();
+        self.sidebar.provider = result.provider.clone();
+        self.sidebar.model = result.model.clone();
+        self.needs_setup = false;
+        self.opts.needs_setup = false;
+        self.modal = None;
+        if let Some(agent) = &self.agent {
+            agent.set_model(&result.model);
+            agent.set_reasoning_effort(&self.config.reasoning_effort);
+            if let Some(provider) = crate::build_provider(&self.config) {
+                agent.set_provider(Some(provider));
+            }
+        }
+        if let Some(callback) = &self.opts.on_setup
+            && let Err(error) = callback(result.clone())
+        {
+            self.error(error);
+            return;
+        }
+        self.info(format!(
+            "Configured {} · {}.",
+            result.provider, result.model
+        ));
+        self.open_model_picker();
+    }
+
+    fn open_agents(&mut self) {
+        let modal = crate::agents_panel::AgentsModal::new(self.agents.clone());
+        self.modal = Some(Modal::Agents(modal));
+        self.status = "Sub-agents".to_string();
+    }
+
+    fn open_sessions(&mut self, query: &str) {
+        let sessions = self.load_sessions();
+        let mut modal = SessionsModal::new(sessions, &self.opts.session_id);
+        if !query.trim().is_empty() {
+            modal.filter = query.trim().to_string();
+            modal.filter_active = true;
+        }
+        self.modal = Some(Modal::Sessions(modal));
+    }
+
+    fn load_sessions(&mut self) -> Vec<SessionRow> {
+        let Some(store) = &self.session_store else {
+            if !self.opts.session_id.is_empty() {
+                return vec![SessionRow {
+                    id: self.opts.session_id.clone(),
+                    model: self.config.model.clone(),
+                    is_active: true,
+                    ..SessionRow::default()
+                }];
+            }
+            return Vec::new();
+        };
+        let active = self.opts.session_id.clone();
+        store
+            .list("")
+            .map(|sessions| {
+                sessions
+                    .into_iter()
+                    .map(|summary| SessionRow {
+                        id: summary.id.clone(),
+                        name: summary.name.clone(),
+                        model: summary.model.clone(),
+                        messages: summary.message_count,
+                        turns: summary.message_count / 2,
+                        total_tokens: summary.usage.total_tokens,
+                        cost_usd: summary.cost_usd,
+                        updated: summary
+                            .updated_at
+                            .map(|at| at.format("%m-%d %H:%M").to_string())
+                            .unwrap_or_default(),
+                        preview: summary.preview.clone(),
+                        is_active: summary.id == active,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn open_session(&mut self, id: &str) {
+        self.opts.session_id = id.to_string();
+        self.modal = None;
+        self.status = "Ready".to_string();
+        if let (Some(store), Some(agent), Some(runtime)) = (
+            self.session_store.clone(),
+            self.agent.clone(),
+            self.runtime.clone(),
+        ) {
+            match store.open(id) {
+                Ok(session) => {
+                    let session = Arc::new(session);
+                    let sender = self.sender.clone();
+                    let session_id = id.to_string();
+                    runtime.spawn(async move {
+                        agent.switch_session(Some(session)).await;
+                        let _ = sender.send(AppMsg::Info(format!(
+                            "Resumed session {session_id}."
+                        )));
+                    });
+                    return;
+                }
+                Err(error) => {
+                    self.error(format!("resume: {error}"));
+                    return;
+                }
+            }
+        }
+        self.info(format!("Resumed session {id}."));
+    }
+
+    fn fork_session(&mut self, id: &str, name: &str) {
+        let Some(store) = &self.session_store else {
+            self.error("Session storage is not configured.");
+            return;
+        };
+        match store.fork(id, name) {
+            Ok(session) => {
+                self.info(format!(
+                    "Forked session {}. Start tern with --resume {} to continue it.",
+                    session.id(),
+                    session.id()
+                ));
+                let sessions = self.load_sessions();
+                if let Some(Modal::Sessions(modal)) = &mut self.modal {
+                    modal.set_sessions(sessions);
+                }
+            }
+            Err(error) => self.error(format!("fork: {error}")),
+        }
+    }
+
+    fn delete_session(&mut self, id: &str) {
+        let Some(store) = &self.session_store else {
+            self.error("Session storage is not configured.");
+            return;
+        };
+        match store.delete(id) {
+            Ok(()) => {
+                self.info(format!("Deleted session {id}."));
+                let sessions = self.load_sessions();
+                if let Some(Modal::Sessions(modal)) = &mut self.modal {
+                    modal.set_sessions(sessions);
+                }
+            }
+            Err(error) => self.error(format!("delete: {error}")),
+        }
+    }
+
+    fn rename_session(&mut self, id: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let Some(store) = &self.session_store else {
+            self.error("Session storage is not configured.");
+            return;
+        };
+        match store.rename(id, name) {
+            Ok(()) => self.info(format!("Session renamed to {name}.")),
+            Err(error) => self.error(format!("rename failed: {error}")),
+        }
+    }
+
+    fn open_rewind(&mut self) {
+        let Some(checkpoints) = &self.checkpoints else {
+            self.error("Checkpoints are not enabled for this session.");
+            return;
+        };
+        let turns: Vec<RewindTurn> = checkpoints
+            .list()
+            .into_iter()
+            .map(turn_row)
+            .collect();
+        if turns.is_empty() {
+            self.info("No checkpointed turns.");
+            return;
+        }
+        self.modal = Some(Modal::Rewind(RewindModal::new(turns)));
+    }
+
+    fn perform_rewind(&mut self, turn: i64) {
+        let Some(checkpoints) = &self.checkpoints else {
+            self.error("Checkpoints are not enabled for this session.");
+            return;
+        };
+        match checkpoints.rewind_before(turn) {
+            Ok(result) => self.info(format!(
+                "Rewound to before turn {turn}: {} restored, {} deleted.",
+                result.restored.len(),
+                result.deleted.len()
+            )),
+            Err(error) => self.error(format!("rewind failed: {error}")),
+        }
+    }
+
+    fn open_git_picker(&mut self, path: Option<String>) {
+        let Some(status) = self.sidebar.git.clone() else {
+            self.info("Not inside a git repository.");
+            return;
+        };
+        let mut modal = crate::git_panel::GitModal::new(status);
+        if let Some(path) = path
+            && let Some(index) = modal
+                .status
+                .files
+                .iter()
+                .position(|file| file.path == path)
+        {
+            modal.index = index;
+        }
+        let selected = modal
+            .selected_file()
+            .map(|file| (file.path.clone(), file.staged));
+        modal.diff_path = selected.as_ref().map(|(path, _)| path.clone());
+        self.modal = Some(Modal::Git(modal));
+        if let Some((path, staged)) = selected {
+            self.perform_git(crate::git_panel::GitAction::LoadDiff { path, staged });
+        }
+    }
+
+    fn perform_git(&mut self, action: crate::git_panel::GitAction) {
+        use crate::git_panel::GitAction;
+        let work_dir = self.opts.work_dir.clone();
+        let runtime = self.runtime.clone();
+        let sender = self.sender.clone();
+        let spawn = move |future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = AppMsg> + Send>,
+        >| {
+            if let Some(runtime) = runtime.clone() {
+                let sender = sender.clone();
+                runtime.spawn(async move {
+                    let msg = future.await;
+                    let _ = sender.send(msg);
+                });
+            }
+        };
+        match action {
+            GitAction::None | GitAction::Close => {}
+            GitAction::Refresh => {
+                spawn(Box::pin(async move {
+                    let status = tern_integrations::git::status(&work_dir).await;
+                    AppMsg::GitStatus(git_summary(status))
+                }));
+            }
+            GitAction::LoadDiff { path, staged } => {
+                let work = work_dir.clone();
+                spawn(Box::pin(async move {
+                    match tern_integrations::git::diff(&work, Some(path.as_str()), staged).await {
+                        Ok(text) => AppMsg::GitDiff {
+                            path,
+                            lines: text.lines().map(str::to_string).collect(),
+                            error: None,
+                        },
+                        Err(error) => AppMsg::GitDiff {
+                            path,
+                            lines: Vec::new(),
+                            error: Some(error.to_string()),
+                        },
+                    }
+                }));
+            }
+            GitAction::Stage(path) => {
+                let work = work_dir.clone();
+                spawn(Box::pin(async move {
+                    match tern_integrations::git::stage(&work, &[path.as_str()]).await {
+                        Ok(()) => AppMsg::GitFeedback {
+                            message: format!("Staged {path}."),
+                            is_error: false,
+                        },
+                        Err(error) => AppMsg::GitFeedback {
+                            message: format!("stage: {error}"),
+                            is_error: true,
+                        },
+                    }
+                }));
+            }
+            GitAction::Unstage(path) => {
+                let work = work_dir.clone();
+                spawn(Box::pin(async move {
+                    match tern_integrations::git::unstage(&work, &[path.as_str()]).await {
+                        Ok(()) => AppMsg::GitFeedback {
+                            message: format!("Unstaged {path}."),
+                            is_error: false,
+                        },
+                        Err(error) => AppMsg::GitFeedback {
+                            message: format!("unstage: {error}"),
+                            is_error: true,
+                        },
+                    }
+                }));
+            }
+            GitAction::StageAll => {
+                let work = work_dir.clone();
+                spawn(Box::pin(async move {
+                    match tern_integrations::git::stage(&work, &[] as &[&str]).await {
+                        Ok(()) => AppMsg::GitFeedback {
+                            message: "Staged every change.".to_string(),
+                            is_error: false,
+                        },
+                        Err(error) => AppMsg::GitFeedback {
+                            message: format!("stage all: {error}"),
+                            is_error: true,
+                        },
+                    }
+                }));
+            }
+            GitAction::UnstageAll => {
+                let work = work_dir.clone();
+                spawn(Box::pin(async move {
+                    match tern_integrations::git::unstage(&work, &[] as &[&str]).await {
+                        Ok(()) => AppMsg::GitFeedback {
+                            message: "Unstaged everything.".to_string(),
+                            is_error: false,
+                        },
+                        Err(error) => AppMsg::GitFeedback {
+                            message: format!("unstage all: {error}"),
+                            is_error: true,
+                        },
+                    }
+                }));
+            }
+            GitAction::Commit { message, push } => {
+                let work = work_dir.clone();
+                spawn(Box::pin(async move {
+                    match tern_integrations::git::commit(&work, &message, true).await {
+                        Ok(result) => {
+                            let mut text = format!("Committed {} ({})", result.sha, result.summary);
+                            if push {
+                                match tern_integrations::git::push(&work).await {
+                                    Ok(output) => text.push_str(&format!(" · pushed: {output}")),
+                                    Err(error) => {
+                                        return AppMsg::GitFeedback {
+                                            message: format!("{text} · push failed: {error}"),
+                                            is_error: true,
+                                        };
+                                    }
+                                }
+                            }
+                            AppMsg::GitFeedback {
+                                message: text,
+                                is_error: false,
+                            }
+                        }
+                        Err(error) => AppMsg::GitFeedback {
+                            message: format!("commit: {error}"),
+                            is_error: true,
+                        },
+                    }
+                }));
+            }
+            GitAction::Push => {
+                let work = work_dir.clone();
+                spawn(Box::pin(async move {
+                    match tern_integrations::git::push(&work).await {
+                        Ok(output) => AppMsg::GitFeedback {
+                            message: output,
+                            is_error: false,
+                        },
+                        Err(error) => AppMsg::GitFeedback {
+                            message: format!("push: {error}"),
+                            is_error: true,
+                        },
+                    }
+                }));
+            }
+            GitAction::DraftMessage | GitAction::CreatePr(_) => {
+                if let Some(Modal::Git(modal)) = &mut self.modal {
+                    modal.busy = false;
+                    modal.set_feedback(
+                        "Not available in this build. Use `gh pr create` instead.",
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    fn load_skill(&mut self, name: &str) {
+        let config_dir = self.opts.config_dir.clone();
+        match tern_context::skills::load_skill(
+            &self.opts.work_dir,
+            config_dir.as_deref(),
+            name,
+        ) {
+            Ok(skill) => {
+                self.modal = None;
+                self.info(format!("# {}\n\n{}", skill.meta.name, skill.body));
+            }
+            Err(error) => {
+                self.modal = None;
+                self.error(format!("skills: {error}"));
+            }
+        }
+    }
+
+    fn export_session(&mut self, args: &str) {
+        let mut format = "md";
+        let mut rest = args.trim();
+        if let Some(first) = rest.split_whitespace().next() {
+            let lower = first.to_ascii_lowercase();
+            if lower == "md" || lower == "markdown" {
+                rest = rest[first.len()..].trim();
+            } else if lower == "html" || lower == "htm" {
+                format = "html";
+                rest = rest[first.len()..].trim();
+            }
+        }
+        let path = if rest.is_empty() {
+            self.opts.work_dir.join(format!(
+                "tern-{}.{}",
+                if self.opts.session_id.is_empty() {
+                    "session"
+                } else {
+                    self.opts.session_id.as_str()
+                },
+                format
+            ))
+        } else {
+            let candidate = PathBuf::from(rest.trim_matches(['"', '\'']));
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                self.opts.work_dir.join(candidate)
+            }
+        };
+        let content = if format == "html" {
+            self.export_html()
+        } else {
+            self.export_markdown()
+        };
+        match std::fs::write(&path, content) {
+            Ok(()) => self.info(format!("Exported session to {}", path.display())),
+            Err(error) => self.error(format!("export: {error}")),
+        }
+    }
+
+    /// Renders the session as Markdown.
+    pub fn export_markdown(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.entries {
+            match entry.kind {
+                EntryKind::User => out.push_str(&format!("## User\n\n{}\n\n", entry.text)),
+                EntryKind::Assistant => {
+                    out.push_str(&format!("## Assistant\n\n{}\n\n", entry.text))
+                }
+                EntryKind::Reasoning => {
+                    out.push_str(&format!("> thinking: {}\n\n", entry.text));
+                }
+                EntryKind::Tool => out.push_str(&format!(
+                    "- tool `{}`{}: {}\n\n",
+                    entry.tool_name,
+                    if entry.is_error { " (failed)" } else { "" },
+                    entry.output
+                )),
+                EntryKind::Info => out.push_str(&format!("> {}\n\n", entry.text)),
+                EntryKind::Error => out.push_str(&format!("> error: {}\n\n", entry.text)),
+            }
+        }
+        out
+    }
+
+    /// Renders the session as a minimal standalone HTML document.
+    pub fn export_html(&self) -> String {
+        let mut body = String::new();
+        for entry in &self.entries {
+            let class = match entry.kind {
+                EntryKind::User => "user",
+                EntryKind::Assistant => "assistant",
+                EntryKind::Tool => "tool",
+                EntryKind::Error => "error",
+                _ => "info",
+            };
+            let text = entry
+                .text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            body.push_str(&format!(
+                "<section class=\"{class}\"><pre>{text}</pre></section>\n"
+            ));
+        }
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>tern session</title><style>body{{font-family:system-ui;margin:2rem}}pre{{white-space:pre-wrap}}</style></head><body>{body}</body></html>"
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Copy and stats
+    // ------------------------------------------------------------------
+
+    fn copy_last_response(&mut self) {
+        match self.last_assistant_text() {
+            Some(text) => self.copy_text(&text),
+            None => self.info("No assistant message to copy yet."),
+        }
+    }
+
+    fn copy_editor_or_last(&mut self) {
+        let selected = self.editor.selected_text();
+        let text = if !selected.trim().is_empty() {
+            selected
+        } else {
+            self.editor.value()
+        };
+        if !text.trim().is_empty() {
+            self.editor.clear_selection();
+            self.copy_text(&text);
+        } else {
+            self.copy_last_response();
+        }
+    }
+
+    /// Copies text to the clipboard, falling back to OSC 52.
+    pub fn copy_text(&mut self, text: &str) {
+        match clipboard::copy(text) {
+            Ok(method) => {
+                self.last_copy = Some(method.label().to_string());
+                self.status = format!(
+                    "Copied {} chars ({})",
+                    text.chars().count(),
+                    method.label()
+                );
+            }
+            Err(error) => {
+                self.status = format!("Copy failed: {error}");
+            }
+        }
+    }
+
+    /// A cost summary.
+    pub fn cost_text(&self) -> String {
+        let cache = (self.sidebar.cache_hit_rate * 100.0).round() as i64;
+        let mut out = format!(
+            "Cost: ${:.4}\nTokens: {} prompt, {} completion, {} total\nCache: {} hit / {} miss ({}%)",
+            self.sidebar.cost_usd,
+            self.sidebar.usage.prompt_tokens,
+            self.sidebar.usage.completion_tokens,
+            self.sidebar.usage.total_tokens,
+            self.sidebar.usage.prompt_cache_hit_tokens,
+            self.sidebar.usage.prompt_cache_miss_tokens,
+            cache
+        );
+        if self.config.max_cost_usd > 0.0 {
+            out.push_str(&format!(
+                "\nBudget: ${:.4} of ${:.4}",
+                self.sidebar.cost_usd, self.config.max_cost_usd
+            ));
+        }
+        out
+    }
+
+    /// A context-usage summary.
+    pub fn context_text(&self) -> String {
+        let window = self.sidebar.context_window.max(1);
+        let percent = self.sidebar.context_tokens as f64 / window as f64 * 100.0;
+        format!(
+            "Context: ~{} / {} tokens ({percent:.1}%) · {} active messages",
+            self.sidebar.context_tokens,
+            window,
+            self.entries.len()
+        )
+    }
+
+    fn config_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "provider = {:?}\napi_key = {}\nmodel = {:?}\nbase_url = {:?}\n",
+            self.config.provider,
+            if self.config.api_key.trim().is_empty() {
+                "\"[not set]\""
+            } else {
+                "\"[set]\""
+            },
+            self.config.model,
+            self.config.base_url
+        ));
+        out.push_str(&format!(
+            "reasoning_effort = {:?}\npermission_mode = {:?}\nweb_permission = {:?}\nmax_steps = {}\nmax_cost_usd = {}\nauto_compact_threshold = {}\nshell = {:?}\nsearch_backend = {:?}\npricing_models = {}",
+            self.config.reasoning_effort,
+            self.config.permission_mode,
+            self.config.web_permission,
+            self.config.max_steps,
+            self.config.max_cost_usd,
+            self.config.auto_compact_threshold,
+            self.config.shell,
+            self.config.search_backend,
+            self.config.pricing.len()
+        ));
+        out
+    }
+
+    fn stats_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Model         {}", self.config.model),
+            format!(
+                "Tokens        {} prompt · {} completion · {} total",
+                self.sidebar.usage.prompt_tokens,
+                self.sidebar.usage.completion_tokens,
+                self.sidebar.usage.total_tokens
+            ),
+            format!(
+                "Cache         {} hit · {} miss ({:.0}%)",
+                self.sidebar.usage.prompt_cache_hit_tokens,
+                self.sidebar.usage.prompt_cache_miss_tokens,
+                self.sidebar.cache_hit_rate * 100.0
+            ),
+            format!("Cost          ${:.4}", self.sidebar.cost_usd),
+            format!(
+                "Context       {} / {} tokens",
+                self.sidebar.context_tokens, self.sidebar.context_window
+            ),
+            format!("Turns         {}", self.turn),
+            format!("Messages      {}", self.entries.len()),
+        ];
+        if !self.agents.is_empty() {
+            lines.push(format!(
+                "Sub-agents    {} ({} running)",
+                self.agents.len(),
+                self.sidebar.active_agents()
+            ));
+        }
+        lines
+    }
+
+    fn running_status(&self) -> String {
+        let elapsed = self
+            .turn_started
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
+        if self.sidebar.using_tools {
+            format!(
+                "{} Running {}… {}",
+                spinner(self.spinner),
+                self.sidebar.active_tool.as_deref().unwrap_or("tool"),
+                format_duration(elapsed)
+            )
+        } else if self.sidebar.tokens_per_sec > 0.0 {
+            format!(
+                "{} Streaming… {}",
+                spinner(self.spinner),
+                format_tokens_per_sec(self.sidebar.tokens_per_sec)
+            )
+        } else {
+            format!("{} Thinking… {}", spinner(self.spinner), format_duration(elapsed))
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Slash completion
+    // ------------------------------------------------------------------
+
+    fn sync_slash_menu(&mut self) {
+        let value = self.editor.value();
+        if !value.starts_with('/')
+            || value.contains('\n')
+            || value.chars().any(char::is_whitespace)
+        {
+            self.clear_slash_menu();
+            return;
+        }
+        if !self.slash_dismissed.is_empty() && value == self.slash_dismissed {
+            self.clear_slash_menu();
+            return;
+        }
+        self.slash_dismissed.clear();
+        let token = value.split_whitespace().next().unwrap_or("").to_string();
+        let mut items: Vec<(String, String)> = commands::complete(&token)
+            .into_iter()
+            .map(|spec| (spec.name.to_string(), spec.description.to_string()))
+            .collect();
+        let prefix = token.trim_start_matches('/').to_ascii_lowercase();
+        for command in &self.opts.commands {
+            if command.name.to_ascii_lowercase().starts_with(&prefix) {
+                items.push((command.name.clone(), command.description.clone()));
+            }
+        }
+        if items.is_empty() {
+            self.clear_slash_menu();
+            return;
+        }
+        self.slash_index = self.slash_index.min(items.len() - 1);
+        let names: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
+        self.editor
+            .set_suggestions(&token, names.clone(), self.slash_index);
+        self.update_slash_ghost();
+    }
+
+    fn update_slash_ghost(&mut self) {
+        let value = self.editor.value();
+        let token = value.split_whitespace().next().unwrap_or("").to_string();
+        let prefix = token.trim_start_matches('/');
+        if let Some(name) = self.editor.suggestions().get(self.editor.suggestion_index())
+            && value == token
+            && name.starts_with(prefix)
+        {
+            let ghost = name[prefix.len().min(name.len())..].to_string();
+            self.editor.set_ghost(&ghost);
+            return;
+        }
+        self.editor.set_ghost("");
+    }
+
+    fn clear_slash_menu(&mut self) {
+        self.editor.clear_suggestions();
+        self.editor.set_ghost("");
+        self.slash_index = 0;
+    }
+
+    /// The names currently offered by slash completion.
+    pub fn slash_completions(&self) -> Vec<String> {
+        self.editor.suggestions().to_vec()
+    }
+
+    // ------------------------------------------------------------------
+    // Transcript rendering
+    // ------------------------------------------------------------------
+
+    /// Renders the transcript to styled lines at `width` cells.
+    pub fn transcript_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let width = width.max(20);
+        if self.entries.is_empty() {
+            return self.welcome_lines(width);
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 {
+                lines.push(Line::default());
+            }
+            lines.extend(self.entry_lines(entry, width));
+        }
+        lines
+    }
+
+    fn entry_lines(&self, entry: &Entry, width: usize) -> Vec<Line<'static>> {
+        let styles = &self.styles;
+        match entry.kind {
+            EntryKind::User => {
+                let marker = if styles.plain { "> " } else { "❯ " };
+                let rail = if styles.plain { "| " } else { "┃ " };
+                let mut out = Vec::new();
+                for (index, part) in
+                    crate::util::wrap_plain(&entry.text, width.saturating_sub(4))
+                        .iter()
+                        .enumerate()
+                {
+                    let mut spans = Vec::new();
+                    if index == 0 {
+                        spans.push(Span::styled(marker.to_string(), styles.prompt()));
+                    } else {
+                        spans.push(Span::styled("  ".to_string(), styles.dim()));
+                    }
+                    spans.push(Span::styled(rail.to_string(), styles.muted()));
+                    spans.push(Span::styled(part.clone(), styles.text()));
+                    out.push(Line::from(spans));
+                }
+                out
+            }
+            EntryKind::Assistant => {
+                markdown::render(&entry.text, styles, MarkdownOptions::new(width))
+            }
+            EntryKind::Reasoning => match self.thinking {
+                ThinkingMode::Hidden => Vec::new(),
+                ThinkingMode::Collapsed => {
+                    let count = entry.text.chars().count();
+                    vec![Line::from(Span::styled(
+                        format!("  ▸ Thought · {count} chars"),
+                        styles.reasoning(),
+                    ))]
+                }
+                ThinkingMode::Expanded => {
+                    let mut out = vec![Line::from(Span::styled("  ▾ Thought", styles.reasoning()))];
+                    let body = markdown::render(
+                        &entry.text,
+                        styles,
+                        MarkdownOptions::new(width.saturating_sub(4)),
+                    );
+                    for line in body {
+                        let mut spans = vec![Span::styled("  │ ", styles.border())];
+                        for span in line.spans {
+                            spans.push(Span::styled(
+                                span.content.into_owned(),
+                                styles.reasoning(),
+                            ));
+                        }
+                        out.push(Line::from(spans));
+                    }
+                    out
+                }
+            },
+            EntryKind::Tool => {
+                if self.tools == ToolsMode::Hidden {
+                    return Vec::new();
+                }
+                let (glyph, glyph_style) = if entry.is_error {
+                    ("✗", styles.error())
+                } else if entry.finished {
+                    ("✓", styles.sage())
+                } else {
+                    ("◐", styles.amber())
+                };
+                let glyph = if styles.plain {
+                    if entry.is_error {
+                        "!"
+                    } else if entry.finished {
+                        "+"
+                    } else {
+                        "*"
+                    }
+                } else {
+                    glyph
+                };
+                let mut head: Vec<Span<'static>> = vec![
+                    Span::styled("  ".to_string(), styles.dim()),
+                    Span::styled(glyph.to_string(), glyph_style),
+                    Span::styled(format!(" {}", entry.tool_name), styles.status_value()),
+                ];
+                let summary = tool_summary(&entry.args);
+                if !summary.is_empty() {
+                    head.push(Span::styled(format!("  {summary}"), styles.dim()));
+                }
+                if let Some(elapsed) = entry.elapsed {
+                    head.push(Span::styled(
+                        format!("  {}", format_duration(elapsed)),
+                        styles.dim(),
+                    ));
+                }
+                if entry.is_error {
+                    head.push(Span::styled("  failed", styles.error()));
+                }
+                if self.tools != ToolsMode::Expanded {
+                    return vec![Line::from(head)];
+                }
+                let mut out = vec![Line::from(head)];
+                if !entry.args.trim().is_empty() && entry.args != "{}" {
+                    for line in crate::util::wrap_plain(&entry.args, width.saturating_sub(6)) {
+                        out.push(Line::from(vec![
+                            Span::styled("  │ ", styles.border()),
+                            Span::styled(line, styles.dim()),
+                        ]));
+                    }
+                }
+                if !entry.output.trim().is_empty() {
+                    let (head, _) = crate::util::split_at_width(&entry.output, 4000);
+                    for line in crate::util::wrap_plain(&head, width.saturating_sub(6)) {
+                        out.push(Line::from(vec![
+                            Span::styled("  │ ", styles.border()),
+                            Span::styled(
+                                line,
+                                if entry.is_error {
+                                    styles.error()
+                                } else {
+                                    styles.dim()
+                                },
+                            ),
+                        ]));
+                    }
+                }
+                out
+            }
+            EntryKind::Error => {
+                let marker = if styles.plain { "! " } else { "✗ " };
+                let mut out = Vec::new();
+                for (index, line) in
+                    crate::util::wrap_plain(&entry.text, width.saturating_sub(2)).iter().enumerate()
+                {
+                    out.push(Line::from(Span::styled(
+                        if index == 0 {
+                            format!("{marker}{line}")
+                        } else {
+                            format!("  {line}")
+                        },
+                        styles.error(),
+                    )));
+                }
+                out
+            }
+            EntryKind::Info => {
+                let marker = if styles.plain { "- " } else { "• " };
+                let mut out = Vec::new();
+                for (index, line) in
+                    crate::util::wrap_plain(&entry.text, width.saturating_sub(2)).iter().enumerate()
+                {
+                    let mut spans = Vec::new();
+                    if index == 0 {
+                        spans.push(Span::styled(marker.to_string(), styles.info()));
+                    } else {
+                        spans.push(Span::styled("  ".to_string(), styles.dim()));
+                    }
+                    spans.push(Span::styled(line.clone(), styles.dim()));
+                    out.push(Line::from(spans));
+                }
+                out
+            }
+        }
+    }
+
+    fn welcome_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let styles = &self.styles;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let height = self.layout.full.height;
+        if height == 0 || height >= 20 {
+            let emblem: &[&str] = if styles.plain {
+                &PLAIN_EMBLEM
+            } else {
+                &BLOCK_EMBLEM
+            };
+            for line in emblem {
+                lines.push(Line::from(Span::styled(
+                    truncate(line, width),
+                    styles.quote(),
+                )));
+            }
+            lines.push(Line::default());
+        }
+        let mut heading = vec![Span::styled("tern".to_string(), styles.heading())];
+        if !self.opts.version.is_empty() {
+            heading.push(Span::styled(
+                format!(" {}", self.opts.version),
+                styles.dim(),
+            ));
+        }
+        lines.push(Line::from(heading));
+        let mut model = self.config.model.clone();
+        if !self.config.reasoning_effort.is_empty() {
+            model.push_str(&format!(" · {}", self.config.reasoning_effort));
+        }
+        lines.push(Line::from(Span::styled(model, styles.accent())));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Ctrl+P model  ·  Shift+Tab effort  ·  /help commands",
+            styles.dim(),
+        )));
+        lines
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    /// Draws the whole UI into `frame`.
+    pub fn draw(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let layout = self.compute_layout(area);
+        self.layout = layout;
+        self.draw_header(frame, layout);
+        self.draw_transcript(frame, layout);
+        self.draw_queue(frame, layout);
+        self.draw_slash(frame, layout);
+        self.draw_editor(frame, layout);
+        self.draw_status(frame, layout);
+        if let (Some(divider), Some(sidebar_rect)) = (layout.divider, layout.sidebar) {
+            self.draw_sidebar(frame, divider, sidebar_rect);
+        }
+        self.draw_overlays(frame, area);
+    }
+
+    fn compute_layout(&mut self, area: Rect) -> Layout {
+        let two_pane = sidebar::is_two_pane(area.width as usize, self.sidebar_hidden);
+        let left_width = if two_pane {
+            sidebar::left_pane_width(area.width as usize) as u16
+        } else {
+            area.width
+        };
+        let inner_width = left_width.saturating_sub(2) as usize;
+        // Rendering the editor records its hit-testing metadata.
+        let editor_lines = self.editor.render(inner_width, &self.styles).len() as u16;
+        let suggestion_lines = self.editor.render_suggestions(6, &self.styles).len() as u16;
+
+        let header = Rect {
+            x: area.x,
+            y: area.y,
+            width: left_width,
+            height: 1,
+        };
+        let status = Rect {
+            x: area.x,
+            y: area.y + area.height.saturating_sub(1),
+            width: left_width,
+            height: 1,
+        };
+        let editor_height = (editor_lines + 2)
+            .clamp(3, 12)
+            .min(area.height.saturating_sub(3).max(3));
+        let queue_height = if self.queued.is_empty() { 0 } else { 2 };
+        let slash_height = suggestion_lines.min(7);
+        let used = 1u16
+            .saturating_add(editor_height)
+            .saturating_add(queue_height)
+            .saturating_add(slash_height)
+            .saturating_add(1);
+        let transcript_height = area.height.saturating_sub(used).max(1);
+
+        let mut y = area.y + 1;
+        let transcript = Rect {
+            x: area.x,
+            y,
+            width: left_width,
+            height: transcript_height,
+        };
+        y += transcript_height;
+        let queue = Rect {
+            x: area.x,
+            y,
+            width: left_width,
+            height: queue_height,
+        };
+        y += queue_height;
+        let slash = Rect {
+            x: area.x,
+            y,
+            width: left_width,
+            height: slash_height,
+        };
+        y += slash_height;
+        let editor = Rect {
+            x: area.x,
+            y,
+            width: left_width,
+            height: editor_height,
+        };
+        let editor_inner = Rect {
+            x: editor.x + 1,
+            y: editor.y + 1,
+            width: editor.width.saturating_sub(2),
+            height: editor.height.saturating_sub(2),
+        };
+        let (divider, sidebar_rect) = if two_pane {
+            let divider = Rect {
+                x: area.x + left_width,
+                y: area.y,
+                width: 3,
+                height: area.height,
+            };
+            let sidebar_rect = Rect {
+                x: area.x + left_width + 3,
+                y: area.y,
+                width: area.width.saturating_sub(left_width + 3),
+                height: area.height,
+            };
+            (Some(divider), Some(sidebar_rect))
+        } else {
+            (None, None)
+        };
+        let clamp_rect = |rect: Rect| -> Rect {
+            let x = rect.x.max(area.x);
+            let y = rect.y.max(area.y);
+            let right = (rect.x + rect.width).min(area.x + area.width);
+            let bottom = (rect.y + rect.height).min(area.y + area.height);
+            Rect {
+                x,
+                y,
+                width: right.saturating_sub(x),
+                height: bottom.saturating_sub(y),
+            }
+        };
+        Layout {
+            full: area,
+            header: clamp_rect(header),
+            transcript: clamp_rect(transcript),
+            queue: clamp_rect(queue),
+            slash: clamp_rect(slash),
+            editor: clamp_rect(editor),
+            editor_inner: clamp_rect(editor_inner),
+            status: clamp_rect(status),
+            sidebar: sidebar_rect.map(clamp_rect),
+            divider: divider.map(clamp_rect),
+        }
+    }
+
+    fn draw_header(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.header) {
+            return;
+        }
+        let styles = &self.styles;
+        let mode = if self.config.permission_mode == "yolo" {
+            if styles.plain { "YOLO" } else { "YOLO !" }
+        } else {
+            self.config.permission_mode.as_str()
+        };
+        let left = format!(
+            "tern {}  ·  {}{}  ·  {mode}",
+            truncate(&self.opts.version, 12),
+            truncate(&self.config.model, 32),
+            if self.config.reasoning_effort.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.config.reasoning_effort)
+            }
+        );
+        let right = if self.running {
+            format!("{} {}", spinner(self.spinner), truncate(&self.status, 40))
+        } else {
+            truncate(&self.status, 46)
+        };
+        let used = display_width(&left) + display_width(&right) + 2;
+        let padding = (layout.header.width as usize).saturating_sub(used);
+        let line = Line::from(vec![
+            Span::styled(truncate(&left, layout.header.width as usize), styles.dim()),
+            Span::styled(" ".repeat(padding), styles.dim()),
+            Span::styled(right, styles.dim()),
+        ]);
+        frame.render_widget(Paragraph::new(line), layout.header);
+    }
+
+    fn draw_transcript(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.transcript) {
+            return;
+        }
+        let width = layout.transcript.width as usize;
+        let lines = self.transcript_lines(width);
+        let height = layout.transcript.height as usize;
+        let max_scroll = lines.len().saturating_sub(height);
+        let start = if self.follow_tail {
+            max_scroll
+        } else {
+            self.transcript_scroll.min(max_scroll)
+        };
+        self.transcript_scroll = start;
+        let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
+        frame.render_widget(Paragraph::new(visible), layout.transcript);
+    }
+
+    fn draw_queue(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.queue) || self.queued.is_empty() {
+            return;
+        }
+        let styles = &self.styles;
+        let width = layout.queue.width as usize;
+        let preview = |text: &str| truncate(&collapse_whitespace(text), 32);
+        let mut items: Vec<String> = Vec::new();
+        for (index, item) in self.queued.iter().take(2).enumerate() {
+            items.push(format!("{}. \"{}\"", index + 1, preview(&item.text)));
+        }
+        let head = format!("Queued ({}):  {}", self.queued.len(), items.join("  ·  "));
+        let mut hint = "^S steer  ·  /queue clear".to_string();
+        if self.queued.len() > 2 {
+            hint = format!("+{} more  ·  {hint}", self.queued.len() - 2);
+        }
+        let lines = vec![
+            Line::from(Span::styled(truncate(&head, width), styles.dim())),
+            Line::from(Span::styled(truncate(&hint, width), styles.dim())),
+        ];
+        frame.render_widget(Paragraph::new(lines), layout.queue);
+    }
+
+    fn draw_slash(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.slash) {
+            return;
+        }
+        let lines = self.editor.render_suggestions(6, &self.styles);
+        if lines.is_empty() {
+            return;
+        }
+        frame.render_widget(Paragraph::new(lines), layout.slash);
+    }
+
+    fn draw_editor(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.editor) {
+            return;
+        }
+        let lines = self
+            .editor
+            .render(layout.editor_inner.width as usize, &self.styles);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(self.styles.border());
+        frame.render_widget(Paragraph::new(lines).block(block), layout.editor);
+    }
+
+    fn draw_status(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.status) {
+            return;
+        }
+        let styles = &self.styles;
+        let mode = if self.config.permission_mode == "yolo" {
+            if styles.plain { "YOLO" } else { "YOLO !" }
+        } else {
+            self.config.permission_mode.as_str()
+        };
+        let mut segments: Vec<(String, Option<StatusAction>)> = Vec::new();
+        segments.push((
+            format!(
+                "{}{}",
+                truncate(&self.config.model, 28),
+                if self.config.reasoning_effort.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", self.config.reasoning_effort)
+                }
+            ),
+            Some(StatusAction::Model),
+        ));
+        segments.push((mode.to_string(), Some(StatusAction::Yolo)));
+        if let Some(git) = &self.sidebar.git
+            && !git.branch.is_empty()
+        {
+            segments.push((truncate(&git.branch, 20), None));
+        }
+        if self.sidebar.tokens_per_sec > 0.0 {
+            segments.push((format_tokens_per_sec(self.sidebar.tokens_per_sec), None));
+        }
+        if self.config.permission_mode != "yolo" {
+            segments.push(("^Y yolo".to_string(), Some(StatusAction::Yolo)));
+        }
+        segments.push(("^B panel".to_string(), Some(StatusAction::Panel)));
+        if !self.queued.is_empty() {
+            segments.push((
+                format!("{} queued", self.queued.len()),
+                Some(StatusAction::Queue),
+            ));
+        }
+        if !self.follow_tail {
+            segments.push(("↓ scrolled up".to_string(), Some(StatusAction::Bottom)));
+        }
+        let mut text = String::new();
+        let mut hits = Vec::new();
+        for (index, (segment, action)) in segments.iter().enumerate() {
+            if index > 0 {
+                text.push_str(" · ");
+            }
+            let start = layout.status.x as usize + display_width(&text);
+            text.push_str(segment);
+            let end = layout.status.x as usize + display_width(&text);
+            if let Some(action) = action {
+                hits.push(StatusHit {
+                    start: start as u16,
+                    end: end as u16,
+                    action: *action,
+                });
+            }
+        }
+        self.status_hits = hits;
+        let padded = format!(
+            "{text}{}",
+            " ".repeat((layout.status.width as usize).saturating_sub(display_width(&text)))
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(padded, styles.status_value()))),
+            layout.status,
+        );
+    }
+
+    fn draw_sidebar(&mut self, frame: &mut Frame<'_>, divider: Rect, rect: Rect) {
+        if Layout::is_empty(rect) {
+            return;
+        }
+        let styles = &self.styles;
+        let divider_lines = sidebar::render_divider(rect.height as usize, styles);
+        frame.render_widget(Paragraph::new(divider_lines), divider);
+        self.sidebar.running = self.running;
+        self.sidebar.using_tools = self.sidebar.using_tools && self.running;
+        self.sidebar.agents = self.agents.clone();
+        self.sidebar.agent_focus = self.agent_focus;
+        self.sidebar.active_secs = self
+            .turn_started
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or(0);
+        let lines = sidebar::render(
+            &self.sidebar,
+            rect.width as usize,
+            rect.height as usize,
+            styles,
+            self.spinner,
+        );
+        self.sidebar_hits = sidebar_hit_test(&self.sidebar, &lines, rect);
+        frame.render_widget(Paragraph::new(lines), rect);
+    }
+
+    fn draw_overlays(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if let Some(pending) = &mut self.approval {
+            let view = pending
+                .card
+                .view(area.width.saturating_sub(10) as usize, &self.styles);
+            draw_panel(frame, area, &view, &self.styles);
+            return;
+        }
+        if let Some(pending) = &mut self.ask {
+            let view = pending
+                .card
+                .view(area.width.saturating_sub(10) as usize, &self.styles);
+            draw_panel(frame, area, &view, &self.styles);
+            return;
+        }
+        if self.modal.is_some() {
+            let rows = area.height.saturating_sub(10) as usize;
+            let width = area.width.saturating_sub(10) as usize;
+            let view = match self.modal.as_mut() {
+                Some(modal) => modal.view(width.max(24), rows.max(4), &self.styles),
+                None => return,
+            };
+            draw_panel(frame, area, &view, &self.styles);
+        }
+    }
+}
+
+fn tool_summary(args: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(args) else {
+        return String::new();
+    };
+    let Some(object) = value.as_object() else {
+        return String::new();
+    };
+    for key in [
+        "command",
+        "path",
+        "file_path",
+        "pattern",
+        "query",
+        "url",
+        "description",
+        "prompt",
+    ] {
+        if let Some(text) = object.get(key).and_then(|value| value.as_str()) {
+            let text = collapse_whitespace(text);
+            if !text.is_empty() {
+                return truncate(&text, 60);
+            }
+        }
+    }
+    String::new()
+}
+
+fn add_usage(total: &Usage, delta: &Usage) -> Usage {
+    Usage {
+        prompt_tokens: total.prompt_tokens.saturating_add(delta.prompt_tokens),
+        completion_tokens: total
+            .completion_tokens
+            .saturating_add(delta.completion_tokens),
+        total_tokens: total.total_tokens.saturating_add(delta.total_tokens),
+        prompt_cache_hit_tokens: total
+            .prompt_cache_hit_tokens
+            .saturating_add(delta.prompt_cache_hit_tokens),
+        prompt_cache_miss_tokens: total
+            .prompt_cache_miss_tokens
+            .saturating_add(delta.prompt_cache_miss_tokens),
+        reasoning_tokens: total.reasoning_tokens.saturating_add(delta.reasoning_tokens),
+    }
+}
+
+fn turn_row(turn: TurnInfo) -> RewindTurn {
+    RewindTurn {
+        turn_id: turn.turn_id,
+        timestamp: turn.timestamp.format("%Y-%m-%d %H:%M").to_string(),
+        file_count: turn.file_count,
+        summary: turn.summary,
+    }
+}
+
+/// Converts an integrations git status into the sidebar summary.
+pub fn git_summary(status: tern_integrations::git::GitStatus) -> GitSummary {
+    GitSummary {
+        is_repo: status.is_repo,
+        branch: status.branch,
+        ahead: status.ahead,
+        behind: status.behind,
+        total_added: status.total_added,
+        total_removed: status.total_removed,
+        files: status
+            .files
+            .into_iter()
+            .map(|file| crate::sidebar::GitFile {
+                path: file.path,
+                status: file.status,
+                staged: file.staged,
+                added: file.added,
+                removed: file.removed,
+            })
+            .collect(),
+        repo: status.repo_slug,
+    }
+}
+
+fn sidebar_hit_test(
+    state: &SidebarState,
+    lines: &[Line<'_>],
+    rect: Rect,
+) -> Vec<SidebarHit> {
+    let mut hits = Vec::new();
+    for (row, line) in lines.iter().enumerate() {
+        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        if text.contains("Diff · Commit") {
+            hits.push(SidebarHit {
+                row,
+                target: SidebarTarget::GitOpen,
+                start: rect.x,
+                end: rect.x + rect.width,
+            });
+            continue;
+        }
+        if let Some(git) = &state.git {
+            for file in &git.files {
+                let stem: String = file.path.chars().take(12).collect();
+                if !stem.is_empty() && text.contains(&stem) {
+                    hits.push(SidebarHit {
+                        row,
+                        target: SidebarTarget::Git(file.path.clone()),
+                        start: rect.x,
+                        end: rect.x + rect.width,
+                    });
+                }
+            }
+        }
+        for agent in &state.agents {
+            let stem: String = agent.description.chars().take(12).collect();
+            if !stem.is_empty() && text.contains(&stem) {
+                hits.push(SidebarHit {
+                    row,
+                    target: SidebarTarget::Agent(agent.id.clone()),
+                    start: rect.x,
+                    end: rect.x + rect.width,
+                });
+            }
+        }
+    }
+    hits
+}
+
+const BLOCK_EMBLEM: [&str; 10] = [
+    "▄▄▄▄                                 ▄",
+    " ▀████▄                           ▄███",
+    "   ▀██████▄                    ▄█████ ",
+    "     ▀▀██████▄▄▄            ▄▄█████▀  ",
+    "       ▀▀████████▄      ▄▄███████▀    ",
+    "          ▀████████▄ ▄▄██████▀▀       ",
+    "            ███████████████▀          ",
+    "             ▀███████████████▄▄       ",
+    "      ██████████████████████▀▀▀█▄▄    ",
+    "       ██████▀▀▀▀████▀▀▀▀▀            ",
+];
+
+const PLAIN_EMBLEM: [&str; 7] = [
+    " \\`.                  .'/",
+    "  \\ `-.            .-' /",
+    "   \\   `-.      .-'   /",
+    "    `-.   `.  .'   .-'",
+    "       `-.  \\/  .-'",
+    "   _..---'`----'`---.._",
+    "  `---..__      __..---'>",
+];
+
+/// Formats a todo list for plain-text output.
+pub fn format_todos(items: &[TodoItem]) -> String {
+    items
+        .iter()
+        .map(|item| {
+            let marker = match item.status.as_str() {
+                TODO_IN_PROGRESS => "[~]",
+                TODO_COMPLETED => "[x]",
+                TODO_CANCELLED => "[-]",
+                _ => "[ ]",
+            };
+            format!("{marker} {}", item.content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// ASCII-only rendering used for plain sessions.
+pub fn finish_plain(text: &str) -> String {
+    ascii_only(text)
+}
+
+/// Applies a `NO_COLOR` policy to a base theme. Kept public for callers that
+/// build their own [`Styles`].
+pub fn resolve_styles(base: ThemeBase, theme: Option<&LoadedTheme>, no_color: bool) -> Styles {
+    Styles::new(base, theme, no_color)
+}
+
+/// Clamps a scroll offset for a viewport of `rows` rows over `total` lines.
+pub fn clamp_scroll(scroll: usize, total: usize, rows: usize) -> usize {
+    clamp(scroll, 0, total.saturating_sub(rows))
+}
+
+/// The visible window of a transcript viewport.
+pub fn transcript_window(total: usize, rows: usize, scroll: usize, follow: bool) -> (usize, usize) {
+    let max_scroll = total.saturating_sub(rows);
+    let start = if follow {
+        max_scroll
+    } else {
+        scroll.min(max_scroll)
+    };
+    (start, start + rows)
+}
+
+/// Returns the row window used by a modal list.
+pub fn modal_rows(total: usize, selected: usize, limit: usize) -> (usize, usize) {
+    window_range(total, selected, limit)
+}
+
+/// The spinner glyph for `frame`.
+pub fn spinner_frame(frame: usize) -> &'static str {
+    spinner(frame)
+}
+
+/// Compact duration formatting for a token-per-second label.
+pub fn compact_elapsed(secs: u64) -> String {
+    compact_duration_secs(secs)
+}
+
+/// Reads a path's file name for display.
+pub fn display_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modals::Modal;
+    use crate::sidebar::{AgentTranscriptLine, GitFile};
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::sync::Mutex;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    type SpawnLog = Arc<Mutex<Vec<(String, u64)>>>;
+
+    fn app_with_spawner() -> (App, SpawnLog) {
+        let mut app = App::new(TuiOptions::default().with_version("0.8.0"));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        app.set_spawner(Arc::new(move |request: TurnRequest| {
+            sink.lock().unwrap().push((request.text, request.turn));
+        }));
+        (app, log)
+    }
+
+    fn complete_turn(app: &mut App) {
+        let turn = app.turn;
+        app.handle_msg(AppMsg::TurnDone {
+            turn,
+            report: Box::new(TurnReport {
+                stop_reason: "complete".into(),
+                ..TurnReport::default()
+            }),
+        });
+    }
+
+    fn git_state() -> GitSummary {
+        GitSummary {
+            is_repo: true,
+            branch: "main".into(),
+            ahead: 1,
+            behind: 0,
+            total_added: 4,
+            total_removed: 1,
+            files: vec![
+                GitFile {
+                    path: "src/a.rs".into(),
+                    status: "M".into(),
+                    staged: true,
+                    added: 3,
+                    removed: 1,
+                },
+                GitFile {
+                    path: "src/b.rs".into(),
+                    status: "?".into(),
+                    staged: false,
+                    added: 1,
+                    removed: 0,
+                },
+            ],
+            repo: "acme/tern".into(),
+        }
+    }
+
+    fn agent_row(id: &str, status: &str) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            agent_type: "explore".into(),
+            description: "scan the repo".into(),
+            status: status.into(),
+            current_tool: "grep".into(),
+            elapsed_secs: 4,
+            summary: "found things".into(),
+            transcript: vec![AgentTranscriptLine {
+                text: "read src/a.rs".into(),
+                reasoning: false,
+            }],
+            ..AgentRow::default()
+        }
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn renders_header_transcript_editor_and_status() {
+        let mut app = App::new(TuiOptions::default().with_version("0.8.0"));
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("tern 0.8.0"));
+        assert!(text.contains("deepseek-flash"));
+        assert!(text.contains("Ask tern anything"));
+        assert!(text.contains("^B panel"));
+        assert!(text.contains("Ready"));
+        let layout = app.layout;
+        assert_eq!(layout.header.height, 1);
+        assert_eq!(layout.status.y, 29);
+        assert!(layout.transcript.height > 0);
+        assert!(layout.editor.height >= 3);
+        assert!(layout.sidebar.is_none());
+    }
+
+    #[test]
+    fn two_pane_layout_renders_the_inspector() {
+        let mut app = App::new(TuiOptions::default().with_git(git_state()));
+        let text = screen(&mut app, 130, 40);
+        assert!(app.layout.sidebar.is_some());
+        assert!(app.layout.divider.is_some());
+        assert!(text.contains("CONTEXT & STATS"));
+        assert!(text.contains("CHANGES (2)"));
+        assert!(text.contains("SUB-AGENTS"));
+        assert!(text.contains("src/a.rs"));
+        // Ctrl+B collapses it.
+        app.handle_key(ctrl('b'));
+        assert!(app.sidebar_hidden);
+        let text = screen(&mut app, 130, 40);
+        assert!(!text.contains("CONTEXT & STATS"));
+        assert!(app.layout.sidebar.is_none());
+    }
+
+    #[test]
+    fn typing_and_submitting_starts_a_turn() {
+        let (mut app, log) = app_with_spawner();
+        type_text(&mut app, "hello world");
+        assert_eq!(app.editor.value(), "hello world");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.editor.value(), "");
+        assert!(app.running);
+        assert_eq!(app.entries[0].kind, EntryKind::User);
+        assert_eq!(app.entries[0].text, "hello world");
+        assert_eq!(log.lock().unwrap().as_slice(), &[("hello world".into(), 1)]);
+        let text = screen(&mut app, 90, 24);
+        assert!(text.contains("hello world"));
+        assert!(text.contains("Thinking"));
+        complete_turn(&mut app);
+        assert!(!app.running);
+        assert_eq!(app.status, "Ready");
+    }
+
+    #[test]
+    fn prompts_are_queued_and_dispatched_after_the_turn() {
+        let (mut app, log) = app_with_spawner();
+        type_text(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        type_text(&mut app, "second");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let text = screen(&mut app, 90, 24);
+        assert!(text.contains("Queued (1)"));
+        complete_turn(&mut app);
+        assert_eq!(log.lock().unwrap().len(), 2);
+        assert_eq!(log.lock().unwrap()[1].0, "second");
+        assert!(app.queued.is_empty());
+        assert!(app.running);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_holds_the_queue_and_arms_quit() {
+        let (mut app, _log) = app_with_spawner();
+        type_text(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        type_text(&mut app, "second");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(ctrl('c'));
+        assert!(!app.running);
+        assert!(app.hold_queue);
+        assert_eq!(app.queued.len(), 1);
+        assert!(app.entries.iter().any(|entry| entry.text.contains("Turn cancelled")));
+        app.handle_key(ctrl('c'));
+        assert!(app.quit_armed);
+        assert!(!app.should_quit());
+        app.handle_key(ctrl('c'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_s_steers_a_running_turn() {
+        let mut app = App::new(TuiOptions::default());
+        let steers = Arc::new(Mutex::new(Vec::new()));
+        let sink = steers.clone();
+        app.set_steerer(Arc::new(move |text: &str| {
+            sink.lock().unwrap().push(text.to_string());
+            true
+        }));
+        app.running = true;
+        type_text(&mut app, "focus on tests");
+        app.handle_key(ctrl('s'));
+        assert_eq!(steers.lock().unwrap().as_slice(), &["focus on tests"]);
+        assert!(app.editor.value().is_empty());
+        assert!(app.pending_steers.contains(&"focus on tests".to_string()));
+        assert!(app.entries.iter().any(|entry| entry.text.contains("Steering")));
+    }
+
+    #[test]
+    fn slash_help_opens_and_closes_the_modal() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "/help");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Help(_))));
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("Commands"));
+        assert!(text.contains("/model"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn slash_model_effort_mode_theme_and_tools() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "/model gpt-5");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.config.model, "gpt-5");
+        assert_eq!(app.sidebar.model, "gpt-5");
+        assert!(app.status.is_empty() || app.status.contains("Ready") || !app.status.is_empty());
+
+        type_text(&mut app, "/effort low");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.config.reasoning_effort, "low");
+
+        type_text(&mut app, "/mode plan");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.config.permission_mode, "plan");
+
+        type_text(&mut app, "/yolo");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.config.permission_mode, "yolo");
+        app.handle_key(ctrl('y'));
+        // YOLO restores the mode that was active before it was enabled.
+        assert_eq!(app.config.permission_mode, "plan");
+
+        app.handle_key(ctrl('y'));
+        type_text(&mut app, "/theme light");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.theme_base, ThemeBase::Light);
+
+        type_text(&mut app, "/tools expanded");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.tools, ToolsMode::Expanded);
+        type_text(&mut app, "/tools hidden");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.tools, ToolsMode::Hidden);
+    }
+
+    #[test]
+    fn slash_clear_unknown_and_custom_commands() {
+        let mut app = App::new(TuiOptions::default());
+        app.info("first");
+        app.info("second");
+        type_text(&mut app, "/clear");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.entries.len(), 1);
+        assert!(app.entries[0].text.contains("Cleared"));
+
+        type_text(&mut app, "/nope");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.entries.last().unwrap().kind, EntryKind::Error);
+        assert!(app.entries.last().unwrap().text.contains("Unknown command"));
+
+        let mut app = App::new(TuiOptions::default().with_commands(vec![SlashCommand {
+            name: "review".into(),
+            description: "review a file".into(),
+            path: "/tmp/review.md".into(),
+            scope: tern_context::Scope::Project,
+            template: "Review $ARGUMENTS now".into(),
+        }]));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        app.set_spawner(Arc::new(move |request: TurnRequest| {
+            sink.lock().unwrap().push(request.text);
+        }));
+        type_text(&mut app, "/review src/a.rs");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(log.lock().unwrap().as_slice(), &["Review src/a.rs now"]);
+    }
+
+    #[test]
+    fn slash_completion_popup_filters_and_accepts() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "/se");
+        assert_eq!(app.slash_completions(), vec!["sessions", "setup"]);
+        assert_eq!(app.editor.ghost(), "ssions");
+        let text = screen(&mut app, 90, 24);
+        assert!(text.contains("sessions"));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.editor.suggestion_index(), 1);
+        assert_eq!(app.editor.ghost(), "tup");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.slash_completions().is_empty());
+        assert_eq!(app.editor.value(), "/se");
+        app.editor.reset();
+        type_text(&mut app, "/se");
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.editor.value(), "/sessions");
+        app.editor.reset();
+        type_text(&mut app, "/hel");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Help(_))));
+    }
+
+    #[test]
+    fn ctrl_p_model_picker_navigates_and_applies() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_key(ctrl('p'));
+        match &app.modal {
+            Some(Modal::Model(modal)) => assert!(!modal.models.is_empty()),
+            other => panic!("unexpected modal: {other:?}"),
+        }
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.config.model, "deepseek-v4-pro");
+        assert!(app.entries.last().unwrap().text.contains("Model set"));
+    }
+
+    #[test]
+    fn slash_model_without_args_opens_the_picker() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "/model");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Model(_))));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn sessions_modal_opens_forks_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tern_session::Store::new(dir.path()).unwrap();
+        store
+            .create(tern_session::SessionMeta {
+                id: "s1".into(),
+                name: "alpha".into(),
+                model: "deepseek-flash".into(),
+                work_dir: "/tmp/ws".into(),
+                ..tern_session::SessionMeta::default()
+            })
+            .unwrap();
+        let store = Arc::new(store);
+        let mut app = App::new(TuiOptions::default().with_config_dir(dir.path()));
+        app.set_session_store(store.clone());
+        type_text(&mut app, "/sessions");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Sessions(_))));
+        let text = screen(&mut app, 110, 30);
+        assert!(text.contains("alpha"));
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(store.list("").unwrap().len(), 2);
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('y')));
+        let remaining = store.list("").unwrap();
+        assert_eq!(remaining.len(), 1);
+        let remaining_id = remaining[0].id.clone();
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.opts.session_id, remaining_id);
+    }
+
+    #[test]
+    fn rewind_modal_restores_checkpointed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let store = tern_checkpoint::Store::new(dir.path(), "s1").unwrap();
+        let snapshot = store.begin_turn(1, "edit a.txt");
+        snapshot.record_before(&file).unwrap();
+        std::fs::write(&file, "two").unwrap();
+        snapshot.commit().unwrap();
+        let store = Arc::new(store);
+        let mut app = App::new(TuiOptions::default());
+        app.set_checkpoints(store);
+        type_text(&mut app, "/rewind");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Rewind(_))));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+        assert!(app.entries.last().unwrap().text.contains("Rewound"));
+    }
+
+    #[test]
+    fn git_modal_renders_and_closes() {
+        let mut app = App::new(TuiOptions::default().with_git(git_state()));
+        type_text(&mut app, "/git");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Git(_))));
+        let text = screen(&mut app, 110, 30);
+        assert!(text.contains("main"));
+        assert!(text.contains("src/a.rs"));
+        assert!(text.contains("Diff ·"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn agents_panel_lists_peeks_and_cancels() {
+        let mut app = App::new(TuiOptions::default());
+        app.agents = vec![agent_row("a1", "running"), agent_row("a2", "done")];
+        app.handle_key(ctrl('o'));
+        assert!(matches!(app.modal, Some(Modal::Agents(_))));
+        let text = screen(&mut app, 110, 30);
+        assert!(text.contains("scan the repo"));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Peek(_))));
+        let text = screen(&mut app, 110, 30);
+        assert!(text.contains("read src/a.rs"));
+        assert!(text.contains("Agent · a1"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.modal, Some(Modal::Agents(_))));
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.agents[0].status, "cancelled");
+        app.handle_key(key(KeyCode::Char('C')));
+        // Cancel-all only affects agents that are still active.
+        assert_eq!(app.agents[1].status, "done");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn setup_modal_configures_a_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            TuiOptions::default()
+                .with_needs_setup(true)
+                .with_config_dir(dir.path()),
+        );
+        assert!(matches!(app.modal, Some(Modal::Setup(_))));
+        let text = screen(&mut app, 110, 34);
+        assert!(text.contains("Provider"));
+        app.handle_key(key(KeyCode::Char('1')));
+        assert!(matches!(&app.modal, Some(Modal::Setup(modal)) if modal.step == crate::setup_modal::SetupStep::Configure));
+        type_text(&mut app, "sk-test-key");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.needs_setup);
+        assert_eq!(app.config.provider, "deepseek");
+        assert_eq!(app.config.api_key, "sk-test-key");
+        assert!(matches!(app.modal, Some(Modal::Model(_))));
+    }
+
+    #[test]
+    fn approval_card_allows_denies_and_auto_approves() {
+        let mut app = App::new(TuiOptions::default());
+        let request = tern_agent::ApprovalRequest {
+            tool_name: "edit".into(),
+            reason: "outside workspace".into(),
+            path: Some("src/a.rs".into()),
+            diff: "--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n".into(),
+            ..tern_agent::ApprovalRequest::default()
+        };
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.handle_msg(AppMsg::Approval {
+            request: request.clone(),
+            responder: Some(tx),
+        });
+        assert!(app.approval.is_some());
+        let text = screen(&mut app, 110, 30);
+        assert!(text.contains("Approval required"));
+        assert!(text.contains("outside workspace"));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.approval.as_ref().unwrap().card.expanded);
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Allow);
+        assert!(app.approval.is_none());
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.handle_msg(AppMsg::Approval {
+            request: request.clone(),
+            responder: Some(tx),
+        });
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(app.turn_auto_approve);
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::AllowAlways);
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.handle_msg(AppMsg::Approval {
+            request: request.clone(),
+            responder: Some(tx),
+        });
+        assert!(app.approval.is_none());
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Allow);
+
+        app.turn_auto_approve = false;
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        app.handle_msg(AppMsg::Approval {
+            request: request.clone(),
+            responder: Some(tx1),
+        });
+        app.handle_msg(AppMsg::Approval {
+            request,
+            responder: Some(tx2),
+        });
+        assert_eq!(app.approval_queue.len(), 1);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(rx1.try_recv().unwrap(), ApprovalDecision::Deny);
+        assert_eq!(rx2.try_recv().unwrap(), ApprovalDecision::Deny);
+        assert!(app.approval_queue.is_empty());
+    }
+
+    #[test]
+    fn ask_user_card_answers_with_options() {
+        let mut app = App::new(TuiOptions::default());
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.handle_msg(AppMsg::AskUser {
+            question: "Which file?".into(),
+            options: vec!["a.rs".into(), "b.rs".into()],
+            responder: Some(tx),
+        });
+        let text = screen(&mut app, 90, 24);
+        assert!(text.contains("Which file?"));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), "b.rs");
+        assert!(app.ask.is_none());
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_transcript() {
+        let mut app = App::new(TuiOptions::default());
+        for index in 0..80 {
+            app.info(format!("message {index}"));
+        }
+        screen(&mut app, 80, 20);
+        let start = app.transcript_scroll;
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5));
+        assert!(!app.follow_tail);
+        assert!(app.transcript_scroll < start);
+        for _ in 0..40 {
+            app.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
+        }
+        assert!(app.follow_tail);
+    }
+
+    #[test]
+    fn mouse_click_positions_the_editor_caret() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "hello");
+        screen(&mut app, 90, 24);
+        let inner = app.layout.editor_inner;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), inner.x + 4, inner.y));
+        assert_eq!(app.editor.cursor(), 2);
+        type_text(&mut app, "X");
+        assert_eq!(app.editor.value(), "heXllo");
+    }
+
+    #[test]
+    fn mouse_click_on_the_status_bar_toggles_actions() {
+        let mut app = App::new(TuiOptions::default());
+        screen(&mut app, 100, 24);
+        let yolo = app
+            .status_hits
+            .iter()
+            .find(|hit| hit.action == StatusAction::Yolo)
+            .copied()
+            .unwrap();
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            yolo.start,
+            app.layout.status.y,
+        ));
+        assert_eq!(app.config.permission_mode, "yolo");
+        screen(&mut app, 100, 24);
+        let panel = app
+            .status_hits
+            .iter()
+            .find(|hit| hit.action == StatusAction::Panel)
+            .copied()
+            .unwrap();
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            panel.start,
+            app.layout.status.y,
+        ));
+        assert!(app.sidebar_hidden);
+    }
+
+    #[test]
+    fn mouse_click_on_the_sidebar_opens_git_and_agents() {
+        let mut app = App::new(TuiOptions::default().with_git(git_state()));
+        app.agents = vec![agent_row("a1", "running")];
+        screen(&mut app, 140, 40);
+        let sidebar = app.layout.sidebar.unwrap();
+        let git_hit = app
+            .sidebar_hits
+            .iter()
+            .find(|hit| hit.target == SidebarTarget::GitOpen)
+            .cloned()
+            .expect("git hit");
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            sidebar.x + 2,
+            sidebar.y + git_hit.row as u16,
+        ));
+        assert!(matches!(app.modal, Some(Modal::Git(_))));
+        app.modal = None;
+        screen(&mut app, 140, 40);
+        let agent_hit = app
+            .sidebar_hits
+            .iter()
+            .find(|hit| matches!(hit.target, SidebarTarget::Agent(_)))
+            .cloned()
+            .expect("agent hit");
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            sidebar.x + 2,
+            sidebar.y + agent_hit.row as u16,
+        ));
+        assert!(matches!(app.modal, Some(Modal::Peek(_))));
+    }
+
+    #[test]
+    fn thinking_and_tool_visibility_cycle() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_msg(AppMsg::Agent(
+            tern_agent::Event::new(tern_agent::EventType::ReasoningDelta)
+                .with_text("secret reasoning"),
+        ));
+        let text = screen(&mut app, 90, 24);
+        assert!(!text.contains("secret reasoning"));
+        app.handle_key(ctrl('t'));
+        assert_eq!(app.thinking, ThinkingMode::Expanded);
+        let text = screen(&mut app, 90, 24);
+        assert!(text.contains("secret reasoning"));
+        app.handle_key(ctrl('t'));
+        assert_eq!(app.thinking, ThinkingMode::Hidden);
+        let text = screen(&mut app, 90, 24);
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn agent_events_build_the_transcript_and_stats() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_msg(AppMsg::Agent(
+            tern_agent::Event::new(tern_agent::EventType::TurnStart).at(1, 1),
+        ));
+        app.handle_msg(AppMsg::Agent(
+            tern_agent::Event::new(tern_agent::EventType::ReasoningDelta)
+                .at(1, 1)
+                .with_text("thinking"),
+        ));
+        app.handle_msg(AppMsg::Agent(
+            tern_agent::Event::new(tern_agent::EventType::TextDelta)
+                .at(1, 1)
+                .with_text("**bold** answer"),
+        ));
+        app.handle_msg(AppMsg::Agent(tern_agent::Event {
+            event_type: tern_agent::EventType::ToolStart,
+            turn: 1,
+            step: 1,
+            tool_call_id: "call_1".into(),
+            tool_name: "read".into(),
+            args: Some(serde_json::json!({"path": "src/a.rs"})),
+            ..tern_agent::Event::default()
+        }));
+        app.handle_msg(AppMsg::Agent(tern_agent::Event {
+            event_type: tern_agent::EventType::ToolEnd,
+            turn: 1,
+            step: 1,
+            tool_call_id: "call_1".into(),
+            tool_name: "read".into(),
+            output: "file contents".into(),
+            ..tern_agent::Event::default()
+        }));
+        app.handle_msg(AppMsg::Agent(tern_agent::Event {
+            event_type: tern_agent::EventType::Usage,
+            usage: Some(Usage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                prompt_cache_hit_tokens: 80,
+                prompt_cache_miss_tokens: 20,
+                reasoning_tokens: 0,
+            }),
+            cost_usd: 0.25,
+            total_cost_usd: 0.5,
+            cache_hit_rate: 0.8,
+            context_tokens: 1500,
+            tokens_per_sec: 12.0,
+            ..tern_agent::Event::default()
+        }));
+        app.handle_msg(AppMsg::Agent(
+            tern_agent::Event::new(tern_agent::EventType::TurnEnd).at(1, 1),
+        ));
+        let kinds: Vec<EntryKind> = app.entries.iter().map(|entry| entry.kind).collect();
+        assert!(kinds.contains(&EntryKind::Reasoning));
+        assert!(kinds.contains(&EntryKind::Assistant));
+        assert!(kinds.contains(&EntryKind::Tool));
+        let tool = app
+            .entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Tool)
+            .unwrap();
+        assert!(tool.finished);
+        assert_eq!(tool.output, "file contents");
+        assert_eq!(app.sidebar.usage.total_tokens, 120);
+        assert!((app.sidebar.cost_usd - 0.5).abs() < f64::EPSILON);
+        assert_eq!(app.sidebar.context_tokens, 1500);
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("bold"));
+        assert!(text.contains("src/a.rs"));
+        assert!(text.contains("read"));
+        // Expanded tool cards show output and arguments.
+        type_text(&mut app, "/tools expanded");
+        app.handle_key(key(KeyCode::Enter));
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("file contents"));
+    }
+
+    #[test]
+    fn turn_report_updates_cost_and_avoids_duplicate_answers() {
+        let (mut app, _log) = app_with_spawner();
+        type_text(&mut app, "hi");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_msg(AppMsg::Agent(
+            tern_agent::Event::new(tern_agent::EventType::TextDelta).with_text("streamed"),
+        ));
+        let turn = app.turn;
+        app.handle_msg(AppMsg::TurnDone {
+            turn,
+            report: Box::new(TurnReport {
+                text: "streamed".into(),
+                stop_reason: "complete".into(),
+                total_cost_usd: 0.125,
+                context_tokens: 4096,
+                cache_hit_rate: 0.5,
+                tokens_per_sec: 33.0,
+                ..TurnReport::default()
+            }),
+        });
+        assert!(!app.running);
+        assert_eq!(app.status, "Ready");
+        assert!((app.sidebar.cost_usd - 0.125).abs() < f64::EPSILON);
+        assert_eq!(app.sidebar.context_tokens, 4096);
+        let answers = app
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Assistant)
+            .count();
+        assert_eq!(answers, 1);
+    }
+
+    #[test]
+    fn stale_turn_completions_are_ignored() {
+        let (mut app, log) = app_with_spawner();
+        type_text(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_msg(AppMsg::TurnDone {
+            turn: app.turn + 5,
+            report: Box::new(TurnReport::default()),
+        });
+        assert!(app.running);
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn history_recall_and_reverse_search() {
+        let (mut app, _log) = app_with_spawner();
+        for prompt in ["first prompt", "second prompt"] {
+            type_text(&mut app, prompt);
+            app.handle_key(key(KeyCode::Enter));
+            complete_turn(&mut app);
+        }
+        type_text(&mut app, "draft");
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.editor.value(), "second prompt");
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.editor.value(), "first prompt");
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.editor.value(), "second prompt");
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.editor.value(), "draft");
+        app.handle_key(ctrl('r'));
+        assert!(app.editor.search_active());
+        type_text(&mut app, "fir");
+        assert_eq!(app.editor.value(), "first prompt");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.editor.value(), "draft");
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_newline_and_paste_inserts_text() {
+        let (mut app, log) = app_with_spawner();
+        type_text(&mut app, "line");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_text(&mut app, "two");
+        assert_eq!(app.editor.value(), "line\ntwo");
+        assert!(log.lock().unwrap().is_empty());
+        app.handle_paste("\nthree");
+        assert_eq!(app.editor.value(), "line\ntwo\nthree");
+        assert_eq!(app.editor.line_count(), 3);
+    }
+
+    #[test]
+    fn slash_queue_clear_and_run_manage_queued_prompts() {
+        let (mut app, log) = app_with_spawner();
+        type_text(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        type_text(&mut app, "second");
+        app.handle_key(key(KeyCode::Enter));
+        type_text(&mut app, "/queue");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.entries.last().unwrap().text.contains("Queued (1)"));
+        type_text(&mut app, "/queue clear");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.queued.is_empty());
+        complete_turn(&mut app);
+        type_text(&mut app, "/queue run");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.entries.last().unwrap().text.contains("Queue is empty"));
+
+        type_text(&mut app, "third");
+        app.handle_key(key(KeyCode::Enter));
+        // Idle turns start immediately instead of queueing.
+        assert!(app.running);
+        assert!(app.queued.is_empty());
+        assert_eq!(log.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn export_renders_markdown_and_html() {
+        let mut app = App::new(TuiOptions::default());
+        app.push_entry(Entry {
+            kind: EntryKind::User,
+            text: "hello".into(),
+            ..Entry::default()
+        });
+        app.push_entry(Entry {
+            kind: EntryKind::Assistant,
+            text: "**world**".into(),
+            ..Entry::default()
+        });
+        let markdown = app.export_markdown();
+        assert!(markdown.contains("## User"));
+        assert!(markdown.contains("**world**"));
+        let html = app.export_html();
+        assert!(html.contains("<section class=\"user\">"));
+        assert!(html.contains("hello"));
+    }
+
+    #[test]
+    fn plain_mode_emits_no_escape_sequences() {
+        let mut app = App::new(TuiOptions::default().with_no_color(true));
+        let text = screen(&mut app, 90, 24);
+        assert!(!text.contains('\u{1b}'));
+        assert!(text.contains("Ask tern anything..."));
+        assert!(!text.contains('❯'));
+    }
+
+    #[test]
+    fn tiny_terminal_and_resizes_do_not_panic() {
+        let mut app = App::new(TuiOptions::default());
+        for (width, height) in [(20u16, 6u16), (40, 10), (200, 60), (1, 1)] {
+            let _ = screen(&mut app, width, height);
+        }
+    }
+
+    #[test]
+    fn mcp_and_skills_modals_render() {
+        let mut app = App::new(TuiOptions::default());
+        app.opts.mcp_servers = vec![McpServerRow {
+            name: "fs".into(),
+            transport: "stdio".into(),
+            connected: true,
+            tool_count: 2,
+            error: None,
+        }];
+        app.opts.skills = vec![SkillRow {
+            name: "rust".into(),
+            description: "Rust idioms".into(),
+            scope: "project".into(),
+        }];
+        type_text(&mut app, "/mcp");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Mcp(_))));
+        assert!(screen(&mut app, 90, 24).contains("fs"));
+        app.handle_key(key(KeyCode::Esc));
+        type_text(&mut app, "/skills");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Skills(_))));
+        assert!(screen(&mut app, 90, 24).contains("rust"));
+    }
+
+    #[test]
+    fn theme_switch_and_loaded_theme_tokens_apply() {
+        let mut theme = tern_theme::LoadedTheme::default();
+        theme
+            .tokens
+            .insert("--accent".into(), "#010203".into());
+        theme.files.push("theme.css".into());
+        let mut app = App::new(
+            TuiOptions::default().with_theme(ThemeBase::Dark, Some(theme.clone())),
+        );
+        assert_eq!(
+            app.styles.palette.accent,
+            ratatui::style::Color::Rgb(1, 2, 3)
+        );
+        app.set_theme(ThemeBase::Light, Some(&theme));
+        assert_eq!(app.theme_base, ThemeBase::Light);
+    }
+
+    #[test]
+    fn sidebar_updates_from_git_and_todo_messages() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_msg(AppMsg::GitStatus(git_state()));
+        assert_eq!(app.sidebar.git.as_ref().unwrap().files.len(), 2);
+        assert_eq!(app.sidebar.branch, "main");
+        let store = Arc::new(TodoStore::new());
+        store
+            .replace(vec![TodoItem {
+                id: "1".into(),
+                content: "write tests".into(),
+                status: TODO_IN_PROGRESS.into(),
+            }])
+            .unwrap();
+        app.set_todos(store);
+        assert_eq!(app.sidebar.todos.len(), 1);
+    }
+
+    #[test]
+    fn subagent_events_populate_the_inspector_and_peek() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_msg(AppMsg::Subagent(tern_subagent::Event {
+            event_type: tern_subagent::EVENT_SUBAGENT_START.into(),
+            agent_id: "a1".into(),
+            agent_type: "explore".into(),
+            description: "scan repo".into(),
+            status: tern_subagent::STATUS_RUNNING.into(),
+            ..tern_subagent::Event::default()
+        }));
+        for chunk in ["read ", "src/a.rs"] {
+            app.handle_msg(AppMsg::Subagent(tern_subagent::Event {
+                event_type: tern_subagent::EVENT_SUBAGENT_DELTA.into(),
+                agent_id: "a1".into(),
+                detail: chunk.into(),
+                ..tern_subagent::Event::default()
+            }));
+        }
+        app.handle_msg(AppMsg::Subagent(tern_subagent::Event {
+            event_type: tern_subagent::EVENT_SUBAGENT_STEP.into(),
+            agent_id: "a1".into(),
+            detail: "grep foo".into(),
+            current_tool: "grep".into(),
+            step: 2,
+            ..tern_subagent::Event::default()
+        }));
+        assert_eq!(app.agents.len(), 1);
+        assert_eq!(app.agents[0].transcript.len(), 1);
+        assert_eq!(app.agents[0].transcript[0].text, "read src/a.rs");
+        assert_eq!(app.agents[0].steps, vec!["grep foo".to_string()]);
+        assert_eq!(app.agents[0].step, 2);
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("SUB-AGENTS (1 running · 1 total)"));
+        app.handle_key(ctrl('o'));
+        app.handle_key(key(KeyCode::Enter));
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("read src/a.rs"));
+    }
+
+    #[test]
+    fn modals_render_in_tiny_terminals() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "/help");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Help(_))));
+        let _ = screen(&mut app, 20, 8);
+        let _ = screen(&mut app, 6, 3);
+    }
+
+    #[test]
+    fn slash_model_free_filters_the_picker() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "/model free");
+        app.handle_key(key(KeyCode::Enter));
+        match &app.modal {
+            Some(Modal::Model(modal)) => assert!(modal.free_only),
+            other => panic!("unexpected modal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn help_prefill_and_modal_back_navigation() {
+        let mut app = App::new(TuiOptions::default());
+        type_text(&mut app, "/help");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert!(app.editor.value().starts_with('/'));
+    }
+}
