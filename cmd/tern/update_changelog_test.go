@@ -250,3 +250,52 @@ func TestUpdateInstallPrintsReleaseNotes(t *testing.T) {
 		t.Fatalf("pending_changelog = %q, want v1.2.3", string(marker))
 	}
 }
+
+func TestExperimentalUpdateCommands(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/repos/o/r/releases", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `[
+			{"tag_name":"v0.8.1","prerelease":false,"draft":false,"body":"stable"},
+			{"tag_name":"exp-v0.8.1","prerelease":true,"draft":false,"body":"Pure-Rust experimental rewrite"}
+		]`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	t.Setenv("TERN_UPDATE_REPO", "o/r")
+
+	oldAPI := githubAPIBase
+	githubAPIBase = server.URL + "/api"
+	t.Cleanup(func() { githubAPIBase = oldAPI })
+
+	oldVersion := version
+	version = "v0.8.1"
+	t.Cleanup(func() { version = oldVersion })
+
+	for _, argv := range [][]string{
+		{"experimental", "update", "--check"},
+		{"update", "experimental", "--check"},
+		{"update", "--experimental", "--check"},
+		{"update", "--check", "experimental"},
+	} {
+		o := testRunOptions(t)
+		o.Args = argv
+		if code := runWithOptions(o); code != 0 {
+			t.Fatalf("%v exit %d, stderr: %s", argv, code, o.Err.(*bytes.Buffer).String())
+		}
+		out := o.Out.(*bytes.Buffer).String()
+		if !strings.Contains(out, "Update available (experimental): exp-v0.8.1") {
+			t.Fatalf("%v unexpected output:\n%s", argv, out)
+		}
+	}
+
+	if !updateAvailableForChannel("exp-v0.8.1", "v0.8.1", true) {
+		t.Fatal("expected switching stable -> experimental to be offered")
+	}
+	if !updateAvailableForChannel("v0.8.1", "exp-v0.8.1", false) {
+		t.Fatal("expected switching experimental -> stable to be offered")
+	}
+	if updateAvailableForChannel("exp-v0.8.1", "exp-v0.8.1", true) {
+		t.Fatal("expected same experimental version to be up to date")
+	}
+}

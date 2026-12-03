@@ -52,29 +52,67 @@ type updateOptions struct {
 	DownloadBase   string
 	TargetPath     string
 	Force          bool
+	Experimental   bool
 }
 
 func printUpdateUsage(w io.Writer) {
 	fmt.Fprintln(w, `tern update - update tern to the latest release
 
 Usage:
-  tern update [--check] [--force]
+  tern update [experimental|stable] [--check] [--force]
+  tern update --experimental [--check] [--force]
+  tern experimental update [--check] [--force]
 
 Flags:
-      --check    report whether an update is available without installing it
-      --force    reinstall the latest release even if already up to date
-  -h, --help     show this help`)
+      --experimental   install or update to the latest experimental Rust pre-release
+      --check          report whether an update is available without installing it
+      --force          reinstall the latest release even if already up to date
+  -h, --help           show this help`)
+}
+
+func runExperimentalCommand(args []string, out, errOut io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprintln(out, `tern experimental - manage the experimental pure-Rust build of tern
+
+Usage:
+  tern experimental update [--check] [--force]
+
+Commands:
+  update    install or update to the latest experimental Rust pre-release`)
+		return 0
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "update":
+		forwarded := append([]string{"--experimental"}, args[1:]...)
+		return runUpdateCommand(forwarded, out, errOut)
+	default:
+		fmt.Fprintf(errOut, "tern experimental: unknown subcommand %q (try \"tern experimental update\")\n", args[0])
+		return 2
+	}
 }
 
 func runUpdateCommand(args []string, out, errOut io.Writer) int {
+	// Allow channel positional arg either before or after flags (e.g.
+	// `tern update experimental --check` and `tern update --check experimental`).
+	flagArgs := make([]string, 0, len(args))
+	var posArgs []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+
 	fs := flag.NewFlagSet("tern update", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var checkOnly, force, help bool
+	var checkOnly, force, experimental, help bool
 	fs.BoolVar(&checkOnly, "check", false, "report whether an update is available without installing it")
 	fs.BoolVar(&force, "force", false, "reinstall the latest release even if already up to date")
+	fs.BoolVar(&experimental, "experimental", false, "install or update to the latest experimental Rust pre-release")
 	fs.BoolVar(&help, "help", false, "show help")
 	fs.BoolVar(&help, "h", false, "show help")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUpdateUsage(out)
 			return 0
@@ -86,9 +124,20 @@ func runUpdateCommand(args []string, out, errOut io.Writer) int {
 		printUpdateUsage(out)
 		return 0
 	}
-	if rest := fs.Args(); len(rest) > 0 {
-		fmt.Fprintf(errOut, "tern update: unexpected argument %q\n", rest[0])
+	if len(posArgs) > 1 {
+		fmt.Fprintf(errOut, "tern update: unexpected argument %q\n", posArgs[1])
 		return 2
+	}
+	if len(posArgs) == 1 {
+		switch strings.ToLower(strings.TrimSpace(posArgs[0])) {
+		case "experimental", "exp", "rust":
+			experimental = true
+		case "stable":
+			experimental = false
+		default:
+			fmt.Fprintf(errOut, "tern update: unexpected argument %q (expected \"experimental\" or \"stable\")\n", posArgs[0])
+			return 2
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -104,6 +153,12 @@ func runUpdateCommand(args []string, out, errOut io.Writer) int {
 		GOOS:           runtime.GOOS,
 		GOARCH:         runtime.GOARCH,
 		Force:          force,
+		Experimental:   experimental,
+	}
+
+	channelLabel := "stable"
+	if experimental {
+		channelLabel = "experimental"
 	}
 
 	if checkOnly {
@@ -113,7 +168,11 @@ func runUpdateCommand(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		if available {
-			fmt.Fprintf(out, "Update available: %s (current %s)\n", release.Tag, version)
+			if experimental {
+				fmt.Fprintf(out, "Update available (%s): %s (current %s)\n", channelLabel, release.Tag, version)
+			} else {
+				fmt.Fprintf(out, "Update available: %s (current %s)\n", release.Tag, version)
+			}
 			printReleaseNotes(out, release.Tag, release.Body)
 		} else {
 			fmt.Fprintf(out, "tern is already up to date (%s)\n", release.Tag)
@@ -121,9 +180,13 @@ func runUpdateCommand(args []string, out, errOut io.Writer) int {
 		return 0
 	}
 
-	fmt.Fprintf(out, "Checking for tern updates from %s...\n", repo)
+	if experimental {
+		fmt.Fprintf(out, "Checking for tern experimental updates from %s...\n", repo)
+	} else {
+		fmt.Fprintf(out, "Checking for tern updates from %s...\n", repo)
+	}
 	applyUpdateDefaults(&opts)
-	release, err := latestRelease(ctx, opts.Client, opts.APIBase, opts.Repo)
+	release, err := resolveTargetRelease(ctx, opts)
 	if err != nil {
 		fmt.Fprintf(errOut, "tern update: %v\n", err)
 		return 1
@@ -255,17 +318,24 @@ func checkForUpdate(ctx context.Context, opts updateOptions) (string, bool, erro
 // show release notes alongside the availability notice.
 func checkForUpdateDetails(ctx context.Context, opts updateOptions) (releaseInfo, bool, error) {
 	applyUpdateDefaults(&opts)
-	release, err := latestRelease(ctx, opts.Client, opts.APIBase, opts.Repo)
+	release, err := resolveTargetRelease(ctx, opts)
 	if err != nil {
 		return releaseInfo{}, false, err
 	}
-	available := updateAvailable(release.Tag, opts.CurrentVersion)
+	available := updateAvailableForChannel(release.Tag, opts.CurrentVersion, opts.Experimental)
 	return release, available, nil
+}
+
+func resolveTargetRelease(ctx context.Context, opts updateOptions) (releaseInfo, error) {
+	if opts.Experimental {
+		return latestExperimentalRelease(ctx, opts.Client, opts.APIBase, opts.Repo)
+	}
+	return latestRelease(ctx, opts.Client, opts.APIBase, opts.Repo)
 }
 
 func performUpdate(ctx context.Context, opts updateOptions) (string, bool, error) {
 	applyUpdateDefaults(&opts)
-	release, err := latestRelease(ctx, opts.Client, opts.APIBase, opts.Repo)
+	release, err := resolveTargetRelease(ctx, opts)
 	if err != nil {
 		return "", false, err
 	}
@@ -282,7 +352,7 @@ func performUpdateFromRelease(ctx context.Context, opts updateOptions, release r
 	if err := validateReleaseTag(tag); err != nil {
 		return tag, false, err
 	}
-	if !opts.Force && !updateAvailable(tag, opts.CurrentVersion) {
+	if !opts.Force && !updateAvailableForChannel(tag, opts.CurrentVersion, opts.Experimental) {
 		return tag, false, nil
 	}
 
@@ -316,6 +386,30 @@ func normalizeVersion(v string) string {
 	v = strings.TrimSpace(v)
 	v = strings.TrimPrefix(v, "v")
 	return v
+}
+
+func isExperimentalVersion(v string) bool {
+	lower := strings.ToLower(strings.TrimSpace(v))
+	return strings.HasPrefix(lower, "exp-") ||
+		strings.HasPrefix(lower, "experimental-") ||
+		strings.Contains(lower, "-exp") ||
+		strings.Contains(lower, "experimental")
+}
+
+// updateAvailableForChannel reports whether latest should be installed over
+// current for the requested channel. Cross-channel switches (stable <->
+// experimental) are always treated as updates whenever normalized tags differ.
+func updateAvailableForChannel(latest, current string, experimental bool) bool {
+	if normalizeVersion(latest) == normalizeVersion(current) {
+		return false
+	}
+	if experimental != isExperimentalVersion(current) {
+		return true
+	}
+	if experimental {
+		return true
+	}
+	return updateAvailable(latest, current)
 }
 
 // updateAvailable reports whether latest is an update over current. Semantic
@@ -501,6 +595,63 @@ func latestRelease(ctx context.Context, client *http.Client, apiBase, repo strin
 		return releaseInfo{}, err
 	}
 	return releaseInfo{Tag: payload.TagName, Body: payload.Body}, nil
+}
+
+// latestExperimentalRelease fetches the newest published experimental
+// pre-release from GitHub Releases.
+func latestExperimentalRelease(ctx context.Context, client *http.Client, apiBase, repo string) (releaseInfo, error) {
+	if err := validateUpdateRepo(repo); err != nil {
+		return releaseInfo{}, err
+	}
+	url := fmt.Sprintf("%s/repos/%s/releases?per_page=30", strings.TrimRight(apiBase, "/"), repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return releaseInfo{}, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "tern-updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return releaseInfo{}, fmt.Errorf("query experimental releases: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return releaseInfo{}, fmt.Errorf("query experimental releases: %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	var releases []struct {
+		TagName    string `json:"tag_name"`
+		Body       string `json:"body"`
+		Prerelease bool   `json:"prerelease"`
+		Draft      bool   `json:"draft"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
+		return releaseInfo{}, fmt.Errorf("decode experimental releases: %w", err)
+	}
+	var fallback *releaseInfo
+	for _, r := range releases {
+		tag := strings.TrimSpace(r.TagName)
+		if r.Draft || tag == "" {
+			continue
+		}
+		if (r.Prerelease || isExperimentalVersion(tag)) && isExperimentalVersion(tag) {
+			if err := validateReleaseTag(tag); err != nil {
+				return releaseInfo{}, err
+			}
+			return releaseInfo{Tag: tag, Body: r.Body}, nil
+		}
+		if r.Prerelease && fallback == nil {
+			info := releaseInfo{Tag: tag, Body: r.Body}
+			fallback = &info
+		}
+	}
+	if fallback != nil {
+		if err := validateReleaseTag(fallback.Tag); err != nil {
+			return releaseInfo{}, err
+		}
+		return *fallback, nil
+	}
+	return releaseInfo{}, fmt.Errorf("no experimental release published yet for %s", repo)
 }
 
 func download(ctx context.Context, client *http.Client, url string) ([]byte, error) {

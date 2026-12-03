@@ -4,6 +4,19 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [exp-v0.8.1] - 2026-12-03
+
+### Experimental — Pure-Rust Rewrite (`exp/rust-rewrite`)
+- **Full 18-crate pure-Rust rewrite of `tern`**: ported the entire codebase (`tern-safepath`, `tern-config`, `tern-theme`, `tern-provider`, `tern-checkpoint`, `tern-web`, `tern-ext`, `tern-context`, `tern-permission`, `tern-session`, `tern-integrations`, `tern-tools`, `tern-agent`, `tern-subagent`, `tern-acp`, `tern-serve`, `tern-tui`, `tern-cli`) with **988 passing tests** and full feature, security, and on-disk format parity (`turns.json`, JSONL sessions, `config.toml`, `credentials.toml`, `trusted_workspaces.json`, `theme.css`).
+- **Double-buffered `ratatui` + `crossterm` TUI**: cell-grid terminal renderer matching tern's top-centered soaring-tern hero and centered 96-column / responsive two-pane workspace layout, upgraded with a coastal-tern palette (sky-cyan → teal → seafoam emblem gradient, multi-tone status bar, state-aware editor border, and bold teal sidebar headers) while keeping transparent terminal backgrounds and full `theme.css` / `NO_COLOR` support.
+- **Native Rust runtime stack**: `tokio` async agent loop with interruptive per-step `steer()`, `axum` `tern serve` web UI with embedded `ui.html` and full `v0.7.8` parity, `ignore` + `globset` + `regex` + `similar` native file/search/diff tools, hand-written POSIX shell permission parser, and stdio `tern acp` JSON-RPC server.
+- **Easy opt-in & rollback**: install or update the experimental Rust build anytime with `tern experimental update` or `tern update experimental` (SHA-256 verified from GitHub Pre-releases), and return to the stable Go release anytime with `tern update`.
+
+## [v0.8.1] - 2026-12-03
+
+### Added
+- **Experimental Rust channel updater**: added `tern experimental update`, `tern update experimental`, and `tern update --experimental` (plus `--check` and `--force`) to install or update to the latest SHA-256 verified pure-Rust experimental pre-release from GitHub Releases; run `tern update` anytime to switch back to stable.
+
 ## [v0.8.0] - 2026-12-02
 
 ### Security

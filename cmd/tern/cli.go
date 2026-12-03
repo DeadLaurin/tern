@@ -115,6 +115,8 @@ func runWithOptions(o runOptions) int {
 			return runThemeCommand(o.Args[1:], o)
 		case "update":
 			return runUpdateCommand(o.Args[1:], o.Out, o.Err)
+		case "experimental":
+			return runExperimentalCommand(o.Args[1:], o.Out, o.Err)
 		case "uninstall":
 			return runUninstallCommand(o.Args[1:], o)
 		case "trust":
@@ -413,7 +415,8 @@ Usage:
   tern policy
   tern serve [--lan] [--host <addr>] [--port <n>] [--password <pw>]
   tern acp [--model <name>] [--permission <mode>]
-  tern update [--check] [--force]
+  tern update [experimental] [--check] [--force]
+  tern experimental update [--check] [--force]
   tern uninstall [--yes] [--purge] [--dry-run]
   tern version [--no-check]
 
@@ -450,7 +453,8 @@ Subcommands:
   untrust [path|list]       revoke workspace trust
   serve                     start the web UI (loopback by default)
   acp                       serve Agent Client Protocol (ACP) over stdio (T3 Code)
-  update                    update the tern binary
+  update                    update the tern binary (use "update experimental" for Rust preview)
+  experimental update       install or update the experimental pure-Rust tern binary
   uninstall                 remove the tern binary
   version                   print the version and check for updates`)
 }
