@@ -50,6 +50,7 @@ pub struct Editor {
     selection: Option<(usize, usize)>,
 
     suggestions: Vec<String>,
+    suggestion_descriptions: Vec<String>,
     suggestion_index: usize,
     suggestion_token: String,
     ghost: String,
@@ -692,6 +693,12 @@ impl Editor {
         self.suggestion_token = token.to_string();
         self.suggestion_index = index.min(items.len().saturating_sub(1));
         self.suggestions = items;
+        self.suggestion_descriptions.clear();
+    }
+
+    /// Stores optional descriptions parallel to [`Self::suggestions`].
+    pub fn set_suggestion_descriptions(&mut self, descriptions: Vec<String>) {
+        self.suggestion_descriptions = descriptions;
     }
 
     /// The current completion candidates.
@@ -721,6 +728,7 @@ impl Editor {
     /// Clears the completion candidates.
     pub fn clear_suggestions(&mut self) {
         self.suggestions.clear();
+        self.suggestion_descriptions.clear();
         self.suggestion_index = 0;
         self.suggestion_token.clear();
     }
@@ -942,15 +950,20 @@ impl Editor {
         lines
     }
 
-    /// Renders the completion popup (`max` rows).
+    /// Renders the completion popup (`max` visible rows), keeping the selected
+    /// item centered inside a sliding window so scrolling never goes out of frame.
     pub fn render_suggestions(&self, max: usize, styles: &Styles) -> Vec<Line<'static>> {
         if self.suggestions.is_empty() {
             return Vec::new();
         }
         let max = max.max(1);
+        let total = self.suggestions.len();
+        let selected_idx = self.suggestion_index.min(total.saturating_sub(1));
+        let (start, end) = crate::util::window_range(total, selected_idx, max);
+        let has_desc = !self.suggestion_descriptions.is_empty();
         let mut lines = Vec::new();
-        for (index, item) in self.suggestions.iter().take(max).enumerate() {
-            let selected = index == self.suggestion_index;
+        for (index, item) in self.suggestions.iter().enumerate().take(end).skip(start) {
+            let selected = index == selected_idx;
             let marker = if selected {
                 if styles.plain { "> " } else { "▸ " }
             } else {
@@ -961,10 +974,40 @@ impl Editor {
             } else {
                 styles.dim()
             };
-            lines.push(Line::from(Span::styled(format!("{marker}{item}"), style)));
+            if has_desc {
+                let desc = self
+                    .suggestion_descriptions
+                    .get(index)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let name = format!("/{item}");
+                let pad = 14usize.saturating_sub(display_width(&name)).max(2);
+                let mut spans = vec![
+                    Span::styled(format!("{marker}{name}"), style),
+                    Span::styled(" ".repeat(pad), styles.dim()),
+                ];
+                if !desc.is_empty() {
+                    let desc_style = if selected {
+                        styles.muted()
+                    } else {
+                        styles.dim()
+                    };
+                    spans.push(Span::styled(desc.to_string(), desc_style));
+                }
+                lines.push(Line::from(spans));
+            } else {
+                lines.push(Line::from(Span::styled(format!("{marker}{item}"), style)));
+            }
         }
-        if self.suggestions.len() > max {
-            lines.push(Line::from(Span::styled("  …", styles.dim())));
+        if total > max {
+            let up_hint = if start > 0 { "↑ " } else { "" };
+            let down_hint = if end < total { " ↓" } else { "" };
+            let footer = format!(
+                "  {up_hint}{}–{} of {total}{down_hint} · ↑↓ scroll · Tab complete",
+                start + 1,
+                end
+            );
+            lines.push(Line::from(Span::styled(footer, styles.dim())));
         }
         lines
     }
@@ -1248,5 +1291,26 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let second: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(second.starts_with("▸ model"));
+    }
+
+    #[test]
+    fn render_suggestions_windows_when_scrolling_past_max_rows() {
+        let mut editor = Editor::new();
+        let items: Vec<String> = (0..20).map(|i| format!("cmd{i:02}")).collect();
+        let descs: Vec<String> = (0..20).map(|i| format!("Desc {i}")).collect();
+        editor.set_suggestions("/", items, 12);
+        editor.set_suggestion_descriptions(descs);
+        let lines = editor.render_suggestions(6, &Styles::dark());
+        // 6 visible items + 1 scroll-range footer line.
+        assert_eq!(lines.len(), 7);
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(
+            rendered.iter().any(|row| row.starts_with("▸ /cmd12")),
+            "expected selected cmd12 inside visible window: {rendered:?}"
+        );
+        assert!(rendered[6].contains("of 20"));
     }
 }

@@ -4059,8 +4059,10 @@ impl App {
         }
         self.slash_index = self.slash_index.min(items.len() - 1);
         let names: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
+        let descs: Vec<String> = items.iter().map(|(_, desc)| desc.clone()).collect();
         self.editor
             .set_suggestions(&token, names.clone(), self.slash_index);
+        self.editor.set_suggestion_descriptions(descs);
         self.update_slash_ghost();
     }
 
