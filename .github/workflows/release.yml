@@ -53,6 +53,49 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+  build-macos:
+    name: Build (darwin/arm64 + amd64)
+    needs: [resolve-tag, test]
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: darwin-all
+
+      - name: Build and package macOS binaries
+        shell: bash
+        env:
+          TERN_VERSION: ${{ needs.resolve-tag.outputs.tag }}
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for spec in aarch64-apple-darwin:arm64 x86_64-apple-darwin:amd64; do
+            target="${spec%%:*}"
+            goarch="${spec##*:}"
+            cargo build --release --bin tern --target "$target"
+            rm -rf stage && mkdir -p stage
+            cp "target/${target}/release/tern" "stage/tern"
+            chmod +x "stage/tern"
+            tar -czf "dist/tern_${VERSION}_darwin_${goarch}.tar.gz" -C stage tern
+          done
+          ls -lh dist/
+
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tern-darwin
+          path: dist/*.tar.gz
+
   build:
     name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
     needs: [resolve-tag, test]
@@ -61,16 +104,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            goos: darwin
-            goarch: arm64
-            binary: tern
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            goos: darwin
-            goarch: amd64
-            binary: tern
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             goos: linux
@@ -136,7 +169,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [resolve-tag, build]
+    needs: [resolve-tag, build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -186,7 +219,10 @@ jobs:
         with:
           tag_name: ${{ needs.resolve-tag.outputs.tag }}
           name: ${{ needs.resolve-tag.outputs.tag }}
-          files: dist/*
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
           fail_on_unmatched_files: true
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
