@@ -237,8 +237,8 @@ pub fn validate_purge_dir(path: &Path) -> anyhow::Result<()> {
     if resolved.parent().is_none() {
         anyhow::bail!("refusing to remove filesystem root {}", resolved.display());
     }
-    if let Ok(home) = std::env::var("HOME")
-        && same_path(&resolved, Path::new(&home))
+    if let Some(home) = user_home_dir()
+        && same_path(&resolved, &home)
     {
         anyhow::bail!("refusing to remove the home directory");
     }
@@ -281,11 +281,37 @@ pub fn validate_purge_dir(path: &Path) -> anyhow::Result<()> {
     )
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    match (
+        std::env::var_os("HOMEDRIVE").filter(|value| !value.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|value| !value.is_empty()),
+    ) {
+        (Some(drive), Some(path)) => {
+            let mut joined = drive;
+            joined.push(path);
+            Some(PathBuf::from(joined))
+        }
+        _ => None,
+    }
+}
+
 fn looks_like_standard_tern_dir(path: &Path) -> bool {
     let mut standards = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        standards.push(PathBuf::from(&home).join(".config/tern"));
-        standards.push(PathBuf::from(&home).join(".local/share/tern"));
+    if let Some(home) = user_home_dir() {
+        standards.push(home.join(".config").join("tern"));
+        standards.push(home.join(".local").join("share").join("tern"));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        standards.push(PathBuf::from(appdata).join("tern"));
+    }
+    if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+        standards.push(PathBuf::from(local_appdata).join("tern"));
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         standards.push(PathBuf::from(xdg).join("tern"));
@@ -418,11 +444,11 @@ mod tests {
     fn purge_rejects_unsafe_directories() {
         let root = TempDir::new().unwrap();
         let (binary, _config, _data) = setup(&root);
-        let home = std::env::var("HOME").unwrap();
+        let home = user_home_dir().expect("home directory");
         let cwd = std::env::current_dir().unwrap();
         for unsafe_dir in [
             PathBuf::from("/"),
-            PathBuf::from(&home),
+            home,
             cwd,
             PathBuf::from("."),
             PathBuf::from(".."),

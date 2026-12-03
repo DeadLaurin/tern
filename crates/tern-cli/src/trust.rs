@@ -171,7 +171,12 @@ mod tests {
         );
         let text = String::from_utf8_lossy(&out).into_owned();
         assert!(text.contains("TRUSTED AT"), "{text}");
-        assert!(text.contains(&work.display().to_string()), "{text}");
+        let expected_work = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
+        assert!(
+            text.contains(&work.display().to_string())
+                || text.contains(&expected_work.display().to_string()),
+            "{text}"
+        );
 
         out.clear();
         assert_eq!(
