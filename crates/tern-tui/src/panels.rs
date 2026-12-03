@@ -13,8 +13,9 @@ use ratatui::text::{Line, Span};
 use tern_context::SkillMeta;
 
 use crate::commands::{HelpItem, help_items};
+use crate::markdown::{self, MarkdownOptions};
 use crate::styles::Styles;
-use crate::util::{compact_tokens, truncate, window_range};
+use crate::util::{compact_tokens, truncate, window_range, wrap_plain};
 
 /// Reasoning effort levels, in cycle order.
 pub const REASONING_EFFORTS: [&str; 4] = ["none", "low", "high", "max"];
@@ -979,59 +980,116 @@ impl RewindModal {
 pub struct TextModal {
     /// Panel title.
     pub title: String,
-    /// Body lines.
+    /// Plain body lines (used when `markdown` is `None`).
     pub lines: Vec<String>,
-    /// First visible line.
+    /// Optional Markdown body rendered with word wrapping and styling.
+    pub markdown: Option<String>,
+    /// First visible wrapped line.
     pub scroll: usize,
+    /// Last computed maximum scroll offset.
+    max_scroll: usize,
     /// Footer hint.
     pub footer: String,
 }
 
 impl TextModal {
-    /// Builds a scrolling panel.
+    /// Builds a scrolling plain-text panel.
     pub fn new(title: impl Into<String>, lines: Vec<String>, footer: impl Into<String>) -> Self {
+        let max_scroll = lines.len().saturating_sub(1);
         Self {
             title: title.into(),
             lines,
+            markdown: None,
             scroll: 0,
+            max_scroll,
             footer: footer.into(),
+        }
+    }
+
+    /// Builds a scrolling Markdown-rendered panel (used for `/changelog`).
+    pub fn from_markdown(
+        title: impl Into<String>,
+        markdown: impl Into<String>,
+        footer: impl Into<String>,
+    ) -> Self {
+        let md = markdown.into();
+        let max_scroll = md.lines().count().saturating_sub(1);
+        Self {
+            title: title.into(),
+            lines: Vec::new(),
+            markdown: Some(md),
+            scroll: 0,
+            max_scroll,
+            footer: footer.into(),
+        }
+    }
+
+    /// Scrolls by `delta` wrapped lines (negative scrolls up, positive down).
+    pub fn scroll_by(&mut self, delta: isize) {
+        if delta < 0 {
+            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.scroll = (self.scroll + delta as usize).min(self.max_scroll);
         }
     }
 
     /// Handles one key.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        let limit = self.max_scroll;
         match key.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return true,
             KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll = (self.scroll + 1).min(self.lines.len().saturating_sub(1));
+                self.scroll = (self.scroll + 1).min(limit);
             }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(8),
             KeyCode::PageDown => {
-                self.scroll = (self.scroll + 8).min(self.lines.len().saturating_sub(1));
+                self.scroll = (self.scroll + 8).min(limit);
             }
             KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
             KeyCode::End | KeyCode::Char('G') => {
-                self.scroll = self.lines.len().saturating_sub(1);
+                self.scroll = limit;
             }
             _ => {}
         }
         false
     }
 
-    /// Renders the panel body.
-    pub fn view(&self, width: usize, rows: usize, styles: &Styles) -> PanelView {
+    /// Renders the panel body, word-wrapping cleanly to `width`.
+    pub fn view(&mut self, width: usize, rows: usize, styles: &Styles) -> PanelView {
         let width = width.max(16);
-        let body = self
-            .lines
-            .iter()
-            .skip(self.scroll)
-            .take(rows.max(1))
-            .map(|line| Line::from(Span::styled(truncate(line, width), styles.text())))
-            .collect();
+        let rows = rows.max(1);
+        let rendered: Vec<Line<'static>> = if let Some(md) = &self.markdown {
+            markdown::render(md, styles, MarkdownOptions::new(width))
+        } else {
+            let mut out = Vec::new();
+            for line in &self.lines {
+                if line.trim().is_empty() {
+                    out.push(Line::default());
+                    continue;
+                }
+                for wrapped in wrap_plain(line, width) {
+                    out.push(Line::from(Span::styled(wrapped, styles.text())));
+                }
+            }
+            out
+        };
+
+        let total = rendered.len();
+        self.max_scroll = total.saturating_sub(rows);
+        if self.scroll > self.max_scroll {
+            self.scroll = self.max_scroll;
+        }
+        let body: Vec<Line<'static>> = rendered.into_iter().skip(self.scroll).take(rows).collect();
+        let footer = if total > rows {
+            let end = (self.scroll + body.len()).min(total);
+            format!("{} · {}-{}/{}", self.footer, self.scroll + 1, end, total)
+        } else {
+            self.footer.clone()
+        };
         PanelView {
             title: self.title.clone(),
-            footer: self.footer.clone(),
+            footer,
             body,
         }
     }

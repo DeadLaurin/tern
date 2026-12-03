@@ -165,7 +165,7 @@ impl Renderer<'_> {
                 continue;
             }
 
-            if let Some((marker, text, indent)) = list_item(trimmed) {
+            if let Some((marker, text, indent)) = list_item(line) {
                 let marker_text = match marker {
                     Marker::Bullet => {
                         if self.styles.plain {
@@ -372,7 +372,12 @@ impl Renderer<'_> {
             self.out.push(Line::from(spans));
             return;
         }
-        let wrapped = wrap_spans(&spans, self.width);
+        let cont_width: usize = continuation
+            .iter()
+            .map(|span| display_width(&span.content))
+            .sum();
+        let rest_width = self.width.saturating_sub(cont_width).max(1);
+        let wrapped = wrap_spans(&spans, self.width, rest_width);
         for (index, line) in wrapped.into_iter().enumerate() {
             if index == 0 || continuation.is_empty() {
                 self.out.push(Line::from(line));
@@ -635,10 +640,15 @@ fn truncate_cells(cell: &str, width: usize) -> String {
     head
 }
 
-fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
-    if width == 0 {
+fn wrap_spans(
+    spans: &[Span<'static>],
+    first_width: usize,
+    rest_width: usize,
+) -> Vec<Vec<Span<'static>>> {
+    if first_width == 0 {
         return vec![spans.to_vec()];
     }
+    let rest_width = rest_width.max(1);
     let mut tokens: Vec<(String, Style)> = Vec::new();
     for span in spans {
         let mut current = String::new();
@@ -658,15 +668,32 @@ fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> 
     let mut used = 0usize;
 
     for (text, style) in tokens {
+        let line_width = if lines.is_empty() {
+            first_width
+        } else {
+            rest_width
+        };
         let visible = display_width(text.trim_end_matches(' '));
-        if used > 0 && used + visible > width {
+        if used > 0 && used + visible > line_width {
             lines.push(std::mem::take(&mut current));
             used = 0;
         }
-        let mut remaining = text;
+        let mut remaining = if used == 0 && !lines.is_empty() {
+            text.trim_start_matches(' ').to_string()
+        } else {
+            text
+        };
         // A single token wider than the line is hard-split.
-        while !remaining.is_empty() && used == 0 && display_width(&remaining) > width {
-            let (head, tail) = split_at_width(&remaining, width);
+        loop {
+            let active_width = if lines.is_empty() {
+                first_width
+            } else {
+                rest_width
+            };
+            if remaining.is_empty() || used != 0 || display_width(&remaining) <= active_width {
+                break;
+            }
+            let (head, tail) = split_at_width(&remaining, active_width);
             if head.is_empty() {
                 break;
             }
@@ -1051,6 +1078,25 @@ mod tests {
         assert!(lines[1].starts_with("  "));
         for line in &lines {
             assert!(display_width(line) <= 16, "line too wide: {line:?}");
+        }
+    }
+
+    #[test]
+    fn nested_bullets_preserve_indent_and_never_overflow_width() {
+        let md = "- **Top item**: one two three four five six seven eight nine ten\n  - **Nested item**: alpha beta gamma delta epsilon zeta eta theta iota";
+        for width in [24, 36, 60] {
+            let lines = lines_of(md, width);
+            assert!(
+                lines.iter().any(|l| l.starts_with("  • Nested")),
+                "expected nested bullet indent at width {width}: {lines:?}"
+            );
+            for line in &lines {
+                assert!(
+                    display_width(line) <= width,
+                    "line exceeded width {width} (got {}): {line:?}",
+                    display_width(line)
+                );
+            }
         }
     }
 

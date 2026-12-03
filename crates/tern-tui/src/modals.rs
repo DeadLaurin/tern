@@ -11,7 +11,7 @@ use crossterm::event::KeyEvent;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use crate::agents_panel::{AgentPeekModal, AgentsAction, AgentsModal, PeekAction};
 use crate::git_panel::{GitAction, GitModal};
@@ -238,6 +238,22 @@ pub fn card_rect(area: Rect, body_rows: usize) -> Rect {
     }
 }
 
+/// Computes the inner content width of a centered modal card for `area`.
+pub fn modal_inner_width(area: Rect) -> usize {
+    let outer = area
+        .width
+        .saturating_sub(6)
+        .clamp(MODAL_MIN_WIDTH, MODAL_MAX_WIDTH)
+        .min(area.width);
+    // 2 border columns + 2 horizontal padding columns.
+    outer.saturating_sub(4).max(16) as usize
+}
+
+/// Computes the inner body row budget of a centered modal card for `area`.
+pub fn modal_inner_rows(area: Rect) -> usize {
+    area.height.saturating_sub(4).max(4) as usize
+}
+
 /// Draws a modal card into `area`, centered, over the cleared background.
 pub fn draw_panel(frame: &mut Frame<'_>, area: Rect, view: &PanelView, styles: &Styles) {
     if area.width == 0 || area.height == 0 {
@@ -245,15 +261,17 @@ pub fn draw_panel(frame: &mut Frame<'_>, area: Rect, view: &PanelView, styles: &
     }
     let rect = card_rect(area, view.body.len());
     frame.render_widget(Clear, rect);
+    let padded_title = format!(" {} ", view.title.trim());
     let title = if styles.plain {
-        Line::from(view.title.clone())
+        Line::from(padded_title)
     } else {
-        Line::from(Span::styled(view.title.clone(), styles.heading()))
+        Line::from(Span::styled(padded_title, styles.heading()))
     };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(styles.border())
+        .padding(Padding::horizontal(1))
         .title(title);
     if !view.footer.is_empty() {
         block = block.title_bottom(Line::from(Span::styled(

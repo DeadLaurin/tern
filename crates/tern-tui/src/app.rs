@@ -46,7 +46,7 @@ use crate::clipboard;
 use crate::commands::{self, Command, Parsed};
 use crate::editor::Editor;
 use crate::markdown::{self, MarkdownOptions};
-use crate::modals::{Modal, ModalAction, draw_panel};
+use crate::modals::{Modal, ModalAction, draw_panel, modal_inner_rows, modal_inner_width};
 use crate::panels::{
     McpModal, McpServerRow, ModelChoice, RewindModal, RewindTurn, SessionRow, SessionsModal,
     SkillRow, SkillsModal, TextModal,
@@ -943,8 +943,8 @@ impl App {
         } else {
             format!("What's New · tern {}", self.opts.version.trim())
         };
-        let lines = changelog_modal_lines(EMBEDDED_CHANGELOG);
-        let modal = TextModal::new(title, lines, "↑↓ scroll · esc close");
+        let md = changelog_markdown(EMBEDDED_CHANGELOG);
+        let modal = TextModal::from_markdown(title, md, "↑↓ scroll · esc close");
         self.modal = Some(Modal::Changelog(modal));
     }
 
@@ -2328,16 +2328,16 @@ impl App {
     /// Handles one mouse event.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                if self.modal.is_none() {
-                    self.scroll_transcript(-3);
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                if self.modal.is_none() {
-                    self.scroll_transcript(3);
-                }
-            }
+            MouseEventKind::ScrollUp => match self.modal.as_mut() {
+                None => self.scroll_transcript(-3),
+                Some(Modal::Changelog(modal) | Modal::Stats(modal)) => modal.scroll_by(-3),
+                Some(_) => {}
+            },
+            MouseEventKind::ScrollDown => match self.modal.as_mut() {
+                None => self.scroll_transcript(3),
+                Some(Modal::Changelog(modal) | Modal::Stats(modal)) => modal.scroll_by(3),
+                Some(_) => {}
+            },
             MouseEventKind::Down(MouseButton::Left) => {
                 self.handle_left_click(mouse.column, mouse.row);
             }
@@ -4737,25 +4737,21 @@ impl App {
     }
 
     fn draw_overlays(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let inner_w = modal_inner_width(area);
+        let inner_rows = modal_inner_rows(area);
         if let Some(pending) = &mut self.approval {
-            let view = pending
-                .card
-                .view(area.width.saturating_sub(10) as usize, &self.styles);
+            let view = pending.card.view(inner_w, &self.styles);
             draw_panel(frame, area, &view, &self.styles);
             return;
         }
         if let Some(pending) = &mut self.ask {
-            let view = pending
-                .card
-                .view(area.width.saturating_sub(10) as usize, &self.styles);
+            let view = pending.card.view(inner_w, &self.styles);
             draw_panel(frame, area, &view, &self.styles);
             return;
         }
         if self.modal.is_some() {
-            let rows = area.height.saturating_sub(10) as usize;
-            let width = area.width.saturating_sub(10) as usize;
             let view = match self.modal.as_mut() {
-                Some(modal) => modal.view(width.max(24), rows.max(4), &self.styles),
+                Some(modal) => modal.view(inner_w, inner_rows, &self.styles),
                 None => return,
             };
             draw_panel(frame, area, &view, &self.styles);
@@ -4943,8 +4939,8 @@ fn sidebar_hit_test(state: &SidebarState, lines: &[Line<'_>], rect: Rect) -> Vec
 const EMBEDDED_CHANGELOG: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../CHANGELOG.md"));
 
-fn changelog_modal_lines(raw: &str) -> Vec<String> {
-    let mut lines = Vec::new();
+fn changelog_markdown(raw: &str) -> String {
+    let mut out = Vec::new();
     let mut started = false;
     for line in raw.replace("\r\n", "\n").lines() {
         let trimmed = line.trim();
@@ -4955,25 +4951,19 @@ fn changelog_modal_lines(raw: &str) -> Vec<String> {
                 continue;
             }
         }
-        if let Some(heading) = trimmed.strip_prefix("## ") {
-            if !lines.is_empty() {
-                lines.push(String::new());
-            }
-            lines.push(heading.trim_matches(['[', ']']).to_string());
-        } else if let Some(sub) = trimmed.strip_prefix("### ") {
-            lines.push(format!("  {sub}"));
-        } else if trimmed.is_empty() {
-            if lines.last().is_some_and(|l| !l.is_empty()) {
-                lines.push(String::new());
-            }
+        if let Some(rest) = trimmed.strip_prefix("## [")
+            && let Some((tag, tail)) = rest.split_once(']')
+        {
+            out.push(format!("## {tag}{tail}"));
         } else {
-            lines.push(format!("  {}", trimmed.replace("**", "")));
+            out.push(line.to_string());
         }
     }
-    if lines.is_empty() {
-        lines.push("No changelog entries found.".to_string());
+    if out.is_empty() {
+        "No changelog entries found.".to_string()
+    } else {
+        out.join("\n")
     }
-    lines
 }
 
 const BLOCK_EMBLEM: [&str; 10] = [
@@ -6566,6 +6556,46 @@ mod tests {
         let text = screen(&mut app, 100, 32);
         assert!(text.contains("What's New"));
         assert!(text.contains("exp-v0.8.2"));
+        assert!(
+            text.contains("1-"),
+            "expected scroll indicator in footer: {text}"
+        );
+
+        // Every wrapped line of the embedded changelog must fit strictly inside
+        // narrow and wide modal widths without overflowing or clipping.
+        let md = changelog_markdown(EMBEDDED_CHANGELOG);
+        for width in [44, 72, 100] {
+            let lines = markdown::render_text(&md, &Styles::dark(), MarkdownOptions::new(width));
+            assert!(lines.len() > 20);
+            for line in &lines {
+                assert!(
+                    display_width(line) <= width,
+                    "changelog line exceeded width {width}: {line:?}"
+                );
+            }
+        }
+
+        // Mouse wheel scrolls the changelog modal smoothly.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        });
+        match &app.modal {
+            Some(Modal::Changelog(modal)) => assert_eq!(modal.scroll, 3),
+            other => panic!("unexpected modal: {other:?}"),
+        }
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 40,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        });
+        match &app.modal {
+            Some(Modal::Changelog(modal)) => assert_eq!(modal.scroll, 0),
+            other => panic!("unexpected modal: {other:?}"),
+        }
 
         let cfg = tempfile::TempDir::new().unwrap();
         std::fs::write(cfg.path().join("pending_changelog"), "exp-v0.8.2\n").unwrap();
