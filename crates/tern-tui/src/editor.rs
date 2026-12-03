@@ -792,8 +792,8 @@ impl Editor {
     fn current_row(&self, rows: &[(usize, usize)]) -> usize {
         let last = rows.len().saturating_sub(1);
         for (index, (start, end)) in rows.iter().enumerate() {
-            let at_line_end = self.cursor == *end
-                && (index == last || self.text.get(*end) == Some(&'\n'));
+            let at_line_end =
+                self.cursor == *end && (index == last || self.text.get(*end) == Some(&'\n'));
             if self.cursor >= *start && (self.cursor < *end || at_line_end) {
                 return index;
             }
@@ -856,7 +856,12 @@ impl Editor {
 
         let selection = self.selection_bounds();
 
-        for (index, (start, end)) in rows.iter().enumerate().skip(window_start).take(window_end - window_start) {
+        for (index, (start, end)) in rows
+            .iter()
+            .enumerate()
+            .skip(window_start)
+            .take(window_end - window_start)
+        {
             let (start, end) = (*start, *end);
             let is_first_row = index == 0;
             let has_cursor = index == cursor_row;
@@ -1184,7 +1189,10 @@ mod tests {
         let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.starts_with("❯ hi"));
         // The cursor is drawn at the end as a reversed space.
-        assert_eq!(lines[0].spans.last().unwrap().style, Styles::dark().cursor());
+        assert_eq!(
+            lines[0].spans.last().unwrap().style,
+            Styles::dark().cursor()
+        );
     }
 
     #[test]
@@ -1207,6 +1215,20 @@ mod tests {
         assert_eq!(editor.offset_at(1, 4), 9);
         // Clicking far past the last row clamps to the buffer end.
         assert_eq!(editor.offset_at(9, 0), 11);
+    }
+
+    #[test]
+    fn offset_at_maps_soft_wrapped_rows() {
+        let mut editor = Editor::new();
+        editor.set_value(&"x".repeat(30));
+        // Width 12 with a 2-cell prompt wraps into rows of 10 cells.
+        editor.render(12, &Styles::plain());
+        assert_eq!(editor.offset_at(0, 2), 0);
+        assert_eq!(editor.offset_at(0, 7), 5);
+        assert_eq!(editor.offset_at(1, 2), 10);
+        assert_eq!(editor.offset_at(2, 4), 22);
+        // Beyond the last wrapped row clamps to the buffer end.
+        assert_eq!(editor.offset_at(7, 0), 30);
     }
 
     #[test]

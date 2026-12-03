@@ -58,7 +58,10 @@ impl ModelChoice {
         if self.is_free {
             parts.push("free".to_string());
         } else if self.prompt_per_m > 0.0 || self.output_per_m > 0.0 {
-            parts.push(format!("${:.2}/${:.2} per M", self.prompt_per_m, self.output_per_m));
+            parts.push(format!(
+                "${:.2}/${:.2} per M",
+                self.prompt_per_m, self.output_per_m
+            ));
         }
         parts.join(" · ")
     }
@@ -406,23 +409,29 @@ impl ModelModal {
             header.push_str(" · free only");
         }
         header.push_str(&format!(" · sort {}", self.sort.label()));
-        body.push(Line::from(Span::styled(truncate(&header, width), styles.dim())));
+        body.push(Line::from(Span::styled(
+            truncate(&header, width),
+            styles.dim(),
+        )));
 
         body.push(Line::from(Span::styled(
-            truncate(&format!(
-                "effort {}",
-                REASONING_EFFORTS
-                    .iter()
-                    .map(|effort| {
-                        if *effort == self.effort {
-                            format!("[{effort}]")
-                        } else {
-                            (*effort).to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ), width),
+            truncate(
+                &format!(
+                    "effort {}",
+                    REASONING_EFFORTS
+                        .iter()
+                        .map(|effort| {
+                            if *effort == self.effort {
+                                format!("[{effort}]")
+                            } else {
+                                (*effort).to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                width,
+            ),
             styles.dim(),
         )));
         body.push(Line::default());
@@ -671,7 +680,11 @@ impl SessionsModal {
             KeyCode::Up => {
                 if !self.filtered().is_empty() {
                     let count = self.filtered().len();
-                    self.index = if self.index == 0 { count - 1 } else { self.index - 1 };
+                    self.index = if self.index == 0 {
+                        count - 1
+                    } else {
+                        self.index - 1
+                    };
                 }
                 SessionsAction::None
             }
@@ -709,9 +722,7 @@ impl SessionsModal {
                             }
                         }
                         'r' => {
-                            if let Some(name) = self
-                                .selected()
-                                .map(|session| session.name.clone())
+                            if let Some(name) = self.selected().map(|session| session.name.clone())
                             {
                                 self.rename = true;
                                 self.rename_text = name;
@@ -721,8 +732,7 @@ impl SessionsModal {
                         'd' => {
                             if self.selected().is_some() {
                                 self.confirm_delete = true;
-                                self.notice =
-                                    Some("Delete this session? (y/n)".to_string());
+                                self.notice = Some("Delete this session? (y/n)".to_string());
                             }
                             return SessionsAction::None;
                         }
@@ -753,7 +763,10 @@ impl SessionsModal {
             } else {
                 format!("filter: {}", self.filter)
             };
-            body.push(Line::from(Span::styled(truncate(&label, width), styles.dim())));
+            body.push(Line::from(Span::styled(
+                truncate(&label, width),
+                styles.dim(),
+            )));
         }
         body.push(Line::default());
 
@@ -794,7 +807,11 @@ impl SessionsModal {
                 );
                 body.push(Line::from(Span::styled(
                     truncate(&line, width),
-                    if selected { styles.selected() } else { styles.dim() },
+                    if selected {
+                        styles.selected()
+                    } else {
+                        styles.dim()
+                    },
                 )));
             }
             if end < items.len() {
@@ -825,10 +842,7 @@ impl SessionsModal {
                         .into_iter()
                         .take(3)
                     {
-                        body.push(Line::from(Span::styled(
-                            format!("  {line}"),
-                            styles.dim(),
-                        )));
+                        body.push(Line::from(Span::styled(format!("  {line}"), styles.dim())));
                     }
                 }
             }
@@ -842,9 +856,8 @@ impl SessionsModal {
         }
         PanelView {
             title: "Sessions".to_string(),
-            footer:
-                "↑/↓ select · enter open · n new · f fork · r rename · d delete · esc close"
-                    .to_string(),
+            footer: "↑/↓ select · enter open · n new · f fork · r rename · d delete · esc close"
+                .to_string(),
             body,
         }
     }
@@ -1430,10 +1443,17 @@ mod tests {
             modal.handle_key(key(KeyCode::Char('p'))),
             ModelAction::OpenProvider
         );
-        assert_eq!(modal.handle_key(key(KeyCode::Char('r'))), ModelAction::Refresh);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('r'))),
+            ModelAction::Refresh
+        );
         assert_eq!(modal.handle_key(key(KeyCode::Esc)), ModelAction::Close);
         let view = modal.view(60, &Styles::dark());
-        assert!(texts(&view).iter().any(|line| line.contains("No models match")));
+        assert!(
+            texts(&view)
+                .iter()
+                .any(|line| line.contains("No models match"))
+        );
     }
 
     #[test]
@@ -1476,7 +1496,10 @@ mod tests {
 
         modal.handle_key(key(KeyCode::Char('d')));
         assert!(modal.confirm_delete);
-        assert_eq!(modal.handle_key(key(KeyCode::Char('n'))), SessionsAction::None);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('n'))),
+            SessionsAction::None
+        );
         modal.handle_key(key(KeyCode::Char('d')));
         assert_eq!(
             modal.handle_key(key(KeyCode::Char('y'))),
@@ -1492,7 +1515,10 @@ mod tests {
         );
         modal.handle_key(key(KeyCode::Backspace));
         assert!(modal.filter.is_empty());
-        assert_eq!(modal.handle_key(key(KeyCode::Char('n'))), SessionsAction::Create);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('n'))),
+            SessionsAction::Create
+        );
         assert_eq!(modal.handle_key(key(KeyCode::Esc)), SessionsAction::Close);
     }
 
@@ -1533,9 +1559,16 @@ mod tests {
         ]);
         assert_eq!(modal.index, 1);
         assert_eq!(modal.handle_key(key(KeyCode::Up)), RewindAction::None);
-        assert_eq!(modal.handle_key(key(KeyCode::Enter)), RewindAction::Rewind(1));
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Enter)),
+            RewindAction::Rewind(1)
+        );
         assert_eq!(modal.handle_key(key(KeyCode::Esc)), RewindAction::Close);
-        assert!(texts(&modal.view(40, &Styles::dark())).join("\n").contains("first"));
+        assert!(
+            texts(&modal.view(40, &Styles::dark()))
+                .join("\n")
+                .contains("first")
+        );
     }
 
     #[test]
@@ -1593,14 +1626,21 @@ mod tests {
         let text = texts(&mcp.view(60, &Styles::dark())).join("\n");
         assert!(text.contains("connected"));
         assert!(mcp.handle_key(key(KeyCode::Esc)));
-        assert!(texts(&McpModal::default().view(60, &Styles::dark()))
-            .join("\n")
-            .contains("No MCP servers"));
+        assert!(
+            texts(&McpModal::default().view(60, &Styles::dark()))
+                .join("\n")
+                .contains("No MCP servers")
+        );
     }
 
     #[test]
     fn panel_views_stay_within_width() {
-        let modal = ModelModal::new(vec![ModelChoice::new("a-very-long-model-name")], "", "high", "p");
+        let modal = ModelModal::new(
+            vec![ModelChoice::new("a-very-long-model-name")],
+            "",
+            "high",
+            "p",
+        );
         for line in texts(&modal.view(20, &Styles::dark())) {
             assert!(display_width(&line) <= 20, "too wide: {line:?}");
         }

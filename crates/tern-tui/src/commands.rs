@@ -37,6 +37,12 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         takes_args: false,
     },
     CommandSpec {
+        name: "cf",
+        description: "Cloudflare Pages/Workers status and deploy",
+        usage: "/cf [status|deploy]",
+        takes_args: true,
+    },
+    CommandSpec {
         name: "changelog",
         description: "Show what's new in tern",
         usage: "/changelog",
@@ -103,6 +109,12 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         takes_args: true,
     },
     CommandSpec {
+        name: "gh",
+        description: "GitHub status, PRs, issues and releases",
+        usage: "/gh [status|prs|issues|releases|pr <title>]",
+        takes_args: true,
+    },
+    CommandSpec {
         name: "git",
         description: "Git diff, stage, commit and push",
         usage: "/git [status|diff|commit|push]",
@@ -148,6 +160,12 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         name: "plan",
         description: "Toggle read-only plan mode",
         usage: "/plan",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "plugins",
+        description: "List loaded plugins and extensions",
+        usage: "/plugins",
         takes_args: false,
     },
     CommandSpec {
@@ -300,6 +318,10 @@ pub enum Command {
     Export(String),
     /// `/git [subcommand]`
     Git(String),
+    /// `/gh [status|prs|issues|releases|pr <title>]` and `/github`
+    GitHub(String),
+    /// `/cf [status|deploy]` and `/cloudflare`
+    Cloudflare(String),
     /// `/agents [id]`
     Agents(String),
     /// `/mcp`
@@ -363,6 +385,8 @@ impl Command {
             Self::Rewind(_) => "rewind",
             Self::Export(_) => "export",
             Self::Git(_) => "git",
+            Self::GitHub(_) => "gh",
+            Self::Cloudflare(_) => "cf",
             Self::Agents(_) => "agents",
             Self::Mcp => "mcp",
             Self::Skills(_) => "skills",
@@ -400,6 +424,8 @@ impl Command {
             | Self::Rewind(args)
             | Self::Export(args)
             | Self::Git(args)
+            | Self::GitHub(args)
+            | Self::Cloudflare(args)
             | Self::Agents(args)
             | Self::Skills(args)
             | Self::Queue(args)
@@ -430,6 +456,8 @@ impl Command {
             "rewind" => Self::Rewind(args),
             "export" => Self::Export(args),
             "git" => Self::Git(args),
+            "gh" | "github" => Self::GitHub(args),
+            "cf" | "cloudflare" => Self::Cloudflare(args),
             "agents" => Self::Agents(args),
             "mcp" => Self::Mcp,
             "skills" => Self::Skills(args),
@@ -583,8 +611,8 @@ mod tests {
         assert_eq!(names, original);
         for required in [
             "help", "model", "effort", "mode", "yolo", "plan", "clear", "compact", "sessions",
-            "fork", "rewind", "export", "git", "agents", "mcp", "skills", "queue", "cost",
-            "theme", "setup", "quit",
+            "fork", "rewind", "export", "git", "gh", "cf", "agents", "mcp", "skills", "queue",
+            "cost", "theme", "setup", "plugins", "quit",
         ] {
             assert!(find_spec(required).is_some(), "missing {required}");
         }
@@ -607,6 +635,26 @@ mod tests {
         assert_eq!(
             parse("/plugins", &[]).unwrap(),
             Parsed::Builtin(Command::Ext)
+        );
+        assert_eq!(
+            parse("/gh prs", &[]).unwrap(),
+            Parsed::Builtin(Command::GitHub("prs".into()))
+        );
+        assert_eq!(
+            parse("/github status", &[]).unwrap(),
+            Parsed::Builtin(Command::GitHub("status".into()))
+        );
+        assert_eq!(
+            parse("/gh pr Add the sidebar", &[]).unwrap(),
+            Parsed::Builtin(Command::GitHub("pr Add the sidebar".into()))
+        );
+        assert_eq!(
+            parse("/cf deploy", &[]).unwrap(),
+            Parsed::Builtin(Command::Cloudflare("deploy".into()))
+        );
+        assert_eq!(
+            parse("/cloudflare", &[]).unwrap(),
+            Parsed::Builtin(Command::Cloudflare(String::new()))
         );
         assert_eq!(parse("/help", &[]).unwrap(), Parsed::Builtin(Command::Help));
         assert_eq!(parse("  ", &[]), Err(CommandError::Empty));
@@ -650,6 +698,9 @@ mod tests {
         let items = help_items(&[custom("review", "x")]);
         assert!(items.iter().any(|item| item.name == "review"));
         assert!(items.iter().any(|item| item.name == "model"));
+        assert!(items.iter().any(|item| item.name == "gh"));
+        assert!(items.iter().any(|item| item.name == "cf"));
+        assert!(items.iter().any(|item| item.name == "plugins"));
         let model = items.iter().find(|item| item.name == "model").unwrap();
         assert!(model.takes_args);
         assert_eq!(model.usage, "/model [name]");

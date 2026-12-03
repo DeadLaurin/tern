@@ -32,7 +32,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use tern_checkpoint::{RestoreResult, Store as CheckpointStore, TurnInfo};
 use tern_config::Config;
 use tern_context::SlashCommand;
-use tern_provider::Usage;
+use tern_integrations::cloudflare::CloudflareStatus;
+use tern_integrations::github::GitHubStatus;
+use tern_provider::{BalanceInfo, Usage};
 use tern_session::Store as SessionStore;
 use tern_theme::LoadedTheme;
 use tern_tools::{TODO_CANCELLED, TODO_COMPLETED, TODO_IN_PROGRESS, TodoItem, TodoStore};
@@ -44,15 +46,13 @@ use crate::clipboard;
 use crate::commands::{self, Command, Parsed};
 use crate::editor::Editor;
 use crate::markdown::{self, MarkdownOptions};
-use crate::modals::{draw_panel, Modal, ModalAction};
+use crate::modals::{Modal, ModalAction, draw_panel};
 use crate::panels::{
     McpModal, McpServerRow, ModelChoice, RewindModal, RewindTurn, SessionRow, SessionsModal,
     SkillRow, SkillsModal, TextModal,
 };
-use crate::setup_modal::{provider_options, SetupModal, SetupResult};
-use crate::sidebar::{
-    self, AgentRow, GitSummary, SidebarState, SidebarTarget,
-};
+use crate::setup_modal::{SetupModal, SetupResult, provider_options};
+use crate::sidebar::{self, AgentRow, GitSummary, SidebarState, SidebarTarget};
 use crate::styles::{Styles, ThemeBase};
 use crate::util::{
     ascii_only, clamp, collapse_whitespace, compact_duration_secs, display_width, format_duration,
@@ -265,6 +265,12 @@ pub type SteerHandler = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type ValueHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Callback that persists a completed provider setup.
 pub type SetupCallback = Arc<dyn Fn(SetupResult) -> Result<(), String> + Send + Sync>;
+/// Async callback that fetches the provider's remaining credit balance.
+pub type BalanceFetcher =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<BalanceInfo, String>> + Send + Sync>;
+/// Injectable clipboard transport. The returned label is shown in the status
+/// line (for example `pbcopy` or `OSC 52`); errors become `Copy failed: …`.
+pub type ClipboardWriter = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 /// A tool approval waiting for the user.
 pub struct PendingApproval {
@@ -389,6 +395,41 @@ pub enum AppMsg {
         chars: usize,
         /// Method label.
         method: String,
+    },
+    /// A provider balance snapshot (or the error from fetching it).
+    Balance {
+        /// Balance, when the fetch succeeded.
+        info: Option<BalanceInfo>,
+        /// Error text, when the fetch failed.
+        error: Option<String>,
+        /// Whether to print a detailed readout in the transcript.
+        announce: bool,
+    },
+    /// A refreshed GitHub PR/CI snapshot.
+    GitHub(Box<GitHubStatus>),
+    /// A refreshed Cloudflare Pages/Workers snapshot.
+    Cloudflare(Box<CloudflareStatus>),
+    /// Output from a `/gh` action, optionally carrying a fresh snapshot.
+    GitHubReport {
+        /// Snapshot to apply to the sidebar, when the action produced one.
+        status: Option<Box<GitHubStatus>>,
+        /// Report text.
+        text: String,
+        /// Whether the report is an error.
+        is_error: bool,
+        /// Whether to refresh the git snapshot afterwards.
+        refresh_git: bool,
+    },
+    /// Output from a `/cf` action, optionally carrying a fresh snapshot.
+    CloudflareReport {
+        /// Snapshot to apply to the sidebar, when the action produced one.
+        status: Option<Box<CloudflareStatus>>,
+        /// Report text.
+        text: String,
+        /// Whether the report is an error.
+        is_error: bool,
+        /// Whether to refresh the git snapshot afterwards.
+        refresh_git: bool,
     },
     /// Context compaction finished.
     Compacted {
@@ -575,10 +616,7 @@ impl TuiOptions {
     }
 
     /// Sets the provider-setup callback.
-    pub fn with_on_setup(
-        mut self,
-        callback: SetupCallback,
-    ) -> Self {
+    pub fn with_on_setup(mut self, callback: SetupCallback) -> Self {
         self.on_setup = Some(callback);
         self
     }
@@ -764,6 +802,18 @@ pub struct App {
     pub sidebar_hits: Vec<SidebarHit>,
     /// Whether the last copy succeeded.
     pub last_copy: Option<String>,
+    /// Injectable clipboard transport (tests never touch the real clipboard).
+    pub clipboard_writer: Option<ClipboardWriter>,
+    /// Async provider balance fetcher.
+    pub balance_fetcher: Option<BalanceFetcher>,
+    /// When the balance was last requested.
+    pub last_balance_fetch: Option<Instant>,
+    /// Number of balance fetches requested (diagnostics and tests).
+    pub balance_refreshes: u64,
+    /// Number of GitHub status fetches requested.
+    pub gh_refreshes: u64,
+    /// Number of Cloudflare status fetches requested.
+    pub cf_refreshes: u64,
     /// Editor anchor for click-drag selection.
     drag_anchor: Option<usize>,
     /// Whether provider setup is required.
@@ -797,7 +847,11 @@ impl App {
             provider: config.provider.clone(),
             effort: config.reasoning_effort.clone(),
             version: opts.version.clone(),
-            branch: opts.git.as_ref().map(|git| git.branch.clone()).unwrap_or_default(),
+            branch: opts
+                .git
+                .as_ref()
+                .map(|git| git.branch.clone())
+                .unwrap_or_default(),
             context_window: if opts.context_window == 0 {
                 1_000_000
             } else {
@@ -862,6 +916,12 @@ impl App {
             status_hits: Vec::new(),
             sidebar_hits: Vec::new(),
             last_copy: None,
+            clipboard_writer: None,
+            balance_fetcher: None,
+            last_balance_fetch: None,
+            balance_refreshes: 0,
+            gh_refreshes: 0,
+            cf_refreshes: 0,
             drag_anchor: None,
             needs_setup,
             opts,
@@ -927,6 +987,21 @@ impl App {
         self.on_permission = Some(hook);
     }
 
+    /// Sets an injectable clipboard transport.
+    pub fn set_clipboard_writer(&mut self, writer: ClipboardWriter) {
+        self.clipboard_writer = Some(writer);
+    }
+
+    /// Sets the async provider balance fetcher.
+    pub fn set_balance_fetcher(&mut self, fetcher: BalanceFetcher) {
+        self.balance_fetcher = Some(fetcher);
+    }
+
+    /// Sets the runtime used for background git/GitHub/Cloudflare/balance work.
+    pub fn set_runtime(&mut self, runtime: tokio::runtime::Handle) {
+        self.runtime = Some(runtime);
+    }
+
     /// Attaches the session store.
     pub fn set_session_store(&mut self, store: Arc<SessionStore>) {
         self.session_store = Some(store);
@@ -941,6 +1016,116 @@ impl App {
     pub fn set_todos(&mut self, store: Arc<TodoStore>) {
         self.sidebar.todos = store.items();
         self.todos = Some(store);
+    }
+
+    // ------------------------------------------------------------------
+    // Background refreshes (git, GitHub, Cloudflare, balance)
+    // ------------------------------------------------------------------
+
+    /// Spawns `future` on the attached runtime and forwards its [`AppMsg`].
+    fn spawn_task<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = AppMsg> + Send + 'static,
+    {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        runtime.spawn(async move {
+            let message = future.await;
+            let _ = sender.send(message);
+        });
+    }
+
+    /// Re-reads the git snapshot in the background.
+    pub fn refresh_git(&self) {
+        let work_dir = self.opts.work_dir.clone();
+        if work_dir.as_os_str().is_empty() {
+            return;
+        }
+        self.spawn_task(async move {
+            let status = tern_integrations::git::status(&work_dir).await;
+            AppMsg::GitStatus(git_summary(status))
+        });
+    }
+
+    /// The `owner/repo` slug of the current workspace, when known.
+    pub fn repo_slug(&self) -> String {
+        if !self.sidebar.gh.repo.is_empty() {
+            return self.sidebar.gh.repo.clone();
+        }
+        self.sidebar
+            .git
+            .as_ref()
+            .map(|git| git.repo.clone())
+            .unwrap_or_default()
+    }
+
+    /// Re-reads GitHub PR/CI status in the background.
+    pub fn refresh_github(&mut self) {
+        let work_dir = self.opts.work_dir.clone();
+        let slug = self.repo_slug();
+        if work_dir.as_os_str().is_empty() || slug.is_empty() {
+            return;
+        }
+        self.gh_refreshes = self.gh_refreshes.wrapping_add(1);
+        self.spawn_task(async move {
+            let status = tern_integrations::github::get_github_status(&work_dir, &slug).await;
+            AppMsg::GitHub(Box::new(status))
+        });
+    }
+
+    /// Re-detects Cloudflare Pages/Workers configuration and deploy status.
+    pub fn refresh_cloudflare(&mut self) {
+        let work_dir = self.opts.work_dir.clone();
+        if work_dir.as_os_str().is_empty() {
+            return;
+        }
+        self.cf_refreshes = self.cf_refreshes.wrapping_add(1);
+        self.spawn_task(async move {
+            let status = tern_integrations::cloudflare::detect_cloudflare(&work_dir).await;
+            AppMsg::Cloudflare(Box::new(status))
+        });
+    }
+
+    /// Requests a provider balance snapshot.
+    ///
+    /// `announce` prints the detailed multi-currency readout and errors in the
+    /// transcript (used by `/balance`); automatic refreshes stay quiet.
+    pub fn refresh_balance(&mut self, announce: bool) {
+        let Some(fetcher) = self.balance_fetcher.clone() else {
+            if announce {
+                self.info("Balance checking is not supported for the active provider.");
+            }
+            return;
+        };
+        if self.needs_setup {
+            if announce {
+                self.info("Configure a provider first (run /setup) to check the balance.");
+            }
+            return;
+        }
+        self.last_balance_fetch = Some(Instant::now());
+        self.balance_refreshes = self.balance_refreshes.wrapping_add(1);
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        runtime.spawn(async move {
+            let message = match fetcher().await {
+                Ok(info) => AppMsg::Balance {
+                    info: Some(info),
+                    error: None,
+                    announce,
+                },
+                Err(error) => AppMsg::Balance {
+                    info: None,
+                    error: Some(error),
+                    announce,
+                },
+            };
+            let _ = sender.send(message);
+        });
     }
 
     /// Replaces the resolved styles and base theme.
@@ -1052,6 +1237,17 @@ impl App {
                 if self.running {
                     self.status = self.running_status();
                 }
+                // Every two idle minutes the sidebar balance is refreshed,
+                // matching Go's `model.go` ticker.
+                if !self.running
+                    && !self.needs_setup
+                    && self
+                        .last_balance_fetch
+                        .map(|last| last.elapsed() >= Duration::from_secs(120))
+                        .unwrap_or(false)
+                {
+                    self.refresh_balance(false);
+                }
             }
             AppMsg::Agent(event) => self.handle_agent_event(event),
             AppMsg::Subagent(event) => self.handle_subagent_event(event),
@@ -1081,10 +1277,7 @@ impl App {
                 };
                 self.advance_queue();
             }
-            AppMsg::Approval {
-                request,
-                responder,
-            } => {
+            AppMsg::Approval { request, responder } => {
                 self.enqueue_approval(PendingApproval {
                     card: ApprovalCard::from_request(&request),
                     responder,
@@ -1103,6 +1296,11 @@ impl App {
             }
             AppMsg::GitStatus(status) => {
                 self.sidebar.branch = status.branch.clone();
+                // Seed the GitHub repository slug from git so the sidebar shows
+                // `GH owner/repo` even before the first `gh` fetch lands.
+                if !status.repo.is_empty() {
+                    self.sidebar.gh.repo = status.repo.clone();
+                }
                 if !status.is_repo {
                     self.sidebar.git = None;
                 } else {
@@ -1135,6 +1333,9 @@ impl App {
                         let status = tern_integrations::git::status(&work_dir).await;
                         let _ = sender.send(AppMsg::GitStatus(git_summary(status)));
                     });
+                    // Go refreshes GitHub and Cloudflare after every git action.
+                    self.refresh_github();
+                    self.refresh_cloudflare();
                 }
                 if is_error {
                     self.error(message);
@@ -1169,6 +1370,70 @@ impl App {
             AppMsg::Copied { chars, method } => {
                 self.last_copy = Some(method.clone());
                 self.status = format!("Copied ({chars} chars · {method})");
+            }
+            AppMsg::Balance {
+                info,
+                error,
+                announce,
+            } => {
+                if let Some(error) = error {
+                    if announce {
+                        if error.contains("not supported") {
+                            self.info("Balance checking is not supported for this provider.");
+                        } else {
+                            self.error(format!("Balance check failed: {error}"));
+                        }
+                    }
+                } else if let Some(info) = info {
+                    if announce {
+                        self.info(balance_summary(&info));
+                    }
+                    self.sidebar.balance = Some(info);
+                }
+            }
+            AppMsg::GitHub(status) => {
+                self.sidebar.gh = *status;
+            }
+            AppMsg::Cloudflare(status) => {
+                self.sidebar.cloudflare = *status;
+            }
+            AppMsg::GitHubReport {
+                status,
+                text,
+                is_error,
+                refresh_git,
+            } => {
+                if let Some(status) = status {
+                    self.sidebar.gh = *status;
+                }
+                if is_error {
+                    self.error(text);
+                } else if !text.trim().is_empty() {
+                    self.info(text);
+                }
+                if refresh_git {
+                    self.refresh_git();
+                    self.refresh_github();
+                }
+            }
+            AppMsg::CloudflareReport {
+                status,
+                text,
+                is_error,
+                refresh_git,
+            } => {
+                if let Some(status) = status {
+                    self.sidebar.cloudflare = *status;
+                }
+                if is_error {
+                    self.error(text);
+                } else if !text.trim().is_empty() {
+                    self.info(text);
+                }
+                if refresh_git {
+                    self.refresh_git();
+                    self.refresh_cloudflare();
+                }
             }
             AppMsg::Compacted {
                 before,
@@ -1475,6 +1740,10 @@ impl App {
             _ => "Ready".to_string(),
         };
         self.advance_queue();
+        // A completed turn always resolves the balance, like Go's turnDoneMsg.
+        if !self.running && !self.needs_setup {
+            self.refresh_balance(false);
+        }
     }
 
     fn advance_queue(&mut self) {
@@ -1494,7 +1763,10 @@ impl App {
         }
         if self.approval.is_some() || self.ask.is_some() {
             self.approval_queue.push_back(pending);
-            self.status = format!("Waiting for approval ({} queued)", self.approval_queue.len());
+            self.status = format!(
+                "Waiting for approval ({} queued)",
+                self.approval_queue.len()
+            );
             return;
         }
         self.show_approval(pending);
@@ -1561,7 +1833,8 @@ impl App {
             crossterm::event::Event::Key(key) => self.handle_key(key),
             crossterm::event::Event::Mouse(mouse) => self.handle_mouse(mouse),
             crossterm::event::Event::Paste(text) => self.handle_paste(&text),
-            crossterm::event::Event::Resize(_, _) | crossterm::event::Event::FocusGained
+            crossterm::event::Event::Resize(_, _)
+            | crossterm::event::Event::FocusGained
             | crossterm::event::Event::FocusLost => {}
         }
     }
@@ -1613,6 +1886,16 @@ impl App {
         }
 
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl+C copies an active editor selection without touching the
+            // draft, cancelling a turn, or arming quit.
+            if self.editor.selection().is_some() {
+                let selected = self.editor.selected_text();
+                if !selected.trim().is_empty() {
+                    self.copy_text(&selected);
+                }
+                self.editor.clear_selection();
+                return;
+            }
             self.handle_ctrl_c();
             return;
         }
@@ -1791,9 +2074,7 @@ impl App {
             ModalAction::Git(action) => self.perform_git(action),
             ModalAction::Peek(id) => {
                 if let Some(agent) = self.agents.iter().find(|agent| agent.id == id).cloned() {
-                    self.modal = Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(
-                        agent,
-                    )));
+                    self.modal = Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(agent)));
                 }
             }
             ModalAction::CancelAgent(id) => {
@@ -2012,15 +2293,21 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.handle_left_click(mouse.column, mouse.row);
             }
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.handle_right_click(mouse.column, mouse.row);
+            }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.in_editor(mouse.column, mouse.row) {
-                    let offset = self.editor_offset(mouse.column, mouse.row);
-                    let anchor = self.drag_anchor.unwrap_or(offset);
+                if let Some(anchor) = self.drag_anchor {
+                    // Dragging may leave the editor; the offset clamps to the
+                    // last wrapped row so a fast drag still selects to the end.
+                    let offset = self.editor_offset_clamped(mouse.column, mouse.row);
                     self.editor.set_selection(anchor, offset);
                     self.editor.set_cursor(offset);
                 }
             }
-            MouseEventKind::Up(MouseButton::Left) => {}
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.finish_editor_drag();
+            }
             _ => {}
         }
     }
@@ -2041,6 +2328,20 @@ impl App {
         self.editor.offset_at(local_row, local_column)
     }
 
+    /// Like [`Self::editor_offset`], but clamps coordinates into the editor so
+    /// a drag that leaves the box still extends the selection.
+    fn editor_offset_clamped(&self, column: u16, row: u16) -> usize {
+        let inner = self.layout.editor_inner;
+        if Layout::is_empty(inner) {
+            return self.editor.cursor();
+        }
+        // Only clamp the top/left edges: rows below the box must stay beyond
+        // the last rendered row so `offset_at` clamps to the buffer end.
+        let x = column.max(inner.x);
+        let y = row.max(inner.y);
+        self.editor_offset(x, y)
+    }
+
     fn handle_left_click(&mut self, column: u16, row: u16) {
         if self.in_editor(column, row) {
             let offset = self.editor_offset(column, row);
@@ -2049,6 +2350,7 @@ impl App {
             self.drag_anchor = Some(offset);
             return;
         }
+        self.drag_anchor = None;
         if let Some(sidebar_rect) = self.layout.sidebar
             && column >= sidebar_rect.x
             && column < sidebar_rect.x + sidebar_rect.width
@@ -2068,11 +2370,11 @@ impl App {
                     }
                     SidebarTarget::GitOpen => self.open_git_picker(None),
                     SidebarTarget::Agent(id) => {
-                        if let Some(agent) = self.agents.iter().find(|agent| agent.id == id).cloned()
+                        if let Some(agent) =
+                            self.agents.iter().find(|agent| agent.id == id).cloned()
                         {
-                            self.modal = Some(Modal::Peek(
-                                crate::agents_panel::AgentPeekModal::new(agent),
-                            ));
+                            self.modal =
+                                Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(agent)));
                         }
                     }
                 }
@@ -2097,7 +2399,9 @@ impl App {
 
     fn scroll_transcript(&mut self, delta: isize) {
         let height = self.layout.transcript.height as usize;
-        let total = self.transcript_lines(self.layout.transcript.width as usize).len();
+        let total = self
+            .transcript_lines(self.layout.transcript.width as usize)
+            .len();
         let max_scroll = total.saturating_sub(height);
         let current = if self.follow_tail {
             max_scroll
@@ -2175,7 +2479,10 @@ impl App {
         }
         if let (Some(agent), Some(runtime)) = (self.agent.clone(), self.runtime.clone()) {
             runtime.spawn(async move {
-                match agent.run_turn(request.text, Vec::new(), request.cancel).await {
+                match agent
+                    .run_turn(request.text, Vec::new(), request.cancel)
+                    .await
+                {
                     Ok(result) => {
                         let _ = request.sender.send(AppMsg::TurnDone {
                             turn: request.turn,
@@ -2329,7 +2636,11 @@ impl App {
                 } else if args.is_empty() {
                     self.open_model_picker();
                 } else {
-                    let name = args.split_whitespace().next().unwrap_or_default().to_string();
+                    let name = args
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
                     self.apply_model(&name);
                     self.info(format!("Model set to {name}."));
                 }
@@ -2373,9 +2684,7 @@ impl App {
                     self.error("Cannot compact while a turn is running. Press Ctrl+C first.");
                     return;
                 }
-                if let (Some(agent), Some(runtime)) =
-                    (self.agent.clone(), self.runtime.clone())
-                {
+                if let (Some(agent), Some(runtime)) = (self.agent.clone(), self.runtime.clone()) {
                     let sender = self.sender.clone();
                     let instructions = args.clone();
                     runtime.spawn(async move {
@@ -2389,9 +2698,8 @@ impl App {
                                 });
                             }
                             Err(error) => {
-                                let _ = sender.send(AppMsg::Error(format!(
-                                    "compaction failed: {error}"
-                                )));
+                                let _ = sender
+                                    .send(AppMsg::Error(format!("compaction failed: {error}")));
                             }
                         }
                     });
@@ -2451,9 +2759,7 @@ impl App {
                 } else if let Some(agent) =
                     self.agents.iter().find(|agent| agent.id == args).cloned()
                 {
-                    self.modal = Some(Modal::Peek(
-                        crate::agents_panel::AgentPeekModal::new(agent),
-                    ));
+                    self.modal = Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(agent)));
                 } else {
                     self.error(format!("No sub-agent {args}."));
                 }
@@ -2576,9 +2882,9 @@ impl App {
                     self.error("Checkpoints are not enabled for this session.");
                 }
             }
-            Command::Balance => {
-                self.info("Balance checking is not supported for the active provider.");
-            }
+            Command::Balance => self.refresh_balance(true),
+            Command::GitHub(_) => self.handle_github(&args),
+            Command::Cloudflare(_) => self.handle_cloudflare(&args),
             Command::Changelog => {
                 let modal = TextModal::new(
                     "What's new",
@@ -2839,9 +3145,7 @@ impl App {
                     let session_id = id.to_string();
                     runtime.spawn(async move {
                         agent.switch_session(Some(session)).await;
-                        let _ = sender.send(AppMsg::Info(format!(
-                            "Resumed session {session_id}."
-                        )));
+                        let _ = sender.send(AppMsg::Info(format!("Resumed session {session_id}.")));
                     });
                     return;
                 }
@@ -2912,11 +3216,7 @@ impl App {
             self.error("Checkpoints are not enabled for this session.");
             return;
         };
-        let turns: Vec<RewindTurn> = checkpoints
-            .list()
-            .into_iter()
-            .map(turn_row)
-            .collect();
+        let turns: Vec<RewindTurn> = checkpoints.list().into_iter().map(turn_row).collect();
         if turns.is_empty() {
             self.info("No checkpointed turns.");
             return;
@@ -2946,11 +3246,7 @@ impl App {
         };
         let mut modal = crate::git_panel::GitModal::new(status);
         if let Some(path) = path
-            && let Some(index) = modal
-                .status
-                .files
-                .iter()
-                .position(|file| file.path == path)
+            && let Some(index) = modal.status.files.iter().position(|file| file.path == path)
         {
             modal.index = index;
         }
@@ -2969,17 +3265,16 @@ impl App {
         let work_dir = self.opts.work_dir.clone();
         let runtime = self.runtime.clone();
         let sender = self.sender.clone();
-        let spawn = move |future: std::pin::Pin<
-            Box<dyn std::future::Future<Output = AppMsg> + Send>,
-        >| {
-            if let Some(runtime) = runtime.clone() {
-                let sender = sender.clone();
-                runtime.spawn(async move {
-                    let msg = future.await;
-                    let _ = sender.send(msg);
-                });
-            }
-        };
+        let spawn =
+            move |future: std::pin::Pin<Box<dyn std::future::Future<Output = AppMsg> + Send>>| {
+                if let Some(runtime) = runtime.clone() {
+                    let sender = sender.clone();
+                    runtime.spawn(async move {
+                        let msg = future.await;
+                        let _ = sender.send(msg);
+                    });
+                }
+            };
         match action {
             GitAction::None | GitAction::Close => {}
             GitAction::Refresh => {
@@ -3110,10 +3405,35 @@ impl App {
                 }));
             }
             GitAction::DraftMessage | GitAction::CreatePr(_) => {
+                if let GitAction::CreatePr(title) = action {
+                    let work = work_dir.clone();
+                    spawn(Box::pin(async move {
+                        match tern_integrations::github::create_pr(&work, &title, "", "", false)
+                            .await
+                        {
+                            Ok(url) => AppMsg::GitHubReport {
+                                status: None,
+                                text: format!("Created PR: {url}"),
+                                is_error: false,
+                                refresh_git: true,
+                            },
+                            Err(error) => AppMsg::GitHubReport {
+                                status: None,
+                                text: format!("GitHub PR: {error}"),
+                                is_error: true,
+                                refresh_git: false,
+                            },
+                        }
+                    }));
+                    if let Some(Modal::Git(modal)) = &mut self.modal {
+                        modal.busy = true;
+                    }
+                    return;
+                }
                 if let Some(Modal::Git(modal)) = &mut self.modal {
                     modal.busy = false;
                     modal.set_feedback(
-                        "Not available in this build. Use `gh pr create` instead.",
+                        "Drafting is unavailable in this build. Write a message and commit.",
                         true,
                     );
                 }
@@ -3121,13 +3441,214 @@ impl App {
         }
     }
 
+    /// `/gh [status|prs|issues|releases|pr <title>]`.
+    fn handle_github(&mut self, args: &str) {
+        let args = args.trim();
+        let (sub, rest) = match args.split_once(char::is_whitespace) {
+            Some((sub, rest)) => (sub.to_ascii_lowercase(), rest.trim()),
+            None => (args.to_ascii_lowercase(), ""),
+        };
+        let work_dir = self.opts.work_dir.clone();
+        if work_dir.as_os_str().is_empty() {
+            self.error("GitHub actions need a workspace directory.");
+            return;
+        }
+        match sub.as_str() {
+            "pr" if !rest.is_empty() => {
+                // `/gh pr <title>` creates a pull request for the current branch.
+                let title = rest.to_string();
+                self.status = format!(
+                    "Creating PR: {}…",
+                    truncate(&collapse_whitespace(&title), 40)
+                );
+                self.spawn_task(async move {
+                    match tern_integrations::github::create_pr(&work_dir, &title, "", "", false)
+                        .await
+                    {
+                        Ok(url) => AppMsg::GitHubReport {
+                            status: None,
+                            text: format!("Created PR: {url}"),
+                            is_error: false,
+                            refresh_git: true,
+                        },
+                        Err(error) => AppMsg::GitHubReport {
+                            status: None,
+                            text: format!("GitHub PR: {error}"),
+                            is_error: true,
+                            refresh_git: false,
+                        },
+                    }
+                });
+            }
+            "prs" | "pr" => {
+                self.gh_refreshes = self.gh_refreshes.wrapping_add(1);
+                self.status = "Fetching GitHub pull requests…".to_string();
+                self.spawn_task(async move {
+                    match tern_integrations::github::list_prs(&work_dir, 10).await {
+                        Ok(prs) if prs.is_empty() => AppMsg::GitHubReport {
+                            status: None,
+                            text: "No open pull requests.".to_string(),
+                            is_error: false,
+                            refresh_git: false,
+                        },
+                        Ok(prs) => {
+                            let lines: Vec<String> = prs
+                                .iter()
+                                .map(|pr| format!("#{0} {1} ({2})", pr.number, pr.title, pr.url))
+                                .collect();
+                            AppMsg::GitHubReport {
+                                status: None,
+                                text: format!("Open PRs:\n{}", lines.join("\n")),
+                                is_error: false,
+                                refresh_git: false,
+                            }
+                        }
+                        Err(error) => AppMsg::GitHubReport {
+                            status: None,
+                            text: format!("GitHub PRs: {error}"),
+                            is_error: true,
+                            refresh_git: false,
+                        },
+                    }
+                });
+            }
+            "issues" | "issue" => {
+                self.gh_refreshes = self.gh_refreshes.wrapping_add(1);
+                self.status = "Fetching GitHub issues…".to_string();
+                self.spawn_task(async move {
+                    match tern_integrations::github::list_issues(&work_dir, 10).await {
+                        Ok(issues) if issues.is_empty() => AppMsg::GitHubReport {
+                            status: None,
+                            text: "No open issues.".to_string(),
+                            is_error: false,
+                            refresh_git: false,
+                        },
+                        Ok(issues) => {
+                            let lines: Vec<String> = issues
+                                .iter()
+                                .map(|issue| {
+                                    format!("#{0} {1} ({2})", issue.number, issue.title, issue.url)
+                                })
+                                .collect();
+                            AppMsg::GitHubReport {
+                                status: None,
+                                text: format!("Open issues:\n{}", lines.join("\n")),
+                                is_error: false,
+                                refresh_git: false,
+                            }
+                        }
+                        Err(error) => AppMsg::GitHubReport {
+                            status: None,
+                            text: format!("GitHub issues: {error}"),
+                            is_error: true,
+                            refresh_git: false,
+                        },
+                    }
+                });
+            }
+            "releases" | "release" => {
+                self.gh_refreshes = self.gh_refreshes.wrapping_add(1);
+                self.status = "Fetching GitHub releases…".to_string();
+                self.spawn_task(async move {
+                    match tern_integrations::github::list_releases(&work_dir, 10).await {
+                        Ok(releases) if releases.is_empty() => AppMsg::GitHubReport {
+                            status: None,
+                            text: "No releases found.".to_string(),
+                            is_error: false,
+                            refresh_git: false,
+                        },
+                        Ok(releases) => {
+                            let mut lines = Vec::new();
+                            for release in &releases {
+                                let mut tag = release.tag_name.clone();
+                                if release.is_latest {
+                                    tag.push_str(" [latest]");
+                                }
+                                lines.push(tag);
+                            }
+                            AppMsg::GitHubReport {
+                                status: None,
+                                text: format!("Releases:\n{}", lines.join("\n")),
+                                is_error: false,
+                                refresh_git: false,
+                            }
+                        }
+                        Err(error) => AppMsg::GitHubReport {
+                            status: None,
+                            text: format!("GitHub releases: {error}"),
+                            is_error: true,
+                            refresh_git: false,
+                        },
+                    }
+                });
+            }
+            _ => {
+                let slug = self.repo_slug();
+                if slug.is_empty() {
+                    self.info("No GitHub remote detected for this workspace.");
+                    return;
+                }
+                self.gh_refreshes = self.gh_refreshes.wrapping_add(1);
+                self.status = "Fetching GitHub status…".to_string();
+                self.spawn_task(async move {
+                    let status =
+                        tern_integrations::github::get_github_status(&work_dir, &slug).await;
+                    let text = tern_integrations::github::format_github_summary(&status);
+                    AppMsg::GitHubReport {
+                        status: Some(Box::new(status)),
+                        text,
+                        is_error: false,
+                        refresh_git: false,
+                    }
+                });
+            }
+        }
+    }
+
+    /// `/cf [status|deploy]`.
+    fn handle_cloudflare(&mut self, args: &str) {
+        let work_dir = self.opts.work_dir.clone();
+        if work_dir.as_os_str().is_empty() {
+            self.error("Cloudflare actions need a workspace directory.");
+            return;
+        }
+        if args.trim().eq_ignore_ascii_case("deploy") {
+            self.status = "Deploying to Cloudflare…".to_string();
+            self.spawn_task(async move {
+                match tern_integrations::cloudflare::deploy_cloudflare(&work_dir).await {
+                    Ok(output) => AppMsg::CloudflareReport {
+                        status: None,
+                        text: output,
+                        is_error: false,
+                        refresh_git: true,
+                    },
+                    Err(error) => AppMsg::CloudflareReport {
+                        status: None,
+                        text: format!("Cloudflare deploy: {error}"),
+                        is_error: true,
+                        refresh_git: false,
+                    },
+                }
+            });
+            return;
+        }
+        self.cf_refreshes = self.cf_refreshes.wrapping_add(1);
+        self.status = "Fetching Cloudflare status…".to_string();
+        self.spawn_task(async move {
+            let status = tern_integrations::cloudflare::detect_cloudflare(&work_dir).await;
+            let text = tern_integrations::cloudflare::format_cloudflare_summary(&status);
+            AppMsg::CloudflareReport {
+                status: Some(Box::new(status)),
+                text,
+                is_error: false,
+                refresh_git: false,
+            }
+        });
+    }
+
     fn load_skill(&mut self, name: &str) {
         let config_dir = self.opts.config_dir.clone();
-        match tern_context::skills::load_skill(
-            &self.opts.work_dir,
-            config_dir.as_deref(),
-            name,
-        ) {
+        match tern_context::skills::load_skill(&self.opts.work_dir, config_dir.as_deref(), name) {
             Ok(skill) => {
                 self.modal = None;
                 self.info(format!("# {}\n\n{}", skill.meta.name, skill.body));
@@ -3256,16 +3777,85 @@ impl App {
         }
     }
 
+    /// Right-click: copy the editor selection, the whole unsent draft, or the
+    /// transcript entry under the pointer.
+    fn handle_right_click(&mut self, column: u16, row: u16) {
+        if self.in_editor(column, row) {
+            let selected = self.editor.selected_text();
+            let text = if !selected.trim().is_empty() {
+                selected
+            } else {
+                self.editor.value()
+            };
+            if text.trim().is_empty() {
+                self.status = "Draft prompt is empty".to_string();
+                return;
+            }
+            self.copy_text(&text);
+            return;
+        }
+        let transcript = self.layout.transcript;
+        if Layout::is_empty(transcript)
+            || column < transcript.x
+            || column >= transcript.x + transcript.width
+            || row < transcript.y
+            || row >= transcript.y + transcript.height
+        {
+            return;
+        }
+        let doc_line = (row - transcript.y) as usize + self.transcript_scroll;
+        let text = self
+            .transcript_copy_text(doc_line, transcript.width as usize)
+            .or_else(|| self.last_assistant_text());
+        match text {
+            Some(text) => self.copy_text(&text),
+            None => self.status = "Nothing to copy yet".to_string(),
+        }
+    }
+
+    /// The copy payload of the transcript entry covering `doc_line`.
+    fn transcript_copy_text(&self, doc_line: usize, width: usize) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let width = width.max(20);
+        let mut offset = 0usize;
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 {
+                offset += 1;
+            }
+            let count = self.entry_lines(entry, width).len();
+            if doc_line >= offset && doc_line < offset + count {
+                return entry_copy_text(entry);
+            }
+            offset += count;
+        }
+        None
+    }
+
+    /// Finishes a left-drag in the editor, copying any live selection.
+    fn finish_editor_drag(&mut self) {
+        if self.drag_anchor.take().is_none() {
+            return;
+        }
+        let selected = self.editor.selected_text();
+        if !selected.trim().is_empty() {
+            self.copy_text(&selected);
+        }
+    }
+
     /// Copies text to the clipboard, falling back to OSC 52.
     pub fn copy_text(&mut self, text: &str) {
-        match clipboard::copy(text) {
+        let result = match &self.clipboard_writer {
+            Some(writer) => writer(text),
+            None => clipboard::copy(text)
+                .map(|method| method.label().to_string())
+                .map_err(|error| error.to_string()),
+        };
+        match result {
             Ok(method) => {
-                self.last_copy = Some(method.label().to_string());
-                self.status = format!(
-                    "Copied {} chars ({})",
-                    text.chars().count(),
-                    method.label()
-                );
+                self.last_copy = Some(method.clone());
+                self.status = format!("Copied ({} chars · {method})", text.chars().count());
             }
             Err(error) => {
                 self.status = format!("Copy failed: {error}");
@@ -3387,7 +3977,11 @@ impl App {
                 format_tokens_per_sec(self.sidebar.tokens_per_sec)
             )
         } else {
-            format!("{} Thinking… {}", spinner(self.spinner), format_duration(elapsed))
+            format!(
+                "{} Thinking… {}",
+                spinner(self.spinner),
+                format_duration(elapsed)
+            )
         }
     }
 
@@ -3397,9 +3991,7 @@ impl App {
 
     fn sync_slash_menu(&mut self) {
         let value = self.editor.value();
-        if !value.starts_with('/')
-            || value.contains('\n')
-            || value.chars().any(char::is_whitespace)
+        if !value.starts_with('/') || value.contains('\n') || value.chars().any(char::is_whitespace)
         {
             self.clear_slash_menu();
             return;
@@ -3435,7 +4027,10 @@ impl App {
         let value = self.editor.value();
         let token = value.split_whitespace().next().unwrap_or("").to_string();
         let prefix = token.trim_start_matches('/');
-        if let Some(name) = self.editor.suggestions().get(self.editor.suggestion_index())
+        if let Some(name) = self
+            .editor
+            .suggestions()
+            .get(self.editor.suggestion_index())
             && value == token
             && name.starts_with(prefix)
         {
@@ -3484,10 +4079,9 @@ impl App {
                 let marker = if styles.plain { "> " } else { "❯ " };
                 let rail = if styles.plain { "| " } else { "┃ " };
                 let mut out = Vec::new();
-                for (index, part) in
-                    crate::util::wrap_plain(&entry.text, width.saturating_sub(4))
-                        .iter()
-                        .enumerate()
+                for (index, part) in crate::util::wrap_plain(&entry.text, width.saturating_sub(4))
+                    .iter()
+                    .enumerate()
                 {
                     let mut spans = Vec::new();
                     if index == 0 {
@@ -3523,10 +4117,7 @@ impl App {
                     for line in body {
                         let mut spans = vec![Span::styled("  │ ", styles.border())];
                         for span in line.spans {
-                            spans.push(Span::styled(
-                                span.content.into_owned(),
-                                styles.reasoning(),
-                            ));
+                            spans.push(Span::styled(span.content.into_owned(), styles.reasoning()));
                         }
                         out.push(Line::from(spans));
                     }
@@ -3606,8 +4197,9 @@ impl App {
             EntryKind::Error => {
                 let marker = if styles.plain { "! " } else { "✗ " };
                 let mut out = Vec::new();
-                for (index, line) in
-                    crate::util::wrap_plain(&entry.text, width.saturating_sub(2)).iter().enumerate()
+                for (index, line) in crate::util::wrap_plain(&entry.text, width.saturating_sub(2))
+                    .iter()
+                    .enumerate()
                 {
                     out.push(Line::from(Span::styled(
                         if index == 0 {
@@ -3623,8 +4215,9 @@ impl App {
             EntryKind::Info => {
                 let marker = if styles.plain { "- " } else { "• " };
                 let mut out = Vec::new();
-                for (index, line) in
-                    crate::util::wrap_plain(&entry.text, width.saturating_sub(2)).iter().enumerate()
+                for (index, line) in crate::util::wrap_plain(&entry.text, width.saturating_sub(2))
+                    .iter()
+                    .enumerate()
                 {
                     let mut spans = Vec::new();
                     if index == 0 {
@@ -3870,13 +4463,19 @@ impl App {
         let width = layout.notice.width as usize;
         let line = if self.running {
             let spin = spinner(self.spinner);
-            let msg = truncate(self.status.trim(), width.saturating_sub(display_width(spin) + 1));
+            let msg = truncate(
+                self.status.trim(),
+                width.saturating_sub(display_width(spin) + 1),
+            );
             Line::from(vec![
                 Span::styled(format!("{spin} "), styles.amber()),
                 Span::styled(msg, styles.muted()),
             ])
         } else {
-            Line::from(Span::styled(truncate(self.status.trim(), width), styles.muted()))
+            Line::from(Span::styled(
+                truncate(self.status.trim(), width),
+                styles.muted(),
+            ))
         };
         frame.render_widget(Paragraph::new(line), layout.notice);
     }
@@ -4163,7 +4762,9 @@ fn add_usage(total: &Usage, delta: &Usage) -> Usage {
         prompt_cache_miss_tokens: total
             .prompt_cache_miss_tokens
             .saturating_add(delta.prompt_cache_miss_tokens),
-        reasoning_tokens: total.reasoning_tokens.saturating_add(delta.reasoning_tokens),
+        reasoning_tokens: total
+            .reasoning_tokens
+            .saturating_add(delta.reasoning_tokens),
     }
 }
 
@@ -4177,6 +4778,49 @@ fn turn_row(turn: TurnInfo) -> RewindTurn {
 }
 
 /// Converts an integrations git status into the sidebar summary.
+/// The payload a right-click places on the clipboard for one entry.
+///
+/// Tool entries prefer their output, then their arguments; every other entry
+/// copies its text. Mirrors Go's `entryCopyText` in `mouse.go`.
+fn entry_copy_text(entry: &Entry) -> Option<String> {
+    if entry.kind == EntryKind::Tool {
+        if !entry.output.trim().is_empty() {
+            return Some(entry.output.clone());
+        }
+        let args = entry.args.trim();
+        if !args.is_empty() && args != "{}" && args != "null" {
+            return Some(entry.args.clone());
+        }
+        return None;
+    }
+    if entry.text.trim().is_empty() {
+        None
+    } else {
+        Some(entry.text.clone())
+    }
+}
+
+/// The detailed `/balance` readout, including multi-currency totals.
+fn balance_summary(info: &BalanceInfo) -> String {
+    let mut detail = format!("Balance ({}): {}", info.provider, info.format_compact());
+    if info.total > 0.0 {
+        detail.push_str(&format!(
+            " (used {:.2} / {:.2} {})",
+            info.used, info.total, info.currency
+        ));
+    } else if info.granted > 0.0 || info.topped_up > 0.0 {
+        detail.push_str(&format!(
+            " (granted {:.2} · topped up {:.2} {})",
+            info.granted, info.topped_up, info.currency
+        ));
+    }
+    if !info.note.is_empty() {
+        detail.push_str(" · ");
+        detail.push_str(&info.note);
+    }
+    detail
+}
+
 pub fn git_summary(status: tern_integrations::git::GitStatus) -> GitSummary {
     GitSummary {
         is_repo: status.is_repo,
@@ -4200,15 +4844,25 @@ pub fn git_summary(status: tern_integrations::git::GitStatus) -> GitSummary {
     }
 }
 
-fn sidebar_hit_test(
-    state: &SidebarState,
-    lines: &[Line<'_>],
-    rect: Rect,
-) -> Vec<SidebarHit> {
+fn sidebar_hit_test(state: &SidebarState, lines: &[Line<'_>], rect: Rect) -> Vec<SidebarHit> {
     let mut hits = Vec::new();
     for (row, line) in lines.iter().enumerate() {
-        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         if text.contains("Diff · Commit") {
+            hits.push(SidebarHit {
+                row,
+                target: SidebarTarget::GitOpen,
+                start: rect.x,
+                end: rect.x + rect.width,
+            });
+            continue;
+        }
+        // GitHub and Cloudflare rows open the git panel too.
+        if text.trim_start().starts_with("GH ") || text.trim_start().starts_with("CF ") {
             hits.push(SidebarHit {
                 row,
                 target: SidebarTarget::GitOpen,
@@ -4556,7 +5210,11 @@ mod tests {
         assert!(!app.running);
         assert!(app.hold_queue);
         assert_eq!(app.queued.len(), 1);
-        assert!(app.entries.iter().any(|entry| entry.text.contains("Turn cancelled")));
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("Turn cancelled"))
+        );
         app.handle_key(ctrl('c'));
         assert!(app.quit_armed);
         assert!(!app.should_quit());
@@ -4579,7 +5237,11 @@ mod tests {
         assert_eq!(steers.lock().unwrap().as_slice(), &["focus on tests"]);
         assert!(app.editor.value().is_empty());
         assert!(app.pending_steers.contains(&"focus on tests".to_string()));
-        assert!(app.entries.iter().any(|entry| entry.text.contains("Steering")));
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("Steering"))
+        );
     }
 
     #[test]
@@ -4818,7 +5480,9 @@ mod tests {
         let text = screen(&mut app, 110, 34);
         assert!(text.contains("Provider"));
         app.handle_key(key(KeyCode::Char('1')));
-        assert!(matches!(&app.modal, Some(Modal::Setup(modal)) if modal.step == crate::setup_modal::SetupStep::Configure));
+        assert!(
+            matches!(&app.modal, Some(Modal::Setup(modal)) if modal.step == crate::setup_modal::SetupStep::Configure)
+        );
         type_text(&mut app, "sk-test-key");
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.needs_setup);
@@ -4927,7 +5591,11 @@ mod tests {
         type_text(&mut app, "hello");
         screen(&mut app, 90, 24);
         let inner = app.layout.editor_inner;
-        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), inner.x + 4, inner.y));
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 4,
+            inner.y,
+        ));
         assert_eq!(app.editor.cursor(), 2);
         type_text(&mut app, "X");
         assert_eq!(app.editor.value(), "heXllo");
@@ -4962,6 +5630,443 @@ mod tests {
             app.layout.status.y,
         ));
         assert!(app.sidebar_hidden);
+    }
+
+    fn fake_clipboard() -> (ClipboardWriter, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let writer: ClipboardWriter = Arc::new(move |text: &str| {
+            sink.lock().unwrap().push(text.to_string());
+            Ok("test".to_string())
+        });
+        (writer, log)
+    }
+
+    fn copied(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    fn gh_status_with_pr() -> GitHubStatus {
+        GitHubStatus {
+            available: true,
+            gh_installed: true,
+            repo: "acme/tern".into(),
+            pr: Some(tern_integrations::github::PullRequestInfo {
+                number: 42,
+                title: "Add sidebar".into(),
+                state: "OPEN".into(),
+                checks_state: "passing".into(),
+                ..tern_integrations::github::PullRequestInfo::default()
+            }),
+            ..GitHubStatus::default()
+        }
+    }
+
+    fn cf_status() -> CloudflareStatus {
+        CloudflareStatus {
+            detected: true,
+            kind: "pages".into(),
+            project_name: "tern-site".into(),
+            config_file: "wrangler.toml".into(),
+            ..CloudflareStatus::default()
+        }
+    }
+
+    fn multi_currency_balance() -> BalanceInfo {
+        BalanceInfo {
+            provider: "deepseek".into(),
+            currency: "CNY".into(),
+            remaining: 12.09,
+            total: 20.0,
+            used: 7.91,
+            has_limit: true,
+            available: true,
+            balances: vec![
+                tern_provider::CurrencyBalance {
+                    currency: "CNY".into(),
+                    total: 12.09,
+                    ..tern_provider::CurrencyBalance::default()
+                },
+                tern_provider::CurrencyBalance {
+                    currency: "USD".into(),
+                    total: 0.02,
+                    ..tern_provider::CurrencyBalance::default()
+                },
+            ],
+            note: "topped up recently".into(),
+            ..BalanceInfo::default()
+        }
+    }
+
+    #[test]
+    fn slash_gh_and_cf_commands_dispatch_and_report() {
+        let mut app = App::new(TuiOptions::default().with_git(git_state()));
+
+        app.handle_slash("/gh prs");
+        assert_eq!(app.gh_refreshes, 1);
+        assert!(app.status.contains("pull requests"), "{}", app.status);
+        app.handle_slash("/gh issues");
+        assert_eq!(app.gh_refreshes, 2);
+        app.handle_slash("/gh releases");
+        assert_eq!(app.gh_refreshes, 3);
+        app.handle_slash("/gh status");
+        assert_eq!(app.gh_refreshes, 4);
+        assert!(app.status.contains("GitHub status"), "{}", app.status);
+
+        app.handle_slash("/cf status");
+        assert_eq!(app.cf_refreshes, 1);
+        assert!(app.status.contains("Cloudflare status"));
+        app.handle_slash("/cf deploy");
+        assert!(app.status.contains("Deploying"), "{}", app.status);
+
+        app.handle_slash("/gh pr Add sidebar");
+        assert!(
+            app.status.starts_with("Creating PR: Add sidebar"),
+            "{}",
+            app.status
+        );
+
+        // `/plugins` is an alias for `/ext`.
+        app.handle_slash("/plugins");
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("Extensions:")),
+            "{:#?}",
+            app.entries
+        );
+    }
+
+    #[test]
+    fn gh_status_without_a_remote_reports_cleanly() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_slash("/gh status");
+        assert_eq!(app.gh_refreshes, 0);
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("No GitHub remote detected")),
+            "{:#?}",
+            app.entries
+        );
+    }
+
+    #[test]
+    fn github_and_cloudflare_messages_render_in_the_sidebar() {
+        let mut app = App::new(TuiOptions::default().with_git(git_state()));
+        app.handle_msg(AppMsg::GitHub(Box::new(gh_status_with_pr())));
+        app.handle_msg(AppMsg::Cloudflare(Box::new(cf_status())));
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("GH PR #42 · passing"), "{text}");
+        assert!(text.contains("CF pages · tern-site"), "{text}");
+        // The diff row, the GH row and the CF row all open the git panel.
+        assert!(
+            app.sidebar_hits
+                .iter()
+                .filter(|hit| hit.target == SidebarTarget::GitOpen)
+                .count()
+                >= 3
+        );
+
+        app.handle_msg(AppMsg::GitHubReport {
+            status: Some(Box::new(GitHubStatus {
+                gh_installed: true,
+                repo: "acme/tern".into(),
+                ..GitHubStatus::default()
+            })),
+            text: "GitHub: acme/tern".into(),
+            is_error: false,
+            refresh_git: false,
+        });
+        assert_eq!(app.sidebar.gh.repo, "acme/tern");
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("GitHub: acme/tern"))
+        );
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("GH acme/tern"), "{text}");
+
+        app.handle_msg(AppMsg::CloudflareReport {
+            status: None,
+            text: "Cloudflare deploy: boom".into(),
+            is_error: true,
+            refresh_git: false,
+        });
+        assert!(app.entries.iter().any(
+            |entry| entry.kind == EntryKind::Error && entry.text.contains("Cloudflare deploy")
+        ));
+    }
+
+    #[test]
+    fn mouse_click_positions_the_caret_in_multiline_and_wrapped_drafts() {
+        let mut app = App::new(TuiOptions::default());
+        app.editor.set_value("hello world\nsecond line");
+        screen(&mut app, 90, 24);
+        let inner = app.layout.editor_inner;
+        // Row 0: "hello world" (0..11), row 1 starts at 12.
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 2 + 3,
+            inner.y + 1,
+        ));
+        assert_eq!(app.editor.cursor(), 15);
+        assert_eq!(app.editor.cursor_line(), 1);
+        type_text(&mut app, "X");
+        assert_eq!(app.editor.value(), "hello world\nsecXond line");
+
+        // A soft-wrapped single line maps row 1 back into the buffer.
+        app.editor.set_value(&"a".repeat(60));
+        screen(&mut app, 60, 24);
+        let inner = app.layout.editor_inner;
+        let wrap = inner.width as usize - 2;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 5,
+            inner.y + 1,
+        ));
+        assert_eq!(app.editor.cursor(), wrap + 3);
+    }
+
+    #[test]
+    fn editor_drag_selects_and_copies_on_release() {
+        let mut app = App::new(TuiOptions::default());
+        let (writer, log) = fake_clipboard();
+        app.set_clipboard_writer(writer);
+        app.editor.set_value("hello world from tern");
+        screen(&mut app, 90, 24);
+        let inner = app.layout.editor_inner;
+        let y = inner.y;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 2 + 6,
+            y,
+        ));
+        assert_eq!(app.editor.cursor(), 6);
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            inner.x + 2 + 11,
+            y,
+        ));
+        assert_eq!(app.editor.selection(), Some((6, 11)));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 2 + 11,
+            y,
+        ));
+        assert_eq!(copied(&log), vec!["world".to_string()]);
+        assert!(app.status.starts_with("Copied (5 chars"), "{}", app.status);
+        // Auto-copy never touches the draft.
+        assert_eq!(app.editor.value(), "hello world from tern");
+    }
+
+    #[test]
+    fn editor_drag_extends_across_multiline_and_wrapped_rows() {
+        let mut app = App::new(TuiOptions::default());
+        let (writer, log) = fake_clipboard();
+        app.set_clipboard_writer(writer);
+        app.editor.set_value("one\ntwo");
+        screen(&mut app, 90, 24);
+        let inner = app.layout.editor_inner;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 2 + 1,
+            inner.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            inner.x + 2 + 2,
+            inner.y + 1,
+        ));
+        assert_eq!(app.editor.selection(), Some((1, 6)));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 2 + 2,
+            inner.y + 1,
+        ));
+        assert_eq!(copied(&log), vec!["ne\ntw".to_string()]);
+
+        // A drag that leaves the editor clamps to the final wrapped row.
+        let mut app = App::new(TuiOptions::default());
+        let (writer, log) = fake_clipboard();
+        app.set_clipboard_writer(writer);
+        app.editor.set_value(&"b".repeat(40));
+        screen(&mut app, 60, 24);
+        let inner = app.layout.editor_inner;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 2,
+            inner.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            inner.x,
+            inner.y + inner.height + 20,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x,
+            inner.y + inner.height + 20,
+        ));
+        assert_eq!(copied(&log), vec!["b".repeat(40)]);
+    }
+
+    #[test]
+    fn right_click_copies_the_draft_and_transcript_entries() {
+        let mut app = App::new(TuiOptions::default());
+        let (writer, log) = fake_clipboard();
+        app.set_clipboard_writer(writer);
+        app.editor.set_value("draft text");
+        screen(&mut app, 90, 30);
+        let inner = app.layout.editor_inner;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            inner.x + 3,
+            inner.y,
+        ));
+        assert_eq!(copied(&log), vec!["draft text".to_string()]);
+
+        // Right-click on a transcript entry copies that entry...
+        app.editor.reset();
+        app.push_entry(Entry {
+            kind: EntryKind::Assistant,
+            text: "the answer".into(),
+            ..Entry::default()
+        });
+        app.push_entry(Entry {
+            kind: EntryKind::Info,
+            text: "an info row".into(),
+            ..Entry::default()
+        });
+        screen(&mut app, 90, 30);
+        let transcript = app.layout.transcript;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            transcript.x + 1,
+            transcript.y,
+        ));
+        assert_eq!(copied(&log)[1], "the answer");
+
+        // ...while a click below the last entry falls back to the last answer.
+        let empty_row = transcript.y + transcript.height - 1;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            transcript.x + 1,
+            empty_row,
+        ));
+        assert_eq!(copied(&log)[2], "the answer");
+    }
+
+    #[test]
+    fn alt_c_and_ctrl_c_copy_without_clearing_the_draft() {
+        let mut app = App::new(TuiOptions::default());
+        let (writer, log) = fake_clipboard();
+        app.set_clipboard_writer(writer);
+        app.editor.set_value("keep this draft");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+        assert_eq!(copied(&log), vec!["keep this draft".to_string()]);
+        assert_eq!(app.editor.value(), "keep this draft");
+
+        app.editor.set_selection(5, 9);
+        app.handle_key(ctrl('c'));
+        assert_eq!(copied(&log)[1], "this");
+        assert_eq!(app.editor.value(), "keep this draft");
+        assert!(app.editor.selection().is_none());
+        assert!(!app.quit_armed);
+        assert!(!app.running);
+        assert!(!app.should_quit());
+
+        // Ctrl+C with a selection never cancels an active turn.
+        app.running = true;
+        app.editor.set_selection(0, 4);
+        app.handle_key(ctrl('c'));
+        assert!(app.running);
+        assert!(copied(&log)[2] == "keep");
+        assert_eq!(app.editor.value(), "keep this draft");
+
+        // With no selection and an empty draft, Ctrl+C arms quit as usual.
+        app.running = false;
+        app.editor.reset();
+        app.handle_key(ctrl('c'));
+        assert!(app.quit_armed);
+    }
+
+    #[test]
+    fn balance_messages_update_the_sidebar_and_the_readout() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_msg(AppMsg::Balance {
+            info: Some(multi_currency_balance()),
+            error: None,
+            announce: true,
+        });
+        assert!(app.sidebar.balance.is_some());
+        assert!(
+            app.entries.iter().any(|entry| entry.text.contains(
+                "Balance (deepseek): ¥12.09 CNY · $0.02 USD left (used 7.91 / 20.00 CNY) · topped up recently"
+            )),
+            "{:#?}",
+            app.entries
+        );
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("Bal ¥12.09 CNY · $0.02 USD left"), "{text}");
+
+        // Fetch failures only surface when the refresh was announced.
+        app.handle_msg(AppMsg::Balance {
+            info: None,
+            error: Some("network down".into()),
+            announce: false,
+        });
+        assert!(
+            !app.entries
+                .iter()
+                .any(|entry| entry.text.contains("network down"))
+        );
+        app.handle_msg(AppMsg::Balance {
+            info: None,
+            error: Some("network down".into()),
+            announce: true,
+        });
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("Balance check failed: network down"))
+        );
+    }
+
+    #[test]
+    fn balance_refreshes_on_command_turn_completion_and_idle_tick() {
+        let mut app = App::new(TuiOptions::default());
+        app.set_balance_fetcher(Arc::new(|| Box::pin(async { Ok(BalanceInfo::default()) })));
+
+        app.handle_slash("/balance");
+        assert_eq!(app.balance_refreshes, 1);
+        assert!(app.last_balance_fetch.is_some());
+
+        app.start_turn("hello".into());
+        complete_turn(&mut app);
+        assert_eq!(app.balance_refreshes, 2);
+
+        // An idle tick before two minutes does not refresh…
+        app.handle_msg(AppMsg::Tick);
+        assert_eq!(app.balance_refreshes, 2);
+        // …but one after two minutes does.
+        app.last_balance_fetch = Some(Instant::now() - Duration::from_secs(121));
+        app.handle_msg(AppMsg::Tick);
+        assert_eq!(app.balance_refreshes, 3);
+    }
+
+    #[test]
+    fn balance_without_a_provider_reports_unsupported() {
+        let mut app = App::new(TuiOptions::default());
+        app.handle_slash("/balance");
+        assert_eq!(app.balance_refreshes, 0);
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("Balance checking is not supported"))
+        );
     }
 
     #[test]
@@ -5273,13 +6378,10 @@ mod tests {
     #[test]
     fn theme_switch_and_loaded_theme_tokens_apply() {
         let mut theme = tern_theme::LoadedTheme::default();
-        theme
-            .tokens
-            .insert("--accent".into(), "#010203".into());
+        theme.tokens.insert("--accent".into(), "#010203".into());
         theme.files.push("theme.css".into());
-        let mut app = App::new(
-            TuiOptions::default().with_theme(ThemeBase::Dark, Some(theme.clone())),
-        );
+        let mut app =
+            App::new(TuiOptions::default().with_theme(ThemeBase::Dark, Some(theme.clone())));
         assert_eq!(
             app.styles.palette.accent,
             ratatui::style::Color::Rgb(1, 2, 3)
@@ -5294,6 +6396,7 @@ mod tests {
         app.handle_msg(AppMsg::GitStatus(git_state()));
         assert_eq!(app.sidebar.git.as_ref().unwrap().files.len(), 2);
         assert_eq!(app.sidebar.branch, "main");
+        assert_eq!(app.sidebar.gh.repo, "acme/tern");
         let store = Arc::new(TodoStore::new());
         store
             .replace(vec![TodoItem {

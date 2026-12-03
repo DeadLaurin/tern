@@ -578,7 +578,10 @@ mod tests {
             Palette::parse_color("#8fbc8f"),
             Some(Color::Rgb(0x8f, 0xbc, 0x8f))
         );
-        assert_eq!(Palette::parse_color("#abc"), Some(Color::Rgb(170, 187, 204)));
+        assert_eq!(
+            Palette::parse_color("#abc"),
+            Some(Color::Rgb(170, 187, 204))
+        );
         assert_eq!(
             Palette::parse_color("#112233ff"),
             Some(Color::Rgb(0x11, 0x22, 0x33))

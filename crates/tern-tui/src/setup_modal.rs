@@ -54,7 +54,10 @@ pub fn provider_options(config_dir: Option<&Path>) -> Vec<ProviderOption> {
                 "300+ models (Claude, GPT, Gemini, DeepSeek, :free tier)",
                 "OpenRouter :free models may log prompts unless disabled in privacy settings.",
             ),
-            "gemini" => ("1M context · free tier", "Gemini's free tier logs prompts for training."),
+            "gemini" => (
+                "1M context · free tier",
+                "Gemini's free tier logs prompts for training.",
+            ),
             "groq" => ("ultra-fast inference · free tier", ""),
             "openai" => ("GPT-4.1, o3, o4-mini", ""),
             "xai" => ("Grok models", ""),
@@ -409,11 +412,18 @@ impl SetupModal {
                         "{marker}{} {:<26}{}",
                         index + 1,
                         truncate(&option.display_name, 26),
-                        truncate(&format!("{}{badges}", option.note), width.saturating_sub(32))
+                        truncate(
+                            &format!("{}{badges}", option.note),
+                            width.saturating_sub(32)
+                        )
                     );
                     body.push(Line::from(Span::styled(
                         truncate(&line, width),
-                        if selected { styles.selected() } else { styles.dim() },
+                        if selected {
+                            styles.selected()
+                        } else {
+                            styles.dim()
+                        },
                     )));
                 }
             }
@@ -442,7 +452,11 @@ impl SetupModal {
                     let line = format!("{marker}{label:<10} {value}{hint}");
                     body.push(Line::from(Span::styled(
                         truncate(&line, width),
-                        if focused { styles.selected() } else { styles.text() },
+                        if focused {
+                            styles.selected()
+                        } else {
+                            styles.text()
+                        },
                     )));
                 }
                 if !option.data_notice.is_empty() {
@@ -503,7 +517,14 @@ fn mask(secret: &str) -> String {
     if secret.is_empty() {
         return String::new();
     }
-    let tail: String = secret.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = secret
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("••••{tail}")
 }
 

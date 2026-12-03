@@ -221,8 +221,13 @@ pub fn card_rect(area: Rect, body_rows: usize) -> Rect {
         .saturating_sub(6)
         .clamp(MODAL_MIN_WIDTH, MODAL_MAX_WIDTH)
         .min(area.width);
-    let desired = u16::try_from(body_rows).unwrap_or(u16::MAX).saturating_add(4);
-    let height = desired.min(area.height.saturating_sub(2)).max(4).min(area.height);
+    let desired = u16::try_from(body_rows)
+        .unwrap_or(u16::MAX)
+        .saturating_add(4);
+    let height = desired
+        .min(area.height.saturating_sub(2))
+        .max(4)
+        .min(area.height);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect {
@@ -334,7 +339,10 @@ mod tests {
             modal.handle_key(key(KeyCode::Char('c'))),
             ModalAction::CancelAgent("a1".into())
         );
-        assert_eq!(modal.handle_key(key(KeyCode::Char('C'))), ModalAction::CancelAllAgents);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('C'))),
+            ModalAction::CancelAllAgents
+        );
 
         let mut peek = Modal::Peek(AgentPeekModal::new(row));
         assert_eq!(peek.handle_key(key(KeyCode::Esc)), ModalAction::Back);
@@ -396,10 +404,7 @@ mod tests {
     #[test]
     fn all_titles_are_stable() {
         assert_eq!(Modal::Rewind(RewindModal::default()).title(), "Rewind");
-        assert_eq!(
-            Modal::Skills(SkillsModal::default()).title(),
-            "Skills"
-        );
+        assert_eq!(Modal::Skills(SkillsModal::default()).title(), "Skills");
         assert_eq!(
             Modal::Changelog(TextModal::new("x", Vec::new(), "")).title(),
             "What's new"

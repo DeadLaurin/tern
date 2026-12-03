@@ -138,7 +138,10 @@ impl ApprovalCard {
         if !flags.is_empty() {
             header.push_str(&format!(" ({})", flags.join(", ")));
         }
-        body.push(Line::from(Span::styled(truncate(&header, width), styles.amber())));
+        body.push(Line::from(Span::styled(
+            truncate(&header, width),
+            styles.amber(),
+        )));
         if !self.reason.trim().is_empty() {
             for line in crate::util::wrap_plain(self.reason.trim(), width) {
                 body.push(Line::from(Span::styled(line, styles.dim())));
@@ -277,7 +280,11 @@ impl AskCard {
                 let marker = if selected { "▸ " } else { "  " };
                 body.push(Line::from(Span::styled(
                     truncate(&format!("{marker}{option}"), width),
-                    if selected { styles.selected() } else { styles.dim() },
+                    if selected {
+                        styles.selected()
+                    } else {
+                        styles.dim()
+                    },
                 )));
             }
             if !self.input.is_empty() {

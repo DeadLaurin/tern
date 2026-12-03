@@ -158,10 +158,8 @@ impl Renderer<'_> {
                 let body = self.inline(text.trim(), self.paint(self.styles.quote()));
                 prefix.extend(body);
                 let cont_width = display_width(marker);
-                let continuation = Span::styled(
-                    " ".repeat(cont_width),
-                    self.paint(self.styles.quote()),
-                );
+                let continuation =
+                    Span::styled(" ".repeat(cont_width), self.paint(self.styles.quote()));
                 self.push_wrapped(prefix, vec![continuation]);
                 index += 1;
                 continue;
@@ -296,8 +294,7 @@ impl Renderer<'_> {
                 )));
                 if row_index == 0 {
                     let rule: Vec<String> = widths.iter().map(|w| "-".repeat(*w + 2)).collect();
-                    self.out
-                        .push(Line::from(format!("|{}|", rule.join("|"))));
+                    self.out.push(Line::from(format!("|{}|", rule.join("|"))));
                 }
             }
             return index;
@@ -308,7 +305,11 @@ impl Renderer<'_> {
         let mut top = String::from("┌");
         for (column, width) in widths.iter().enumerate() {
             top.push_str(&"─".repeat(width + 2));
-            top.push(if column + 1 == widths.len() { '┐' } else { '┬' });
+            top.push(if column + 1 == widths.len() {
+                '┐'
+            } else {
+                '┬'
+            });
         }
         self.out.push(Line::from(Span::styled(top, border)));
 
@@ -317,7 +318,10 @@ impl Renderer<'_> {
             let empty = String::new();
             let cell = rows[0].get(column).unwrap_or(&empty);
             let cell = truncate_cells(cell, *width);
-            header_line.push(Span::styled(format!(" {} ", pad_cell(&cell, *width)), header));
+            header_line.push(Span::styled(
+                format!(" {} ", pad_cell(&cell, *width)),
+                header,
+            ));
             header_line.push(Span::styled("│", border));
         }
         self.out.push(Line::from(header_line));
@@ -325,7 +329,11 @@ impl Renderer<'_> {
         let mut divider = String::from("├");
         for (column, width) in widths.iter().enumerate() {
             divider.push_str(&"─".repeat(width + 2));
-            divider.push(if column + 1 == widths.len() { '┤' } else { '┼' });
+            divider.push(if column + 1 == widths.len() {
+                '┤'
+            } else {
+                '┼'
+            });
         }
         self.out.push(Line::from(Span::styled(divider, border)));
 
@@ -347,7 +355,11 @@ impl Renderer<'_> {
         let mut bottom = String::from("└");
         for (column, width) in widths.iter().enumerate() {
             bottom.push_str(&"─".repeat(width + 2));
-            bottom.push(if column + 1 == widths.len() { '┘' } else { '┴' });
+            bottom.push(if column + 1 == widths.len() {
+                '┘'
+            } else {
+                '┴'
+            });
         }
         self.out.push(Line::from(Span::styled(bottom, border)));
         index
@@ -386,10 +398,7 @@ impl Renderer<'_> {
             return Vec::new();
         }
         if self.styles.plain {
-            return vec![Span::styled(
-                strip_inline_markers(text),
-                Style::default(),
-            )];
+            return vec![Span::styled(strip_inline_markers(text), Style::default())];
         }
         let chars: Vec<char> = text.chars().collect();
         let mut spans: Vec<Span<'static>> = Vec::new();
@@ -486,10 +495,7 @@ impl Renderer<'_> {
                         for span in self.inline(&label, base) {
                             spans.push(span);
                         }
-                        spans.push(Span::styled(
-                            format!(" ({url})"),
-                            self.styles.dim(),
-                        ));
+                        spans.push(Span::styled(format!(" ({url})"), self.styles.dim()));
                         index = end + 1;
                         continue;
                     }
@@ -564,7 +570,10 @@ enum Marker {
 }
 
 fn list_item(line: &str) -> Option<(Marker, &str, usize)> {
-    let indent = line.chars().take_while(|ch| *ch == ' ' || *ch == '\t').count();
+    let indent = line
+        .chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .count();
     let rest = &line[indent..];
     let mut chars = rest.chars();
     let first = chars.next()?;
@@ -574,7 +583,10 @@ fn list_item(line: &str) -> Option<(Marker, &str, usize)> {
     let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
     if !digits.is_empty() {
         let after = &rest[digits.len()..];
-        if let Some(remainder) = after.strip_prefix(". ").or_else(|| after.strip_prefix(") ")) {
+        if let Some(remainder) = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix(") "))
+        {
             return Some((
                 Marker::Ordered(format!("{digits}. ")),
                 remainder.trim_start(),
@@ -603,7 +615,10 @@ fn table_cells(line: &str) -> Vec<String> {
     let trimmed = line.trim();
     let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
-    trimmed.split('|').map(|cell| cell.trim().to_string()).collect()
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
 }
 
 fn pad_cell(cell: &str, width: usize) -> String {
@@ -689,12 +704,71 @@ fn trim_trailing_spaces(line: &mut Vec<Span<'static>>) {
 }
 
 static KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "case", "chan", "class", "const", "continue", "def", "defer",
-    "elif", "else", "enum", "except", "export", "false", "finally", "fn", "for", "from", "func",
-    "function", "go", "if", "impl", "import", "in", "interface", "lambda", "let", "loop", "map",
-    "match", "mod", "mut", "new", "nil", "none", "null", "of", "package", "private", "pub",
-    "public", "raise", "range", "return", "self", "select", "static", "struct", "switch", "this",
-    "trait", "true", "try", "type", "undefined", "use", "var", "void", "where", "while", "with",
+    "as",
+    "async",
+    "await",
+    "break",
+    "case",
+    "chan",
+    "class",
+    "const",
+    "continue",
+    "def",
+    "defer",
+    "elif",
+    "else",
+    "enum",
+    "except",
+    "export",
+    "false",
+    "finally",
+    "fn",
+    "for",
+    "from",
+    "func",
+    "function",
+    "go",
+    "if",
+    "impl",
+    "import",
+    "in",
+    "interface",
+    "lambda",
+    "let",
+    "loop",
+    "map",
+    "match",
+    "mod",
+    "mut",
+    "new",
+    "nil",
+    "none",
+    "null",
+    "of",
+    "package",
+    "private",
+    "pub",
+    "public",
+    "raise",
+    "range",
+    "return",
+    "self",
+    "select",
+    "static",
+    "struct",
+    "switch",
+    "this",
+    "trait",
+    "true",
+    "try",
+    "type",
+    "undefined",
+    "use",
+    "var",
+    "void",
+    "where",
+    "while",
+    "with",
     "yield",
 ];
 
@@ -808,9 +882,7 @@ pub fn highlight_code(lang: &str, line: &str, styles: &Styles) -> Vec<Span<'stat
 
         if ch.is_alphabetic() || ch == '_' {
             let mut end = index + 1;
-            while end < chars.len()
-                && (chars[end].is_alphanumeric() || chars[end] == '_')
-            {
+            while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
                 end += 1;
             }
             let word: String = chars[index..end].iter().collect();
@@ -878,11 +950,7 @@ mod tests {
         assert_eq!(lines[1], "");
         assert_eq!(lines[2], "Text with bold and code.");
 
-        let out = render(
-            "# Title",
-            &styled(),
-            MarkdownOptions::new(80),
-        );
+        let out = render("# Title", &styled(), MarkdownOptions::new(80));
         assert_eq!(out[0].spans[0].style, styled().heading());
     }
 
@@ -897,11 +965,7 @@ mod tests {
 
     #[test]
     fn fenced_code_is_closed_and_plain_uses_ascii() {
-        let lines = render_text(
-            "```sh\necho hi\n```",
-            &plain(),
-            MarkdownOptions::new(80),
-        );
+        let lines = render_text("```sh\necho hi\n```", &plain(), MarkdownOptions::new(80));
         assert_eq!(lines, vec!["```sh", "  echo hi", "```"]);
     }
 
@@ -925,9 +989,21 @@ mod tests {
             MarkdownOptions::new(80),
         );
         let line = &rendered[1];
-        assert!(line.spans.iter().any(|s| s.content == "let" && s.style == styled().keyword()));
-        assert!(line.spans.iter().any(|s| s.content == "42" && s.style == styled().number()));
-        assert!(line.spans.iter().any(|s| s.content.contains("// note") && s.style == styled().comment()));
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.content == "let" && s.style == styled().keyword())
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.content == "42" && s.style == styled().number())
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.content.contains("// note") && s.style == styled().comment())
+        );
     }
 
     #[test]

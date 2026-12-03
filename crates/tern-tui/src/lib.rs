@@ -59,9 +59,9 @@ use tokio::sync::mpsc;
 
 pub use agents_panel::{AgentPeekModal, AgentsModal};
 pub use app::{
-    App, AppMsg, Entry, EntryKind, Layout, PendingApproval, PendingAsk, QueuedMessage, SetupCallback,
-    SidebarHit, StatusAction, StatusHit, SteerHandler, ThinkingMode, ToolsMode, TuiOptions,
-    TurnReport, TurnRequest, TurnSpawner, ValueHook,
+    App, AppMsg, BalanceFetcher, ClipboardWriter, Entry, EntryKind, Layout, PendingApproval,
+    PendingAsk, QueuedMessage, SetupCallback, SidebarHit, StatusAction, StatusHit, SteerHandler,
+    ThinkingMode, ToolsMode, TuiOptions, TurnReport, TurnRequest, TurnSpawner, ValueHook,
 };
 pub use approvals::{ApprovalCard, ApprovalDecision, AskCard, AskResolution};
 pub use clipboard::{ClipboardError, ClipboardMethod, ClipboardOptions, Platform};
@@ -118,9 +118,7 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
         app.set_session_store(store.clone());
     }
     let checkpoints = match (&data_dir, active_session.as_ref()) {
-        (Some(dir), Some(session)) => {
-            tern_checkpoint::Store::new(dir, session.id()).ok()
-        }
+        (Some(dir), Some(session)) => tern_checkpoint::Store::new(dir, session.id()).ok(),
         _ => None,
     };
     if let Some(store) = &checkpoints {
@@ -243,7 +241,8 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
                         Ok(ApprovalDecision::Deny) | Err(_) => Ok(false),
                         Ok(_) => Ok(true),
                     }
-                }) as futures::future::BoxFuture<'static, Result<bool, tern_agent::AgentError>>
+                })
+                    as futures::future::BoxFuture<'static, Result<bool, tern_agent::AgentError>>
             }))
             .with_ask_user(ask_user)
             .with_provider_opt(provider)
@@ -252,6 +251,23 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
     );
     let runtime = tokio::runtime::Handle::current();
     app.set_agent(agent.clone(), runtime.clone());
+
+    // Provider balance polling: startup, after every turn, on demand, and on
+    // the two-minute idle ticker.
+    if let Some(client) = build_balance_client(&opts.config) {
+        app.set_balance_fetcher(Arc::new(move || {
+            let client = client.clone();
+            Box::pin(async move {
+                client
+                    .get_balance()
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }));
+    }
+    if !opts.needs_setup {
+        app.refresh_balance(false);
+    }
 
     let turn_agent = agent.clone();
     app.set_spawner(Arc::new(move |request: TurnRequest| {
@@ -292,13 +308,29 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
         }
     }));
 
-    // First git snapshot, best effort and non-blocking.
+    // First git snapshot plus GitHub/Cloudflare status, best effort and
+    // non-blocking. Mirrors Go's `fetchGitStatusCmd(true)` on startup.
     if !opts.work_dir.as_os_str().is_empty() {
         let work = opts.work_dir.clone();
         let git_tx = tx.clone();
         tokio::spawn(async move {
             let status = tern_integrations::git::status(&work).await;
+            let slug = status.repo_slug.clone();
             let _ = git_tx.send(AppMsg::GitStatus(git_summary(status)));
+            let (gh, cf) = tokio::join!(
+                async {
+                    if slug.is_empty() {
+                        None
+                    } else {
+                        Some(tern_integrations::github::get_github_status(&work, &slug).await)
+                    }
+                },
+                tern_integrations::cloudflare::detect_cloudflare(&work)
+            );
+            if let Some(gh) = gh {
+                let _ = git_tx.send(AppMsg::GitHub(Box::new(gh)));
+            }
+            let _ = git_tx.send(AppMsg::Cloudflare(Box::new(cf)));
         });
     }
 
@@ -348,7 +380,7 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
         }
         if app.mouse_disabled != !mouse_captured {
             mouse_captured = !app.mouse_disabled;
-                let mut stdout = std::io::stdout();
+            let mut stdout = std::io::stdout();
             let _ = if mouse_captured {
                 crossterm::execute!(stdout, crossterm::event::EnableMouseCapture)
             } else {
@@ -386,9 +418,8 @@ fn normalize_options(opts: &mut TuiOptions) {
         opts.theme = tern_theme::load(config_dir, &opts.work_dir).ok();
     }
     if opts.commands.is_empty() {
-        opts.commands =
-            tern_context::load_commands(&opts.work_dir, opts.config_dir.as_deref())
-                .unwrap_or_default();
+        opts.commands = tern_context::load_commands(&opts.work_dir, opts.config_dir.as_deref())
+            .unwrap_or_default();
     }
     if opts.skills.is_empty() {
         opts.skills = tern_context::skills::list_skills(&opts.work_dir, opts.config_dir.as_deref())
@@ -411,6 +442,13 @@ fn normalize_options(opts: &mut TuiOptions) {
 pub(crate) fn build_provider(
     config: &tern_config::Config,
 ) -> Option<Arc<dyn tern_provider::Provider>> {
+    build_balance_client(config).map(|client| Arc::new(client) as Arc<dyn tern_provider::Provider>)
+}
+
+/// Builds the concrete provider client used for balance polling.
+pub(crate) fn build_balance_client(
+    config: &tern_config::Config,
+) -> Option<tern_provider::DeepSeekClient> {
     let preset = tern_config::providers::lookup_provider(&config.provider);
     let requires_key = preset.map(|preset| preset.requires_key).unwrap_or(true);
     let api_key = config.api_key.trim();
@@ -420,13 +458,12 @@ pub(crate) fn build_provider(
     let headers = preset
         .map(|preset| preset.extra_headers_map())
         .unwrap_or_default();
-    let client = tern_provider::DeepSeekClient::new_openai_compat(
+    Some(tern_provider::DeepSeekClient::new_openai_compat(
         &config.provider,
         &config.base_url,
         api_key,
         headers,
-    );
-    Some(Arc::new(client))
+    ))
 }
 
 struct TuiAskUser {
@@ -550,6 +587,18 @@ mod tests {
         config.provider = "ollama".to_string();
         config.api_key.clear();
         assert!(build_provider(&config).is_some());
+    }
+
+    #[test]
+    fn balance_client_requires_a_key_unless_local() {
+        let mut config = tern_config::Config::default();
+        config.api_key.clear();
+        assert!(build_balance_client(&config).is_none());
+        config.api_key = "sk-test".to_string();
+        assert!(build_balance_client(&config).is_some());
+        config.provider = "ollama".to_string();
+        config.api_key.clear();
+        assert!(build_balance_client(&config).is_some());
     }
 
     #[test]

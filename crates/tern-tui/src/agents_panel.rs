@@ -151,7 +151,11 @@ impl AgentsModal {
             body.push(Line::from(vec![
                 Span::styled(
                     truncate(&line, width.saturating_sub(6)),
-                    if selected { styles.selected() } else { styles.text() },
+                    if selected {
+                        styles.selected()
+                    } else {
+                        styles.text()
+                    },
                 ),
                 Span::styled(elapsed, styles.dim()),
             ]));
@@ -260,8 +264,7 @@ impl AgentPeekModal {
                 PeekAction::None
             }
             KeyCode::PageDown => {
-                self.scroll = (self.scroll + 10)
-                    .min(self.visible_lines().len().saturating_sub(1));
+                self.scroll = (self.scroll + 10).min(self.visible_lines().len().saturating_sub(1));
                 PeekAction::None
             }
             KeyCode::Char('r') => {
@@ -305,7 +308,10 @@ impl AgentPeekModal {
         if !agent.current_tool.is_empty() {
             meta.push_str(&format!(" · {}", agent.current_tool));
         }
-        body.push(Line::from(Span::styled(truncate(&meta, width), styles.accent())));
+        body.push(Line::from(Span::styled(
+            truncate(&meta, width),
+            styles.accent(),
+        )));
         if !agent.description.is_empty() {
             body.push(Line::from(Span::styled(
                 truncate(&agent.description, width),
@@ -359,9 +365,7 @@ impl AgentPeekModal {
         let reasoning = if self.show_reasoning { "on" } else { "off" };
         PanelView {
             title: format!("Agent · {}", agent.id),
-            footer: format!(
-                "↑/↓ scroll · r reasoning ({reasoning}) · esc back"
-            ),
+            footer: format!("↑/↓ scroll · r reasoning ({reasoning}) · esc back"),
             body,
         }
     }
@@ -430,12 +434,18 @@ mod tests {
 
     #[test]
     fn list_navigation_and_actions() {
-        let mut modal = AgentsModal::new(vec![agent(), AgentRow {
-            id: "a2".into(),
-            status: "done".into(),
-            ..AgentRow::default()
-        }]);
-        assert_eq!(modal.handle_key(key(KeyCode::Char('j'))), AgentsAction::None);
+        let mut modal = AgentsModal::new(vec![
+            agent(),
+            AgentRow {
+                id: "a2".into(),
+                status: "done".into(),
+                ..AgentRow::default()
+            },
+        ]);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('j'))),
+            AgentsAction::None
+        );
         assert_eq!(modal.index, 1);
         assert_eq!(
             modal.handle_key(key(KeyCode::Enter)),
@@ -445,12 +455,18 @@ mod tests {
             modal.handle_key(key(KeyCode::Char('c'))),
             AgentsAction::Cancel("a2".into())
         );
-        assert_eq!(modal.handle_key(key(KeyCode::Char('C'))), AgentsAction::CancelAll);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('C'))),
+            AgentsAction::CancelAll
+        );
         assert_eq!(modal.handle_key(key(KeyCode::Esc)), AgentsAction::Close);
         let text = texts(&modal.view(70, 10, &Styles::dark())).join("\n");
         assert!(text.contains("total"));
         assert!(text.contains("done"));
-        assert_eq!(modal.handle_key(key(KeyCode::Char('q'))), AgentsAction::Close);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('q'))),
+            AgentsAction::Close
+        );
     }
 
     #[test]
@@ -459,7 +475,10 @@ mod tests {
         let text = texts(&modal.view(60, 10, &Styles::dark())).join("\n");
         assert!(text.contains("No sub-agents"));
         assert_eq!(modal.handle_key(key(KeyCode::Enter)), AgentsAction::None);
-        assert_eq!(modal.handle_key(key(KeyCode::Char('c'))), AgentsAction::None);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('c'))),
+            AgentsAction::None
+        );
     }
 
     #[test]

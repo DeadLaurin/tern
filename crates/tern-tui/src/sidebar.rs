@@ -1,13 +1,16 @@
 //! The toggleable right-hand inspector.
 //!
-//! Shows the active model/provider, reasoning effort, context and cache gauges,
-//! token/cost stats, git branch and changes, todos, and live sub-agents.
+//! Shows the active model/provider, reasoning effort, provider balance, context
+//! and cache gauges, token/cost stats, git branch and changes, GitHub PR/CI
+//! status, Cloudflare Pages/Workers status, todos, and live sub-agents.
 //!
 //! Ported from Go's `internal/tui/sidebar.go`. Rendering is pure: the caller
 //! fills a [`SidebarState`] snapshot and gets back styled [`Line`]s.
 
 use ratatui::text::{Line, Span};
-use tern_provider::Usage;
+use tern_integrations::cloudflare::CloudflareStatus;
+use tern_integrations::github::GitHubStatus;
+use tern_provider::{BalanceInfo, Usage};
 use tern_tools::{TODO_CANCELLED, TODO_COMPLETED, TODO_IN_PROGRESS, TodoItem};
 
 use crate::styles::Styles;
@@ -147,6 +150,12 @@ pub struct SidebarState {
     pub tokens_per_sec: f64,
     /// Git snapshot.
     pub git: Option<GitSummary>,
+    /// Latest GitHub PR/CI status (rendered under `CHANGES`).
+    pub gh: GitHubStatus,
+    /// Detected Cloudflare Pages/Workers project (rendered under `CHANGES`).
+    pub cloudflare: CloudflareStatus,
+    /// Remaining provider credit balance.
+    pub balance: Option<BalanceInfo>,
     /// Structured todo list.
     pub todos: Vec<TodoItem>,
     /// Sub-agents.
@@ -239,7 +248,13 @@ pub fn render(
     }
 
     let remaining = height.saturating_sub(lines.len() + 4);
-    lines.extend(render_agents(state, width, remaining, styles, spinner_frame));
+    lines.extend(render_agents(
+        state,
+        width,
+        remaining,
+        styles,
+        spinner_frame,
+    ));
 
     if let Some(todos) = render_todos(state, width, styles) {
         lines.push(Line::default());
@@ -323,6 +338,24 @@ fn render_context(state: &SidebarState, width: usize, styles: &Styles) -> Vec<Li
                 styles.sage(),
             ),
         ]));
+    }
+    if let Some(balance) = &state.balance {
+        let compact = balance.format_compact();
+        if !compact.is_empty() {
+            // Low credit turns amber; a paid, healthy balance is sage and a
+            // free/local tier stays muted, mirroring Go's `sidebar.go`.
+            let style = if balance.has_limit && (!balance.available || balance.remaining < 1.0) {
+                styles.amber()
+            } else if balance.is_free_tier {
+                styles.dim()
+            } else {
+                styles.sage()
+            };
+            lines.push(Line::from(Span::styled(
+                truncate(&format!("Bal {compact}"), width),
+                style,
+            )));
+        }
     }
 
     let bar_width = if width < 36 { 10 } else { 12 };
@@ -412,21 +445,30 @@ fn gauge(
             "─".repeat(bar_width - filled),
             styles.border(),
         ));
-        spans.push(Span::styled(format!(" {percent:>3}%"), styles.status_value()));
+        spans.push(Span::styled(
+            format!(" {percent:>3}%"),
+            styles.status_value(),
+        ));
     }
     if !suffix.is_empty() {
         spans.push(Span::styled(format!(" {suffix}"), styles.dim()));
     }
     let line = Line::from(spans);
     if display_width(&line_text(&line)) > width {
-        Line::from(Span::styled(truncate(&line_text(&line), width), styles.dim()))
+        Line::from(Span::styled(
+            truncate(&line_text(&line), width),
+            styles.dim(),
+        ))
     } else {
         line
     }
 }
 
 fn line_text(line: &Line<'_>) -> String {
-    line.spans.iter().map(|span| span.content.as_ref()).collect()
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
 }
 
 fn render_changes(
@@ -434,77 +476,116 @@ fn render_changes(
     width: usize,
     styles: &Styles,
 ) -> Option<Vec<Line<'static>>> {
-    let git = state.git.as_ref()?;
-    if !git.is_repo {
+    let git = state.git.as_ref().filter(|git| git.is_repo);
+    if git.is_none() && !state.cloudflare.detected {
         return None;
     }
-    let title = if git.files.is_empty() {
+    let file_count = git.map(|git| git.files.len()).unwrap_or(0);
+    let title = if file_count == 0 {
         "CHANGES".to_string()
     } else {
-        format!("CHANGES ({})", git.files.len())
+        format!("CHANGES ({file_count})")
     };
     let mut lines = vec![header(&title, width, styles)];
 
-    let mut meta = git.branch.clone();
-    if git.ahead > 0 {
-        meta.push_str(&format!(" ↑{}", git.ahead));
-    }
-    if git.behind > 0 {
-        meta.push_str(&format!(" ↓{}", git.behind));
-    }
-    if git.total_added > 0 || git.total_removed > 0 {
-        meta.push_str(&format!(" +{} -{}", git.total_added, git.total_removed));
-    }
-    if !meta.trim().is_empty() {
+    if let Some(git) = git {
+        let mut meta = git.branch.clone();
+        if git.ahead > 0 {
+            meta.push_str(&format!(" ↑{}", git.ahead));
+        }
+        if git.behind > 0 {
+            meta.push_str(&format!(" ↓{}", git.behind));
+        }
+        if git.total_added > 0 || git.total_removed > 0 {
+            meta.push_str(&format!(" +{} -{}", git.total_added, git.total_removed));
+        }
+        if !meta.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate(meta.trim(), width),
+                styles.dim(),
+            )));
+        }
+
+        if git.files.is_empty() {
+            lines.push(Line::from(Span::styled("Working tree clean", styles.dim())));
+        } else {
+            for (index, file) in git.files.iter().enumerate() {
+                if index >= 5 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  … {} more (/git)", git.files.len() - index),
+                        styles.dim(),
+                    )));
+                    break;
+                }
+                let marker = if file.staged { "✓" } else { "·" };
+                let numbers = if file.added > 0 || file.removed > 0 {
+                    format!(" +{} -{}", file.added, file.removed)
+                } else {
+                    String::new()
+                };
+                let available = width.saturating_sub(display_width(&numbers) + 5).max(8);
+                let row = format!(
+                    "{marker} {} {}",
+                    file.status,
+                    truncate(&file.path, available)
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(row, styles.text()),
+                    Span::styled(numbers, styles.dim()),
+                ]));
+            }
+        }
         lines.push(Line::from(Span::styled(
-            truncate(meta.trim(), width),
+            truncate("[Diff · Commit & Push] (/git)", width),
+            styles.accent(),
+        )));
+    }
+
+    // GitHub PR/CI status, exactly like Go's `GH PR #42 · passing` line.
+    if !state.gh.repo.is_empty() {
+        let gh_line = if let Some(pr) = &state.gh.pr {
+            format!(
+                "GH PR #{} · {}",
+                pr.number,
+                fallback(&pr.checks_state, &pr.state)
+            )
+        } else if let Some(run) = &state.gh.latest_run {
+            format!("GH CI · {}", fallback(&run.conclusion, &run.status))
+        } else {
+            format!("GH {}", state.gh.repo)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(&gh_line, width),
             styles.dim(),
         )));
     }
 
-    if git.files.is_empty() {
+    // Cloudflare Pages/Workers status.
+    if state.cloudflare.detected {
+        let cf_line = format!(
+            "CF {} · {}",
+            state.cloudflare.kind,
+            fallback(
+                &state.cloudflare.project_name,
+                &state.cloudflare.config_file
+            )
+        );
         lines.push(Line::from(Span::styled(
-            "Working tree clean",
-            styles.dim(),
-        )));
-    } else {
-        for (index, file) in git.files.iter().enumerate() {
-            if index >= 5 {
-                lines.push(Line::from(Span::styled(
-                    format!("  … {} more (/git)", git.files.len() - index),
-                    styles.dim(),
-                )));
-                break;
-            }
-            let marker = if file.staged { "✓" } else { "·" };
-            let numbers = if file.added > 0 || file.removed > 0 {
-                format!(" +{} -{}", file.added, file.removed)
-            } else {
-                String::new()
-            };
-            let available = width.saturating_sub(display_width(&numbers) + 5).max(8);
-            let row = format!(
-                "{marker} {} {}",
-                file.status,
-                truncate(&file.path, available)
-            );
-            lines.push(Line::from(vec![
-                Span::styled(row, styles.text()),
-                Span::styled(numbers, styles.dim()),
-            ]));
-        }
-    }
-    lines.push(Line::from(Span::styled(
-        truncate("[Diff · Commit & Push] (/git)", width),
-        styles.accent(),
-    )));
-    if !git.repo.is_empty() {
-        lines.push(Line::from(Span::styled(
-            truncate(&format!("GH {}", git.repo), width),
-            styles.dim(),
+            truncate(&cf_line, width),
+            styles.amber(),
         )));
     }
+
     Some(lines)
+}
+
+/// Returns `primary` when non-empty, else `secondary`.
+fn fallback<'a>(primary: &'a str, secondary: &'a str) -> &'a str {
+    if primary.trim().is_empty() {
+        secondary
+    } else {
+        primary
+    }
 }
 
 fn render_agents(
@@ -523,10 +604,7 @@ fn render_agents(
     };
     let mut lines = vec![header(&title, width, styles)];
     if total == 0 {
-        lines.push(Line::from(Span::styled(
-            "No sub-agents yet.",
-            styles.dim(),
-        )));
+        lines.push(Line::from(Span::styled("No sub-agents yet.", styles.dim())));
         return lines;
     }
     let limit = clamp(if budget == 0 { 5 } else { budget }, 2, 8);
@@ -653,7 +731,11 @@ fn render_todos(state: &SidebarState, width: usize, styles: &Styles) -> Option<V
     Some(lines)
 }
 
-fn render_active_task(state: &SidebarState, width: usize, styles: &Styles) -> Option<Vec<Line<'static>>> {
+fn render_active_task(
+    state: &SidebarState,
+    width: usize,
+    styles: &Styles,
+) -> Option<Vec<Line<'static>>> {
     if !state.running && !state.using_tools {
         return None;
     }
@@ -813,5 +895,124 @@ mod tests {
         state.git = None;
         let text = texts(&render(&state, 36, 30, &Styles::dark(), 0)).join("\n");
         assert!(!text.contains("CHANGES"));
+    }
+
+    #[test]
+    fn renders_github_and_cloudflare_status_under_changes() {
+        use tern_integrations::cloudflare::CloudflareStatus;
+        use tern_integrations::github::{GitHubStatus, PullRequestInfo, WorkflowRunInfo};
+
+        let mut state = state();
+        state.gh = GitHubStatus {
+            available: true,
+            gh_installed: true,
+            repo: "DeadLaurin/tern".into(),
+            pr: Some(PullRequestInfo {
+                number: 42,
+                title: "Add git sidebar".into(),
+                state: "OPEN".into(),
+                checks_state: "passing".into(),
+                ..PullRequestInfo::default()
+            }),
+            ..GitHubStatus::default()
+        };
+        state.cloudflare = CloudflareStatus {
+            detected: true,
+            kind: "pages".into(),
+            project_name: "tern-site".into(),
+            config_file: "wrangler.toml".into(),
+            ..CloudflareStatus::default()
+        };
+        let text = texts(&render(&state, 40, 40, &Styles::dark(), 0)).join("\n");
+        assert!(text.contains("GH PR #42 · passing"), "{text}");
+        assert!(text.contains("CF pages · tern-site"), "{text}");
+
+        // Without a pull request, the latest CI run is shown instead.
+        state.gh.pr = None;
+        state.gh.latest_run = Some(WorkflowRunInfo {
+            name: "ci".into(),
+            status: "completed".into(),
+            conclusion: "success".into(),
+            ..WorkflowRunInfo::default()
+        });
+        let text = texts(&render(&state, 40, 40, &Styles::dark(), 0)).join("\n");
+        assert!(text.contains("GH CI · success"), "{text}");
+
+        // A bare repository slug is the final fallback.
+        state.gh.latest_run = None;
+        let text = texts(&render(&state, 40, 40, &Styles::dark(), 0)).join("\n");
+        assert!(text.contains("GH DeadLaurin/tern"), "{text}");
+    }
+
+    #[test]
+    fn cloudflare_alone_still_renders_the_changes_section() {
+        use tern_integrations::cloudflare::CloudflareStatus;
+
+        let mut state = state();
+        state.git = None;
+        state.cloudflare = CloudflareStatus {
+            detected: true,
+            kind: "workers".into(),
+            config_file: "wrangler.jsonc".into(),
+            ..CloudflareStatus::default()
+        };
+        let text = texts(&render(&state, 40, 30, &Styles::dark(), 0)).join("\n");
+        assert!(text.contains("CHANGES"), "{text}");
+        // With no project name the config file is the fallback label.
+        assert!(text.contains("CF workers · wrangler.jsonc"), "{text}");
+    }
+
+    #[test]
+    fn balance_line_formats_every_currency() {
+        use tern_provider::{BalanceInfo, CurrencyBalance};
+
+        let mut state = state();
+        state.balance = Some(BalanceInfo {
+            provider: "deepseek".into(),
+            currency: "CNY".into(),
+            remaining: 12.09,
+            has_limit: true,
+            available: true,
+            balances: vec![
+                CurrencyBalance {
+                    currency: "CNY".into(),
+                    total: 12.09,
+                    ..CurrencyBalance::default()
+                },
+                CurrencyBalance {
+                    currency: "USD".into(),
+                    total: 0.02,
+                    ..CurrencyBalance::default()
+                },
+            ],
+            ..BalanceInfo::default()
+        });
+        let text = texts(&render(&state, 40, 40, &Styles::dark(), 0)).join("\n");
+        assert!(text.contains("Bal ¥12.09 CNY · $0.02 USD left"), "{text}");
+
+        // A low paid balance is amber, not sage.
+        state.balance = Some(BalanceInfo {
+            provider: "deepseek".into(),
+            currency: "USD".into(),
+            remaining: 0.5,
+            has_limit: true,
+            available: true,
+            ..BalanceInfo::default()
+        });
+        let lines = render(&state, 40, 40, &Styles::dark(), 0);
+        let bal = lines
+            .iter()
+            .find(|line| line_text(line).contains("Bal "))
+            .expect("balance line");
+        assert_eq!(bal.spans[0].style, Styles::dark().amber());
+
+        state.balance = Some(BalanceInfo {
+            provider: "ollama".into(),
+            is_free_tier: true,
+            available: true,
+            ..BalanceInfo::default()
+        });
+        let text = texts(&render(&state, 40, 40, &Styles::dark(), 0)).join("\n");
+        assert!(text.contains("Bal free tier"), "{text}");
     }
 }

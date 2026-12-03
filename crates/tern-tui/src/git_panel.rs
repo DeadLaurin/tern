@@ -185,7 +185,10 @@ impl GitModal {
                         self.set_feedback("Commit message is empty.", true);
                         return GitAction::None;
                     }
-                    GitAction::Commit { message, push: true }
+                    GitAction::Commit {
+                        message,
+                        push: true,
+                    }
                 }
                 KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     GitAction::DraftMessage
@@ -294,7 +297,10 @@ impl GitModal {
             meta.push_str(&format!(" ↓{}", self.status.behind));
         }
         if !meta.trim().is_empty() {
-            body.push(Line::from(Span::styled(truncate(&meta, width), styles.dim())));
+            body.push(Line::from(Span::styled(
+                truncate(&meta, width),
+                styles.dim(),
+            )));
         }
 
         if self.status.files.is_empty() {
@@ -351,7 +357,12 @@ impl GitModal {
                 styles.dim(),
             )));
         } else {
-            for line in self.diff_lines.iter().skip(self.diff_scroll).take(diff_rows) {
+            for line in self
+                .diff_lines
+                .iter()
+                .skip(self.diff_scroll)
+                .take(diff_rows)
+            {
                 let style = diff_line_style(line, styles);
                 body.push(Line::from(Span::styled(truncate(line, width), style)));
             }
@@ -511,9 +522,18 @@ mod tests {
             modal.handle_key(key(KeyCode::Enter)),
             GitAction::Stage("src/b.rs".into())
         );
-        assert_eq!(modal.handle_key(key(KeyCode::Char('a'))), GitAction::StageAll);
-        assert_eq!(modal.handle_key(key(KeyCode::Char('u'))), GitAction::UnstageAll);
-        assert_eq!(modal.handle_key(key(KeyCode::Char('r'))), GitAction::Refresh);
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('a'))),
+            GitAction::StageAll
+        );
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('u'))),
+            GitAction::UnstageAll
+        );
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('r'))),
+            GitAction::Refresh
+        );
         assert_eq!(modal.handle_key(key(KeyCode::Char('p'))), GitAction::Push);
     }
 

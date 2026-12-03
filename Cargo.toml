@@ -98,3 +98,8 @@ libc = "0.2"
 
 # Dev dependencies
 tempfile = "3.19"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+opt-level = 3
