@@ -332,6 +332,15 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
             }
             let _ = git_tx.send(AppMsg::Cloudflare(Box::new(cf)));
         });
+        let index_work = opts.work_dir.clone();
+        let index_tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(index) = tern_context::index_repo(&index_work, 0)
+                && index.file_count > 0
+            {
+                let _ = index_tx.send(AppMsg::RepoSummary(index.summary()));
+            }
+        });
     }
 
     // --- Event loop -----------------------------------------------------

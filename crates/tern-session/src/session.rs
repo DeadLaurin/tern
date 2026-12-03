@@ -1104,7 +1104,7 @@ impl Session {
         let mut state = self.lock_state();
         // Best-effort cross-process lock: a concurrent append either lands
         // before the rewrite or blocks until the replacement file is in place.
-        let lock = File::open(&self.path).map_err(|err| {
+        let mut lock = File::open(&self.path).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 SessionError::NotFound
             } else {
@@ -1113,7 +1113,8 @@ impl Session {
         })?;
         FileExt::lock_exclusive(&lock)
             .map_err(|err| SessionError::io(format!("lock {}", self.path.display()), err))?;
-        let data = fs::read(&self.path)
+        let mut data = Vec::new();
+        lock.read_to_end(&mut data)
             .map_err(|err| SessionError::io(format!("read {}", self.path.display()), err))?;
 
         let mut line_count = 0usize;
@@ -1133,6 +1134,7 @@ impl Session {
             }
         }
         let Some(boundary) = boundary else {
+            let _ = FileExt::unlock(&lock);
             return Ok(0);
         };
 
@@ -1146,6 +1148,7 @@ impl Session {
             }
         }
         if dropped == 0 {
+            let _ = FileExt::unlock(&lock);
             return Ok(0);
         }
 
@@ -1153,8 +1156,9 @@ impl Session {
         for line in &kept {
             rewritten.extend_from_slice(line);
         }
-        rewrite_transcript(&self.path, &rewritten)?;
         let _ = FileExt::unlock(&lock);
+        drop(lock);
+        rewrite_transcript(&self.path, &rewritten)?;
         reload_state(&self.path, &mut state)?;
         Ok(dropped)
     }
@@ -1439,6 +1443,7 @@ fn ensure_terminated_tail(file: &mut File) -> io::Result<()> {
     file.seek(SeekFrom::Start(line_start))?;
     file.read_exact(&mut line)?;
     if serde_json::from_slice::<serde_json::Value>(trim_ascii(&line)).is_ok() {
+        file.seek(SeekFrom::End(0))?;
         file.write_all(b"\n")?;
     } else {
         file.set_len(line_start)?;
@@ -1457,6 +1462,8 @@ pub(crate) fn append_record(path: &Path, record: &Record) -> Result<(), SessionE
     let result = (|| -> Result<(), SessionError> {
         ensure_terminated_tail(&mut file)
             .map_err(|err| SessionError::io(format!("repair {}", path.display()), err))?;
+        file.seek(SeekFrom::End(0))
+            .map_err(|err| SessionError::io(format!("seek {}", path.display()), err))?;
         file.write_all(&line)
             .map_err(|err| SessionError::io(format!("append {}", path.display()), err))?;
         file.sync_all()
@@ -1522,7 +1529,9 @@ fn open_create_exclusive(path: &Path) -> io::Result<File> {
 
 fn open_append(path: &Path) -> Result<File, SessionError> {
     let mut options = OpenOptions::new();
-    options.read(true).write(true).append(true).create(true);
+    // Avoid O_APPEND so Windows permits `set_len` when repairing a truncated
+    // trailing line; callers hold an exclusive lock and seek to EOF explicitly.
+    options.read(true).write(true).create(true);
     #[cfg(unix)]
     options.mode(0o600);
     options

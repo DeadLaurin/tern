@@ -148,7 +148,11 @@ fn sensitive_path_case_folding_on_case_insensitive_platforms() {
     }
     let workspace = TempDir::new().unwrap();
     let evaluator = engine(Mode::Yolo, workspace.path());
-    for path in ["/ETC/passwd", "/Private/etc/passwd"] {
+    let mut cases = vec!["/ETC/passwd"];
+    if cfg!(target_os = "macos") {
+        cases.push("/Private/etc/passwd");
+    }
+    for path in cases {
         let decision = evaluator.check(&CheckRequest::new("write").with_path(path));
         assert!(decision.is_deny(), "write to {path:?}: {decision}");
     }

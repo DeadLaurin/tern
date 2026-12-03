@@ -34,8 +34,12 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
 #[test]
 fn welcome_and_status_bar_render() {
     let mut app = App::new(TuiOptions::default().with_version("9.9.9"));
+    app.handle_msg(AppMsg::RepoSummary(
+        "indexed 42 files · 3ms · .gitignore respected".into(),
+    ));
     let text = screen(&mut app, 100, 28);
     assert!(text.contains("tern 9.9.9"));
+    assert!(text.contains("indexed 42 files · 3ms · .gitignore respected"));
     assert!(text.contains("Ask tern anything"));
     assert!(text.contains("^B panel"));
     assert_eq!(app.layout.status.height, 1);

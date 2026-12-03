@@ -409,6 +409,8 @@ pub enum AppMsg {
     GitHub(Box<GitHubStatus>),
     /// A refreshed Cloudflare Pages/Workers snapshot.
     Cloudflare(Box<CloudflareStatus>),
+    /// Concise workspace index summary shown under the welcome logo.
+    RepoSummary(String),
     /// Output from a `/gh` action, optionally carrying a fresh snapshot.
     GitHubReport {
         /// Snapshot to apply to the sidebar, when the action produced one.
@@ -714,6 +716,8 @@ pub struct App {
     pub follow_tail: bool,
     /// Inspector state.
     pub sidebar: SidebarState,
+    /// Quiet one-line repository index summary shown under the welcome logo.
+    pub repo_summary: String,
     /// Whether the inspector is collapsed.
     pub sidebar_hidden: bool,
     /// Whether a turn is running.
@@ -872,6 +876,7 @@ impl App {
             transcript_scroll: 0,
             follow_tail: true,
             sidebar,
+            repo_summary: String::new(),
             sidebar_hidden: false,
             running: false,
             turn: 0,
@@ -1444,6 +1449,9 @@ impl App {
             }
             AppMsg::Cloudflare(status) => {
                 self.sidebar.cloudflare = *status;
+            }
+            AppMsg::RepoSummary(summary) => {
+                self.repo_summary = summary;
             }
             AppMsg::GitHubReport {
                 status,
@@ -4326,6 +4334,12 @@ impl App {
             ));
         }
         lines.push(center(Line::from(model_spans)));
+        if !self.repo_summary.trim().is_empty() {
+            lines.push(center(Line::from(Span::styled(
+                truncate(self.repo_summary.trim(), width),
+                styles.dim(),
+            ))));
+        }
         lines.push(Line::default());
         lines.push(center(Line::from(vec![
             Span::styled("Ctrl+P".to_string(), styles.accent()),

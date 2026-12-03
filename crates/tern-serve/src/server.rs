@@ -273,6 +273,7 @@ pub(crate) struct Inner {
     balance_checker: Option<Arc<dyn BalanceChecker>>,
     version: String,
     work_dir: PathBuf,
+    repo_summary: RwLock<String>,
     global_config_dir: Option<PathBuf>,
     auth: AuthManager,
     host_policy: HostPolicy,
@@ -729,13 +730,32 @@ impl Server {
             provider: RwLock::new(provider),
             balance_checker,
             version,
-            work_dir,
+            work_dir: work_dir.clone(),
+            repo_summary: RwLock::new(String::new()),
             global_config_dir,
             auth,
             host_policy: HostPolicy::new(allowed_hosts),
             state,
             shutdown: CancellationToken::new(),
         });
+
+        if !work_dir.as_os_str().is_empty() && work_dir.is_dir() {
+            let weak = Arc::downgrade(&inner);
+            std::thread::spawn(move || {
+                if let Ok(index) = tern_context::index_repo(&work_dir, 0)
+                    && index.file_count > 0
+                    && let Some(inner) = weak.upgrade()
+                {
+                    let summary = index.summary();
+                    if let Ok(mut slot) = inner.repo_summary.write() {
+                        *slot = summary;
+                    }
+                    let srv = Server { inner };
+                    let status = srv.status();
+                    srv.inner.broadcast("status", &status);
+                }
+            });
+        }
 
         if let Some(subagents) = &inner.subagents {
             let weak = Arc::downgrade(&inner);
@@ -1507,6 +1527,12 @@ impl Server {
             model: model.clone(),
             effort,
             work_dir: self.work_dir().to_string_lossy().to_string(),
+            repo_summary: self
+                .inner
+                .repo_summary
+                .read()
+                .map(|summary| summary.clone())
+                .unwrap_or_default(),
             session_id,
             permission: self.permission_mode(),
             running,
@@ -1600,6 +1626,8 @@ pub(crate) struct StatusResponse {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub effort: String,
     pub work_dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo_summary: String,
     pub session_id: String,
     pub permission: String,
     pub running: bool,

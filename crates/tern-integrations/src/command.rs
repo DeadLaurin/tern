@@ -295,7 +295,8 @@ mod tests {
     #[test]
     fn ignores_relative_path_entries() {
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("tool");
+        let filename = if cfg!(windows) { "tool.cmd" } else { "tool" };
+        let script = dir.path().join(filename);
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {

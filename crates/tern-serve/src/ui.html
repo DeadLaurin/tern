@@ -276,6 +276,7 @@
     text-transform: lowercase;
   }
   .welcome-dir { color: var(--dim); font-size: 0.85rem; margin-top: 4px; }
+  .welcome-index { color: var(--dim); font-family: var(--mono); font-size: 0.78rem; margin-top: 2px; }
   .welcome-hints {
     display: flex;
     align-items: center;
@@ -1346,6 +1347,7 @@
         <div class="welcome-title">tern<span class="welcome-ver" id="wVer"></span></div>
         <div class="welcome-model" id="wModel"><span class="w-model">deepseek-flash</span><span class="w-effort">high</span></div>
         <div class="welcome-dir" id="wDir"></div>
+        <div class="welcome-index hidden" id="wIndex"></div>
         <div class="welcome-hints">
           <span class="hint-pill"><b>Ctrl+P</b> models</span>
           <span class="hint-dot">·</span>
@@ -1574,6 +1576,7 @@
     wVer: document.getElementById("wVer"),
     wModel: document.getElementById("wModel"),
     wDir: document.getElementById("wDir"),
+    wIndex: document.getElementById("wIndex"),
     approval: document.getElementById("approval"),
     apprDetail: document.getElementById("apprDetail"),
     apprReason: document.getElementById("apprReason"),
@@ -1871,6 +1874,15 @@
     el.wModel.innerHTML = '<span class="w-model">' + escapeHTML(model) + '</span>' +
       (effort ? '<span class="w-effort">' + escapeHTML(effort) + '</span>' : '');
     el.wDir.textContent = st.work_dir || "";
+    if (el.wIndex) {
+      if (st.repo_summary) {
+        el.wIndex.textContent = st.repo_summary;
+        el.wIndex.classList.remove("hidden");
+      } else {
+        el.wIndex.textContent = "";
+        el.wIndex.classList.add("hidden");
+      }
+    }
     el.sbModel.innerHTML = '<span class="w-model">' + escapeHTML(model) + '</span>' +
       (effort ? ' <span class="w-effort">' + escapeHTML(effort) + '</span>' : '');
     el.sbVer.textContent = "tern " + ver;

@@ -281,9 +281,11 @@ pub fn expand_home_with(path: &str, home: Option<&str>) -> String {
 // --- path helpers -----------------------------------------------------------
 
 fn clean_path_str(path: &str) -> String {
-    safepath::clean_path(Path::new(path))
-        .to_string_lossy()
-        .into_owned()
+    to_slash(
+        &safepath::clean_path(Path::new(path))
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn to_slash(path: &str) -> String {

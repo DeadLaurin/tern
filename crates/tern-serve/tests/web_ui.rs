@@ -293,6 +293,8 @@ fn ui_html_has_smooth_streaming_and_copy_affordances() {
         "loadCustomCommands",
         "b.balances",
         "Low balance",
+        "id=\"wIndex\"",
+        "st.repo_summary",
     ] {
         assert!(UI_HTML.contains(needle), "missing UI affordance {needle}");
     }
