@@ -811,6 +811,16 @@ impl Editor {
 
     /// Renders the editor to `width` cells and records hit-testing metadata.
     pub fn render(&mut self, width: usize, styles: &Styles) -> Vec<Line<'static>> {
+        self.render_with_placeholder(width, styles, None)
+    }
+
+    /// Renders the editor with an optional custom empty-state placeholder.
+    pub fn render_with_placeholder(
+        &mut self,
+        width: usize,
+        styles: &Styles,
+        custom_placeholder: Option<&str>,
+    ) -> Vec<Line<'static>> {
         let width = width.max(8);
         let prefix = if styles.plain { "> " } else { "❯ " };
         self.prefix_width = display_width(prefix);
@@ -834,14 +844,14 @@ impl Editor {
 
         if self.text.is_empty() {
             self.top_offset = lines.len();
-            let placeholder = if styles.plain {
+            let placeholder = custom_placeholder.unwrap_or(if styles.plain {
                 "Ask tern anything... (/help for commands)"
             } else {
                 "Ask tern anything… (/help for commands)"
-            };
+            });
             lines.push(Line::from(vec![
                 Span::styled(prefix, prompt_style),
-                Span::styled(placeholder, styles.placeholder()),
+                Span::styled(placeholder.to_string(), styles.placeholder()),
             ]));
             return lines;
         }

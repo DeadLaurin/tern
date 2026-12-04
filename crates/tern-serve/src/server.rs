@@ -397,6 +397,34 @@ impl Inner {
         self.lock().pending.clone()
     }
 
+    fn approve_all_pending(&self) {
+        let resolved: Vec<PendingApproval> = {
+            let mut state = self.lock();
+            let mut resolved = Vec::new();
+            for id in std::mem::take(&mut state.approval_order) {
+                if let Some(mut pending) = state.approvals.remove(&id) {
+                    if let Some(tx) = pending.tx.take() {
+                        let _ = tx.send(true);
+                    }
+                    resolved.push(pending);
+                }
+            }
+            state.approvals.clear();
+            state.pending = None;
+            resolved
+        };
+        for pending in resolved {
+            self.broadcast(
+                "approval_resolved",
+                &json!({
+                    "id": pending.wire.id,
+                    "decision": "allow",
+                    "allow": true,
+                }),
+            );
+        }
+    }
+
     fn deny_all_approvals(&self) {
         let resolved: Vec<PendingApproval> = {
             let mut state = self.lock();
@@ -451,6 +479,13 @@ impl Inner {
         request: ApprovalRequest,
         cancel: CancellationToken,
     ) -> Result<bool, AgentError> {
+        if self
+            .permissions()
+            .map(|engine| engine.mode() == Mode::Yolo)
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
         {
             let state = self.lock();
             if state.session_allow_all || state.turn_auto_approve {
@@ -471,9 +506,13 @@ impl Inner {
             session_id: request.session_id,
         };
         let (tx, mut rx) = oneshot::channel();
+        let is_yolo = self
+            .permissions()
+            .map(|engine| engine.mode() == Mode::Yolo)
+            .unwrap_or(false);
         {
             let mut state = self.lock();
-            if state.session_allow_all || state.turn_auto_approve {
+            if is_yolo || state.session_allow_all || state.turn_auto_approve {
                 return Ok(true);
             }
             state.approvals.insert(
@@ -2633,17 +2672,15 @@ async fn handle_mode(State(server): State<Server>, request: Request) -> Response
         Ok(mode) => mode,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    let Some(_busy) = server.begin_busy() else {
-        return error_response(
-            StatusCode::CONFLICT,
-            "cannot change permission mode while a turn is running",
-        );
-    };
     let engine = match server.permissions() {
         Some(engine) => {
             let mut policy = engine.policy().clone();
             policy.mode = mode;
-            Arc::new(Engine::new(policy))
+            let next = Engine::new(policy);
+            for grant in engine.session_grants() {
+                next.allow_key_for_session(grant);
+            }
+            Arc::new(next)
         }
         None => Arc::new(Engine::new(Policy {
             mode,
@@ -2664,6 +2701,9 @@ async fn handle_mode(State(server): State<Server>, request: Request) -> Response
     }
     if let Some(subagents) = server.subagents() {
         subagents.set_permission(Some((*engine).clone()));
+    }
+    if mode == Mode::Yolo {
+        server.inner.approve_all_pending();
     }
     json_response(StatusCode::OK, &server.status())
 }

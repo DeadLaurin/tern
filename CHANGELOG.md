@@ -4,6 +4,20 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.2] - 2026-12-04
+
+### Fixed
+- **YOLO mode no longer prompts for permission across TUI, Web UI, ACP, or sub-agents**:
+  - Synced `subagent_manager` permissions when toggling or changing permission mode in TUI (`Ctrl+Y`, `/yolo`, `/mode yolo`, status bar click) and ACP (`session/set_mode`), and promoted `WebPolicy::Ask` to `WebPolicy::Allow` on read-only web sub-agents (`research`) when the parent is in YOLO mode (`WebPolicy::Deny` remains denied).
+  - Read live permissions per tool call inside `Agent::execute_tool_batch` so toggling YOLO mid-batch applies immediately to remaining calls.
+  - Allowed toggling YOLO (`Ctrl+Y` in TUI, `POST /api/permission` / `POST /api/mode` in `tern serve`, and `session/set_mode` in ACP) during active turns and while approval prompts are waiting, immediately auto-approving any visible, queued, or in-flight approval requests (and fixed TUI `resolve_approval` `AllowAlways` queue draining & empty-queue status).
+
+### Changed
+- **Steer by default while running, hold modifier to queue (TUI & Web UI)**:
+  - Pressing `Enter` while a turn is running now steers immediately by default across both the TUI and `tern serve` Web UI (slash commands still run locally, and Web UI messages with image attachments still queue so images are preserved).
+  - Hold `Ctrl+Enter` / `Cmd+Enter` (plus `Alt+Q` in TUI, `Alt+Enter` or `+ queue` / modifier-click in Web UI, or `/queue <text>`) to queue a message behind the active turn.
+  - Pressing `Ctrl+S` / `Alt+S` (or bare `/steer`) with an empty composer now promotes and steers the first queued message in TUI (matching `tern serve`), or starts it when idle.
+
 ## [v0.9.1] - 2026-12-03
 
 ### Fixed

@@ -634,7 +634,8 @@ impl Agent {
         self.lock_cfg().provider.clone()
     }
 
-    fn permissions(&self) -> Arc<Engine> {
+    /// Returns a snapshot of the active permission engine.
+    pub fn permissions(&self) -> Arc<Engine> {
         self.lock_cfg().permissions.clone()
     }
 
@@ -1808,7 +1809,6 @@ impl Agent {
         calls: &[ToolCall],
     ) {
         let config = self.config_snapshot();
-        let permissions = self.permissions();
         let on_approve = self.inner.handlers.on_approve.clone();
         let hooks = self.inner.hooks.clone();
 
@@ -1856,6 +1856,9 @@ impl Agent {
             check.is_web = tool.is_web();
             check.path = path.clone();
             check.command = command.clone();
+            // Read the live permission engine on each tool call so toggling
+            // YOLO (or another mode) mid-batch takes effect immediately.
+            let permissions = self.permissions();
             let decision = permissions.check(&check);
 
             match decision.kind() {

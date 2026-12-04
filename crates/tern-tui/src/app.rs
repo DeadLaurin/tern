@@ -1812,6 +1812,11 @@ impl App {
     }
 
     fn enqueue_approval(&mut self, pending: PendingApproval) {
+        if self.config.permission_mode == "yolo" {
+            self.deliver_approval(pending, ApprovalDecision::Allow);
+            self.status = "Auto-approved (YOLO)".to_string();
+            return;
+        }
         if self.turn_auto_approve {
             self.deliver_approval(pending, ApprovalDecision::Allow);
             self.status = "Auto-approved for this turn".to_string();
@@ -1826,6 +1831,21 @@ impl App {
             return;
         }
         self.show_approval(pending);
+    }
+
+    fn approve_all_pending(&mut self, decision: ApprovalDecision, status: &str) {
+        let mut resolved_any = false;
+        if let Some(pending) = self.approval.take() {
+            self.deliver_approval(pending, decision);
+            resolved_any = true;
+        }
+        while let Some(pending) = self.approval_queue.pop_front() {
+            self.deliver_approval(pending, ApprovalDecision::Allow);
+            resolved_any = true;
+        }
+        if resolved_any {
+            self.status = status.to_string();
+        }
     }
 
     fn show_approval(&mut self, pending: PendingApproval) {
@@ -1850,15 +1870,23 @@ impl App {
                 ApprovalDecision::AllowAlways => "Allowed for this turn".to_string(),
                 ApprovalDecision::Allow => "Allowed".to_string(),
             };
-            if decision != ApprovalDecision::Deny
-                && let Some(next) = self.approval_queue.pop_front()
-            {
-                self.show_approval(next);
-            } else {
-                while let Some(pending) = self.approval_queue.pop_front() {
-                    self.deliver_approval(pending, ApprovalDecision::Deny);
+            match decision {
+                ApprovalDecision::Deny => {
+                    while let Some(pending) = self.approval_queue.pop_front() {
+                        self.deliver_approval(pending, ApprovalDecision::Deny);
+                    }
+                    self.status = "Denied".to_string();
                 }
-                self.status = "Denied".to_string();
+                ApprovalDecision::AllowAlways => {
+                    while let Some(pending) = self.approval_queue.pop_front() {
+                        self.deliver_approval(pending, ApprovalDecision::Allow);
+                    }
+                }
+                ApprovalDecision::Allow => {
+                    if let Some(next) = self.approval_queue.pop_front() {
+                        self.show_approval(next);
+                    }
+                }
             }
         }
     }
@@ -1905,6 +1933,13 @@ impl App {
         }
 
         if self.approval.is_some() {
+            if key.code == KeyCode::Char('y')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SHIFT)
+            {
+                self.toggle_yolo();
+                return;
+            }
             self.handle_approval_key(key);
             return;
         }
@@ -1918,6 +1953,10 @@ impl App {
             || (alt && key.code == KeyCode::Char('s'))
         {
             self.handle_steer_key();
+            return;
+        }
+        if alt && key.code == KeyCode::Char('q') && self.modal.is_none() {
+            self.submit_queued();
             return;
         }
 
@@ -2183,6 +2222,7 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
         match key.code {
             KeyCode::Enter => {
                 if alt || shift {
@@ -2202,7 +2242,11 @@ impl App {
                     }
                     self.clear_slash_menu();
                 }
-                self.submit();
+                if control || super_key {
+                    self.submit_queued();
+                } else {
+                    self.submit();
+                }
             }
             KeyCode::Tab => {
                 if !self.editor.suggestions().is_empty() {
@@ -2477,8 +2521,20 @@ impl App {
     // Prompt submission, queueing and steering
     // ------------------------------------------------------------------
 
-    /// Submits the editor contents.
+    /// Submits the editor contents. While a turn is running, plain Enter
+    /// steers immediately by default; use [`Self::submit_queued`]
+    /// (`Ctrl+Enter` / `Alt+Q`) to queue behind the active turn instead.
     pub fn submit(&mut self) {
+        self.submit_with_mode(false);
+    }
+
+    /// Submits the editor contents into the queue when a turn is running (or
+    /// starts a new turn immediately when idle).
+    pub fn submit_queued(&mut self) {
+        self.submit_with_mode(true);
+    }
+
+    fn submit_with_mode(&mut self, queue_while_running: bool) {
         let text = self.editor.value().trim().to_string();
         if text.is_empty() {
             return;
@@ -2496,12 +2552,16 @@ impl App {
             return;
         }
         if self.running {
-            self.queued.push_back(QueuedMessage::new(text.clone()));
-            self.info(format!(
-                "Queued message ({}). Send ^S to steer the current turn.",
-                self.queued.len()
-            ));
-            self.status = format!("{} queued", self.queued.len());
+            if queue_while_running {
+                self.queued.push_back(QueuedMessage::new(text));
+                self.info(format!(
+                    "Queued message ({}). Press ^S to steer now.",
+                    self.queued.len()
+                ));
+                self.status = format!("{} queued", self.queued.len());
+            } else {
+                self.steer_text(&text);
+            }
             return;
         }
         self.start_turn(text);
@@ -2608,8 +2668,17 @@ impl App {
     fn handle_steer_key(&mut self) {
         let text = self.editor.value().trim().to_string();
         if text.is_empty() {
+            if let Some(next) = self.queued.pop_front() {
+                if self.running {
+                    self.steer_text(&next.text);
+                } else {
+                    self.hold_queue = false;
+                    self.start_turn(next.text);
+                }
+                return;
+            }
             if self.running {
-                self.info("Steering needs text. Type an instruction, then press ^S.");
+                self.info("Nothing to steer. Type an instruction and press Enter, or queue one with Ctrl+Enter.");
             }
             return;
         }
@@ -2857,7 +2926,20 @@ impl App {
                         self.advance_queue();
                     }
                 }
-                _ => self.error("Usage: /queue [clear|run]"),
+                _ => {
+                    let text = args.trim().to_string();
+                    if self.running {
+                        self.queued.push_back(QueuedMessage::new(text));
+                        self.info(format!(
+                            "Queued message ({}). Press ^S to steer now.",
+                            self.queued.len()
+                        ));
+                        self.status = format!("{} queued", self.queued.len());
+                    } else {
+                        self.record_history(&text);
+                        self.start_turn(text);
+                    }
+                }
             },
             Command::Cost => self.info(self.cost_text()),
             Command::Context => self.info(self.context_text()),
@@ -2913,7 +2995,7 @@ impl App {
             }
             Command::Steer(_) => {
                 if args.is_empty() {
-                    self.error("Usage: /steer <text>");
+                    self.handle_steer_key();
                     return;
                 }
                 if self.running {
@@ -3046,6 +3128,9 @@ impl App {
         self.sidebar.mode = mode.to_string();
         if let Some(hook) = &self.on_permission {
             hook(mode);
+        }
+        if mode == "yolo" {
+            self.approve_all_pending(ApprovalDecision::Allow, "Auto-approved (YOLO)");
         }
     }
 
@@ -4593,9 +4678,20 @@ impl App {
         if Layout::is_empty(layout.editor) {
             return;
         }
-        let lines = self
-            .editor
-            .render(layout.editor_inner.width as usize, &self.styles);
+        let running_placeholder = if self.running {
+            Some(if self.styles.plain {
+                "Steer with Enter... (Ctrl+Enter queues · Ctrl+C stops)"
+            } else {
+                "Steer with Enter… (Ctrl+Enter queues · Ctrl+C stops)"
+            })
+        } else {
+            None
+        };
+        let lines = self.editor.render_with_placeholder(
+            layout.editor_inner.width as usize,
+            &self.styles,
+            running_placeholder,
+        );
         let border_style = if self.config.permission_mode == "yolo" {
             self.styles.coral()
         } else if self.running {
@@ -5284,12 +5380,12 @@ mod tests {
     }
 
     #[test]
-    fn prompts_are_queued_and_dispatched_after_the_turn() {
+    fn prompts_are_queued_with_ctrl_enter_and_dispatched_after_the_turn() {
         let (mut app, log) = app_with_spawner();
         type_text(&mut app, "first");
         app.handle_key(key(KeyCode::Enter));
         type_text(&mut app, "second");
-        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
         assert_eq!(app.queued.len(), 1);
         assert_eq!(log.lock().unwrap().len(), 1);
         let text = screen(&mut app, 90, 24);
@@ -5302,12 +5398,57 @@ mod tests {
     }
 
     #[test]
+    fn enter_steers_by_default_while_running_and_ctrl_s_promotes_queued() {
+        let (mut app, log) = app_with_spawner();
+        let steers = Arc::new(Mutex::new(Vec::new()));
+        let sink = steers.clone();
+        app.set_steerer(Arc::new(move |text: &str| {
+            sink.lock().unwrap().push(text.to_string());
+            true
+        }));
+
+        // Start a turn, then press plain Enter with new text: steers immediately.
+        type_text(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.running);
+        type_text(&mut app, "pivot now");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.queued.is_empty());
+        assert_eq!(steers.lock().unwrap().as_slice(), &["pivot now"]);
+
+        // Queue two messages via Ctrl+Enter and Alt+Q, then press Ctrl+S with
+        // an empty editor to promote and steer the first queued message.
+        type_text(&mut app, "queued one");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        type_text(&mut app, "queued two");
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        assert_eq!(app.queued.len(), 2);
+
+        app.handle_key(ctrl('s'));
+        assert_eq!(
+            steers.lock().unwrap().as_slice(),
+            &["pivot now", "queued one"]
+        );
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(app.queued[0].text, "queued two");
+
+        // Cancelling holds the remaining queued item; Ctrl+S while idle starts it.
+        app.handle_key(ctrl('c'));
+        assert!(!app.running);
+        assert!(app.hold_queue);
+        app.handle_key(ctrl('s'));
+        assert!(app.running);
+        assert!(app.queued.is_empty());
+        assert_eq!(log.lock().unwrap().last().unwrap().0, "queued two");
+    }
+
+    #[test]
     fn ctrl_c_cancels_holds_the_queue_and_arms_quit() {
         let (mut app, _log) = app_with_spawner();
         type_text(&mut app, "first");
         app.handle_key(key(KeyCode::Enter));
         type_text(&mut app, "second");
-        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
         app.handle_key(ctrl('c'));
         assert!(!app.running);
         assert!(app.hold_queue);
@@ -5634,6 +5775,39 @@ mod tests {
         });
         assert!(app.approval.is_none());
         assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Allow);
+
+        // Switching to YOLO via Ctrl+Y while approvals are visible/queued
+        // must resolve every pending approval and auto-approve future ones.
+        app.turn_auto_approve = false;
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        app.handle_msg(AppMsg::Approval {
+            request: request.clone(),
+            responder: Some(tx1),
+        });
+        app.handle_msg(AppMsg::Approval {
+            request: request.clone(),
+            responder: Some(tx2),
+        });
+        assert!(app.approval.is_some());
+        assert_eq!(app.approval_queue.len(), 1);
+        app.handle_key(ctrl('y'));
+        assert_eq!(app.config.permission_mode, "yolo");
+        assert!(app.approval.is_none());
+        assert!(app.approval_queue.is_empty());
+        assert_eq!(rx1.try_recv().unwrap(), ApprovalDecision::Allow);
+        assert_eq!(rx2.try_recv().unwrap(), ApprovalDecision::Allow);
+
+        let (tx3, mut rx3) = tokio::sync::oneshot::channel();
+        app.handle_msg(AppMsg::Approval {
+            request: request.clone(),
+            responder: Some(tx3),
+        });
+        assert!(app.approval.is_none());
+        assert_eq!(rx3.try_recv().unwrap(), ApprovalDecision::Allow);
+
+        app.handle_key(ctrl('y'));
+        assert_ne!(app.config.permission_mode, "yolo");
 
         app.turn_auto_approve = false;
         let (tx1, mut rx1) = tokio::sync::oneshot::channel();
@@ -6392,7 +6566,7 @@ mod tests {
         let (mut app, log) = app_with_spawner();
         type_text(&mut app, "first");
         app.handle_key(key(KeyCode::Enter));
-        type_text(&mut app, "second");
+        type_text(&mut app, "/queue second");
         app.handle_key(key(KeyCode::Enter));
         type_text(&mut app, "/queue");
         app.handle_key(key(KeyCode::Enter));

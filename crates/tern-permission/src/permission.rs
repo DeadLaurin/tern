@@ -613,6 +613,12 @@ impl Engine {
     /// yields plan mode, which is itself read-only.
     pub fn derive_child(&self, override_mode: Option<&str>, force_read_only: bool) -> Engine {
         let mut policy = self.policy.clone();
+        // If the parent is in YOLO mode and web access is "ask" (not explicitly
+        // denied), read-only sub-agents with web tools (like `research`) must
+        // not re-prompt for web access when their mode is narrowed to Plan.
+        if self.policy.mode == Mode::Yolo && policy.web == WebPolicy::Ask {
+            policy.web = WebPolicy::Allow;
+        }
         if let Some(override_mode) = override_mode.map(str::trim).filter(|m| !m.is_empty()) {
             if let Ok(mode) = Mode::parse(override_mode) {
                 if mode.rank() < policy.mode.rank() {
@@ -1689,6 +1695,15 @@ mod tests {
                 deny_tools: &["task"],
                 request: CheckRequest::new("task").in_work_dir(WORK_DIR),
                 want: DecisionKind::Deny,
+            },
+            Case {
+                name: "yolo read-only child allows web when web policy is ask",
+                parent: Mode::Yolo,
+                override_mode: Some("plan"),
+                force_read_only: true,
+                deny_tools: &[],
+                request: CheckRequest::new("web_search").web().in_work_dir(WORK_DIR),
+                want: DecisionKind::Allow,
             },
         ];
 

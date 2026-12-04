@@ -541,7 +541,6 @@ async fn concurrent_mutations_during_a_turn_return_conflicts() {
     for (path, body) in [
         ("/api/model", json!({ "model": "deepseek-flash" })),
         ("/api/compact", json!({})),
-        ("/api/mode", json!({ "mode": "yolo" })),
         ("/api/effort", json!({ "effort": "low" })),
     ] {
         for _ in 0..3 {
@@ -570,6 +569,40 @@ async fn concurrent_mutations_during_a_turn_return_conflicts() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     wait_for_idle(&app).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_to_yolo_during_a_turn_auto_approves_pending() {
+    let env = new_env("");
+    env.mock.queue_script(tool_call_turn("yolo_live.txt", "hi"));
+    env.mock.queue_script(text_turn("all done"));
+    let app = env.app();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/prompt",
+        Some(json!({ "text": "write a file" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _pending = wait_for_approval(&app).await;
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/permission",
+        Some(json!({ "mode": "yolo" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["permission"], json!("yolo"));
+
+    wait_for_idle(&app).await;
+    let written = std::fs::read_to_string(env.work_dir.join("yolo_live.txt")).unwrap();
+    assert_eq!(written, "hi");
 }
 
 #[tokio::test]

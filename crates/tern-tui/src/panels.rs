@@ -1218,7 +1218,7 @@ impl HelpModal {
         body.push(Line::default());
         body.push(Line::from(Span::styled(
             truncate(
-                "Keys  Ctrl+S steer · Ctrl+P model · Shift+Tab effort · Ctrl+T details · Ctrl+O agents · Ctrl+B sidebar · Ctrl+C cancel/quit",
+                "Keys  Enter send/steer · Ctrl+Enter queue · Ctrl+S steer queued · Ctrl+P model · Shift+Tab effort · Ctrl+T details · Ctrl+O agents · Ctrl+B sidebar · Ctrl+C cancel/quit",
                 width,
             ),
             styles.dim(),

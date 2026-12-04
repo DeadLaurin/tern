@@ -176,8 +176,8 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "queue",
-        description: "Inspect or clear queued prompts",
-        usage: "/queue [clear|run]",
+        description: "Queue a prompt, or inspect/clear queued prompts",
+        usage: "/queue [text|clear|run]",
         takes_args: true,
     },
     CommandSpec {

@@ -296,15 +296,22 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
     let steer_agent = agent.clone();
     app.set_steerer(Arc::new(move |text: &str| steer_agent.steer(text)));
     let model_agent = agent.clone();
-    app.set_model_hook(Arc::new(move |model: &str| model_agent.set_model(model)));
+    let model_subagents = subagent_manager.clone();
+    app.set_model_hook(Arc::new(move |model: &str| {
+        model_agent.set_model(model);
+        model_subagents.set_model(model);
+    }));
     let effort_agent = agent.clone();
     app.set_effort_hook(Arc::new(move |effort: &str| {
         effort_agent.set_reasoning_effort(effort)
     }));
     let permission_agent = agent.clone();
+    let permission_subagents = subagent_manager.clone();
     app.set_permission_hook(Arc::new(move |mode: &str| {
         if let Ok(mode) = tern_permission::Mode::parse(mode) {
             permission_agent.set_permission_mode(mode);
+            let updated = permission_agent.permissions();
+            permission_subagents.set_permission(Some((*updated).clone()));
         }
     }));
 

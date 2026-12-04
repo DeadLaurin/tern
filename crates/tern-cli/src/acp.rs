@@ -115,6 +115,7 @@ pub async fn prepare(
     })
     .await?;
 
+    let subagents_for_mode = runtime.subagents.clone();
     let server = Server::new(
         tern_acp::Options::new()
             .with_version(env.version.clone())
@@ -122,7 +123,10 @@ pub async fn prepare(
             .with_permissions(runtime.permissions.clone())
             .with_session(runtime.session.clone())
             .with_session_store(runtime.session_store.clone())
-            .with_provider(runtime.provider.clone()),
+            .with_provider(runtime.provider.clone())
+            .with_on_permission_change(Arc::new(move |engine| {
+                subagents_for_mode.set_permission(Some(engine.clone()));
+            })),
     );
     slot.install(&server);
     server.attach_agent(runtime.agent.clone());

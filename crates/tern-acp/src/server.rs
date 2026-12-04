@@ -166,6 +166,8 @@ pub struct Options {
     pub models: Vec<ModelInfo>,
     /// Modes advertised in session state.
     pub modes: Vec<ModeInfo>,
+    /// Optional callback invoked whenever `session/set_mode` updates permissions.
+    pub on_permission_change: Option<Arc<dyn Fn(&Engine) + Send + Sync>>,
 }
 
 impl Default for Options {
@@ -181,6 +183,7 @@ impl Default for Options {
             context_window: None,
             models: available_models(),
             modes: available_modes(),
+            on_permission_change: None,
         }
     }
 }
@@ -255,6 +258,16 @@ impl Options {
         self.context_window = Some(context_window);
         self
     }
+
+    /// Registers a callback invoked whenever `session/set_mode` updates the
+    /// permission engine (e.g. to keep a sub-agent manager in sync).
+    pub fn with_on_permission_change(
+        mut self,
+        callback: Arc<dyn Fn(&Engine) + Send + Sync>,
+    ) -> Self {
+        self.on_permission_change = Some(callback);
+        self
+    }
 }
 
 /// Errors returned while serving.
@@ -306,6 +319,7 @@ struct Inner {
     next_id: AtomicU64,
     serving: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    on_permission_change: Option<Arc<dyn Fn(&Engine) + Send + Sync>>,
 }
 
 impl Inner {
@@ -570,6 +584,7 @@ impl Server {
                 next_id: AtomicU64::new(0),
                 serving: AtomicBool::new(false),
                 tasks: Mutex::new(Vec::new()),
+                on_permission_change: options.on_permission_change,
             }),
         }
     }
@@ -1004,9 +1019,14 @@ impl Server {
             }
         };
 
-        let mut policy = self.inner.permissions().policy().clone();
+        let current = self.inner.permissions();
+        let mut policy = current.policy().clone();
         policy.mode = mode;
-        let updated = Arc::new(Engine::new(policy));
+        let next_engine = Engine::new(policy);
+        for grant in current.session_grants() {
+            next_engine.allow_key_for_session(grant);
+        }
+        let updated = Arc::new(next_engine);
         *self
             .inner
             .permissions
@@ -1015,7 +1035,13 @@ impl Server {
         // Swapping the engine is safe while a turn is running; assigning the
         // mode directly would race with the agent loop.
         if let Some(agent) = self.inner.agent() {
-            agent.set_permissions(updated);
+            agent.set_permissions(Arc::clone(&updated));
+        }
+        if let Some(callback) = &self.inner.on_permission_change {
+            callback(&updated);
+        }
+        if mode == Mode::Yolo {
+            self.inner.approve_all_pending();
         }
 
         self.inner.respond_typed(id, &self.inner.session_state());
@@ -1210,7 +1236,34 @@ impl Inner {
         }
     }
 
+    fn approve_all_pending(&self) {
+        let pending = std::mem::take(
+            &mut *self
+                .pending
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+        );
+        for (_, waiter) in pending {
+            let _ = waiter.send(RpcIncoming {
+                jsonrpc: "2.0".to_string(),
+                id: None,
+                method: None,
+                params: None,
+                result: Some(json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": "allow_once",
+                    }
+                })),
+                error: None,
+            });
+        }
+    }
+
     async fn approve(&self, request: ApprovalRequest) -> Result<bool, AgentError> {
+        if self.permissions().mode() == Mode::Yolo {
+            return Ok(true);
+        }
         let sender = self
             .output
             .read()
