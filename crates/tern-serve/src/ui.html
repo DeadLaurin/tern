@@ -1911,13 +1911,17 @@
         setTimeout(refreshStatus, 1500);
       }
     };
-    ["turn_start", "reasoning_delta", "text_delta", "steer", "queue_update",
+    ["status", "turn_start", "reasoning_delta", "text_delta", "steer", "queue_update",
      "tool_start", "tool_end", "usage", "compact", "turn_end", "error",
      "approval_request", "approval_resolved", "ask_user", "ask_resolved",
      "subagent_event"].forEach(function (type) {
       es.addEventListener(type, function (ev) {
         var data = {};
         try { data = JSON.parse(ev.data); } catch (e) { return; }
+        if (type === "status") {
+          applyStatus(data);
+          return;
+        }
         if (type === "subagent_event") {
           handleSubagentEvent(data);
           return;

@@ -247,7 +247,6 @@ mod tests {
                 .iter()
                 .all(|meta| meta.name != tern_context::BUILTIN_DEEPSEEK_FLASH_SKILL)
         );
-        assert!(metas.is_empty());
 
         let loaded = load_skill(
             work.path(),

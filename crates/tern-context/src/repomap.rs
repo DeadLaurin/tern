@@ -190,25 +190,38 @@ fn walk(
     index: &mut RepoIndex,
     files: &mut Vec<String>,
 ) -> Result<(), ContextError> {
-    let entries = fs::read_dir(dir).map_err(|err| {
-        ContextError::io(format!("index repository: read {}", dir.display()), err)
-    })?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if depth == 0 => {
+            return Err(ContextError::io(
+                format!("index repository: read {}", dir.display()),
+                err,
+            ));
+        }
+        Err(_) => {
+            index.ignored_count += 1;
+            return Ok(());
+        }
+    };
 
     let mut dir_entries = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|err| {
-            ContextError::io(format!("index repository: read {}", dir.display()), err)
-        })?;
-        dir_entries.push(entry);
+        match entry {
+            Ok(entry) => dir_entries.push(entry),
+            Err(_) => {
+                index.ignored_count += 1;
+            }
+        }
     }
     dir_entries.sort_by_key(|entry| entry.file_name());
 
     for entry in dir_entries {
         let path = entry.path();
         let relative = path.strip_prefix(root).unwrap_or(&path);
-        let file_type = entry.file_type().map_err(|err| {
-            ContextError::io(format!("index repository: stat {}", path.display()), err)
-        })?;
+        let Ok(file_type) = entry.file_type() else {
+            index.ignored_count += 1;
+            continue;
+        };
 
         if file_type.is_dir() {
             let name = entry.file_name();

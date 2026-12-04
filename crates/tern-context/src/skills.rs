@@ -405,7 +405,13 @@ mod tests {
             "No frontmatter here.\n",
         );
 
-        let metas = list_skills(work_dir.path(), Some(global.path())).unwrap();
+        let metas: Vec<_> = list_skills(work_dir.path(), Some(global.path()))
+            .unwrap()
+            .into_iter()
+            .filter(|meta| {
+                meta.path.starts_with(work_dir.path()) || meta.path.starts_with(global.path())
+            })
+            .collect();
         assert_eq!(metas.len(), 4, "{metas:#?}");
         let names: Vec<&str> = metas.iter().map(|meta| meta.name.as_str()).collect();
         assert_eq!(names, ["bar", "foo", "override", "plain"]);

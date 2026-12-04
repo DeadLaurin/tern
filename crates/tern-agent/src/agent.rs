@@ -4361,7 +4361,11 @@ mod tests {
         let provider = Arc::new(MockProvider::new());
         provider.queue_sse(sse_fixture(
             "",
-            &[("call_bash", "bash", r#"{"command":"touch marker"}"#)],
+            &[(
+                "call_write",
+                "write",
+                r#"{"path":"marker.txt","content":"ok"}"#,
+            )],
             Some(usage(10, 1)),
         ));
         provider.queue_sse(sse_fixture("done", &[], None));
