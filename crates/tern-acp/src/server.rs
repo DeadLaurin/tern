@@ -1237,12 +1237,8 @@ impl Inner {
     }
 
     fn approve_all_pending(&self) {
-        let pending = std::mem::take(
-            &mut *self
-                .pending
-                .lock()
-                .unwrap_or_else(|err| err.into_inner()),
-        );
+        let pending =
+            std::mem::take(&mut *self.pending.lock().unwrap_or_else(|err| err.into_inner()));
         for (_, waiter) in pending {
             let _ = waiter.send(RpcIncoming {
                 jsonrpc: "2.0".to_string(),
