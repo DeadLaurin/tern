@@ -4,6 +4,22 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.3] - 2026-12-04
+
+### Added
+- **Dedicated Sub-Agent Windows & Tabs in TUI (`tern-tui`)**:
+  - Clicking any sub-agent row (or its expanded step rows) in the right sidebar—or pressing `Enter` in `/agents` (`Ctrl+O`) or running `/agents <id>`—now opens that sub-agent in a non-blocking window tab alongside `Main` instead of a centered blocking modal.
+  - Switch freely between `Main` and open sub-agent windows via the clickable tab bar (`Main`, `[icon label ×]`), the clickable `← Main` action bar, sidebar clicks, or keyboard shortcuts (`Esc` / `Alt+Left` / `Alt+1` to return to `Main`, `Alt+2..9` to switch tabs, `Ctrl+W` to close the active tab when empty, `Ctrl+T` or `[▸ thought]` to toggle thought blocks).
+  - Loads live persisted child-session transcripts (`user`, collapsible `thought`, tool call cards with argument summaries, tool output snippets, and Markdown assistant responses) with smooth scrolling, right-click copy, token/cost/step/elapsed readouts, and automatic return to `Main` when submitting a new prompt.
+  - Replaced fragile substring hit-testing in the sidebar with exact row-to-target rendering (`sidebar::render_with_targets`) and highlighted the currently viewed sub-agent with a `▸` marker.
+- **Live SSE Sub-Agent Streaming & Pop-Out Windows in Web UI (`tern serve`)**:
+  - Wired `Server::subagent_event_handler` through `tern-cli` into `Runtime` so sub-agent start/step/delta/end events push over SSE (`subagent_event`) in real time to update the sidebar, tab bar, and open sub-agent transcripts immediately.
+  - Upgraded `#subagentView` with zero-flicker transcript fingerprinting and scroll-position preservation, a sticky header with `← Main`, token/cost/step metrics, collapsible thought toggle (`▸ Thought` / `Ctrl+T`), styled tool cards, live running status banner, keyboard navigation (`Esc`, `Alt+Left`, `Alt+1..9`), auto-return to `Main` on message submit, and a `↗ Window` button that opens the sub-agent in a separate browser window (`?agent=<id>`).
+
+### Fixed
+- **Real sub-agent cancellation in TUI**: wired `App::set_subagent_canceller` in `tern_tui::run` to `tern_subagent::Manager::cancel_one` and `cancel_all`, so cancelling a sub-agent from its window header or `/agents` actually stops the running task rather than only updating local UI state.
+- **Clippy cleanup**: factored `PermissionChangeHook` in `tern-acp` and `SidebarRender` in `tern-tui` to eliminate `clippy::type_complexity` warnings.
+
 ## [v0.9.2] - 2026-12-04
 
 ### Fixed

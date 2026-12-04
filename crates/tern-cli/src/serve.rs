@@ -141,6 +141,7 @@ pub struct PreparedServe {
 #[derive(Default)]
 struct HandlerSlot {
     event: RwLock<Option<EventHandler>>,
+    subagent: RwLock<Option<tern_subagent::EventSink>>,
     approve: RwLock<Option<ApprovalHandler>>,
     ask: RwLock<Option<Arc<dyn AskUser>>>,
 }
@@ -150,6 +151,20 @@ impl HandlerSlot {
         let slot = self.clone();
         Arc::new(move |event| {
             let handler = slot.event.read().ok().and_then(|handler| handler.clone());
+            if let Some(handler) = handler {
+                handler(event);
+            }
+        })
+    }
+
+    fn subagent_event_handler(self: &Arc<Self>) -> tern_subagent::EventSink {
+        let slot = self.clone();
+        Arc::new(move |event| {
+            let handler = slot
+                .subagent
+                .read()
+                .ok()
+                .and_then(|handler| handler.clone());
             if let Some(handler) = handler {
                 handler(event);
             }
@@ -176,6 +191,9 @@ impl HandlerSlot {
     fn install(&self, server: &Server) {
         if let Ok(mut event) = self.event.write() {
             *event = Some(server.event_handler());
+        }
+        if let Ok(mut subagent) = self.subagent.write() {
+            *subagent = Some(server.subagent_event_handler());
         }
         if let Ok(mut approve) = self.approve.write() {
             *approve = Some(server.approval_handler());
@@ -277,6 +295,7 @@ pub async fn prepare(
         resume: resume.map(str::to_string),
         continue_latest,
         on_event: Some(slot.event_handler()),
+        on_subagent_event: Some(slot.subagent_event_handler()),
         on_approve: Some(slot.approval_handler()),
         on_ask_user: Some(slot.ask_user()),
         cancel: Some(cancel),

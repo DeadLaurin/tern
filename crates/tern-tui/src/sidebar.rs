@@ -94,6 +94,10 @@ pub struct AgentRow {
     pub error: String,
     /// Elapsed wall-clock seconds.
     pub elapsed_secs: u64,
+    /// Cumulative tokens reported by this sub-agent.
+    pub total_tokens: usize,
+    /// Cumulative cost in micro-USD (millionths of a dollar) for `Eq` compatibility.
+    pub cost_micro_usd: u64,
     /// Captured child transcript.
     pub transcript: Vec<AgentTranscriptLine>,
 }
@@ -162,6 +166,8 @@ pub struct SidebarState {
     pub agents: Vec<AgentRow>,
     /// Selected agent index.
     pub agent_focus: usize,
+    /// Sub-agent currently open in the main pane tab, if any.
+    pub active_agent_id: Option<String>,
     /// Whether a turn is running.
     pub running: bool,
     /// Whether a tool is currently executing.
@@ -233,28 +239,48 @@ pub fn render(
     styles: &Styles,
     spinner_frame: usize,
 ) -> Vec<Line<'static>> {
+    render_with_targets(state, width, height, styles, spinner_frame).0
+}
+
+/// Rendered sidebar lines paired with their exact row-to-target hit map.
+pub type SidebarRender = (Vec<Line<'static>>, Vec<(usize, SidebarTarget)>);
+
+/// Renders the inspector and returns exact row-index hit targets so mouse
+/// clicks map reliably to git files and sub-agent windows.
+pub fn render_with_targets(
+    state: &SidebarState,
+    width: usize,
+    height: usize,
+    styles: &Styles,
+    spinner_frame: usize,
+) -> SidebarRender {
     if width == 0 || height == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut targets: Vec<(usize, SidebarTarget)> = Vec::new();
 
     lines.push(header("CONTEXT & STATS", width, styles));
     lines.extend(render_context(state, width, styles));
     lines.push(Line::default());
 
-    if let Some(git) = render_changes(state, width, styles) {
-        lines.extend(git);
+    if let Some((git_lines, git_targets)) = render_changes(state, width, styles) {
+        let base = lines.len();
+        for (offset, target) in git_targets {
+            targets.push((base + offset, target));
+        }
+        lines.extend(git_lines);
         lines.push(Line::default());
     }
 
     let remaining = height.saturating_sub(lines.len() + 4);
-    lines.extend(render_agents(
-        state,
-        width,
-        remaining,
-        styles,
-        spinner_frame,
-    ));
+    let agent_base = lines.len();
+    let (agent_lines, agent_targets) =
+        render_agents(state, width, remaining, styles, spinner_frame);
+    for (offset, target) in agent_targets {
+        targets.push((agent_base + offset, target));
+    }
+    lines.extend(agent_lines);
 
     if let Some(todos) = render_todos(state, width, styles) {
         lines.push(Line::default());
@@ -267,10 +293,11 @@ pub fn render(
     }
 
     lines.truncate(height);
+    targets.retain(|(row, _)| *row < height);
     while lines.len() < height {
         lines.push(Line::default());
     }
-    lines
+    (lines, targets)
 }
 
 fn header(title: &str, width: usize, styles: &Styles) -> Line<'static> {
@@ -471,11 +498,7 @@ fn line_text(line: &Line<'_>) -> String {
         .collect()
 }
 
-fn render_changes(
-    state: &SidebarState,
-    width: usize,
-    styles: &Styles,
-) -> Option<Vec<Line<'static>>> {
+fn render_changes(state: &SidebarState, width: usize, styles: &Styles) -> Option<SidebarRender> {
     let git = state.git.as_ref().filter(|git| git.is_repo);
     if git.is_none() && !state.cloudflare.detected {
         return None;
@@ -487,6 +510,7 @@ fn render_changes(
         format!("CHANGES ({file_count})")
     };
     let mut lines = vec![header(&title, width, styles)];
+    let mut targets = Vec::new();
 
     if let Some(git) = git {
         let mut meta = git.branch.clone();
@@ -511,6 +535,7 @@ fn render_changes(
         } else {
             for (index, file) in git.files.iter().enumerate() {
                 if index >= 5 {
+                    targets.push((lines.len(), SidebarTarget::GitOpen));
                     lines.push(Line::from(Span::styled(
                         format!("  … {} more (/git)", git.files.len() - index),
                         styles.dim(),
@@ -529,12 +554,14 @@ fn render_changes(
                     file.status,
                     truncate(&file.path, available)
                 );
+                targets.push((lines.len(), SidebarTarget::Git(file.path.clone())));
                 lines.push(Line::from(vec![
                     Span::styled(row, styles.text()),
                     Span::styled(numbers, styles.dim()),
                 ]));
             }
         }
+        targets.push((lines.len(), SidebarTarget::GitOpen));
         lines.push(Line::from(Span::styled(
             truncate("[Diff · Commit & Push] (/git)", width),
             styles.accent(),
@@ -554,6 +581,7 @@ fn render_changes(
         } else {
             format!("GH {}", state.gh.repo)
         };
+        targets.push((lines.len(), SidebarTarget::GitOpen));
         lines.push(Line::from(Span::styled(
             truncate(&gh_line, width),
             styles.dim(),
@@ -570,13 +598,14 @@ fn render_changes(
                 &state.cloudflare.config_file
             )
         );
+        targets.push((lines.len(), SidebarTarget::GitOpen));
         lines.push(Line::from(Span::styled(
             truncate(&cf_line, width),
             styles.amber(),
         )));
     }
 
-    Some(lines)
+    Some((lines, targets))
 }
 
 /// Returns `primary` when non-empty, else `secondary`.
@@ -594,7 +623,7 @@ fn render_agents(
     budget: usize,
     styles: &Styles,
     spinner_frame: usize,
-) -> Vec<Line<'static>> {
+) -> SidebarRender {
     let total = state.agents.len();
     let running = state.active_agents();
     let title = if total == 0 {
@@ -603,15 +632,17 @@ fn render_agents(
         format!("SUB-AGENTS ({running} running · {total} total)")
     };
     let mut lines = vec![header(&title, width, styles)];
+    let mut targets = Vec::new();
     if total == 0 {
         lines.push(Line::from(Span::styled("No sub-agents yet.", styles.dim())));
-        return lines;
+        return (lines, targets);
     }
     let limit = clamp(if budget == 0 { 5 } else { budget }, 2, 8);
     let (start, end) = crate::util::window_range(total, state.agent_focus, limit);
     for index in start..end {
         let agent = &state.agents[index];
-        let selected = index == state.agent_focus;
+        let viewing = state.active_agent_id.as_deref() == Some(agent.id.as_str());
+        let selected = viewing || (state.active_agent_id.is_none() && index == state.agent_focus);
         let icon = status_icon(&agent.status, styles, spinner_frame);
         let mut label = if agent.agent_type.is_empty() {
             "agent".to_string()
@@ -626,27 +657,38 @@ fn render_agents(
         } else {
             String::new()
         };
-        let available = width.saturating_sub(display_width(&elapsed) + 4).max(8);
+        let prefix = if viewing {
+            if styles.plain { "> " } else { "▸ " }
+        } else {
+            ""
+        };
+        let available = width
+            .saturating_sub(display_width(&elapsed) + display_width(prefix) + 4)
+            .max(8);
         let description = if agent.description.is_empty() {
             "working"
         } else {
             agent.description.as_str()
         };
         let row = format!(
-            "{icon} {}",
+            "{prefix}{icon} {}",
             truncate(&format!("{label} · {description}"), available)
         );
-        let style = if selected {
+        let style = if viewing {
+            styles.accent()
+        } else if selected {
             styles.selected()
         } else {
             styles.text()
         };
+        targets.push((lines.len(), SidebarTarget::Agent(agent.id.clone())));
         lines.push(Line::from(vec![
             Span::styled(row, style),
             Span::styled(elapsed, styles.dim()),
         ]));
         if selected && agent.is_active() {
             for step in agent.steps.iter().rev().take(3).rev() {
+                targets.push((lines.len(), SidebarTarget::Agent(agent.id.clone())));
                 lines.push(Line::from(Span::styled(
                     truncate(&format!("  {step}"), width),
                     styles.dim(),
@@ -654,7 +696,7 @@ fn render_agents(
             }
         }
     }
-    lines
+    (lines, targets)
 }
 
 fn status_icon(status: &str, styles: &Styles, spinner_frame: usize) -> String {

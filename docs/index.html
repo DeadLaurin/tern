@@ -204,7 +204,7 @@
       <h1>tern</h1>
       <p class="tagline">A small, fast, minimalist terminal coding agent built for DeepSeek — also supporting OpenRouter, other cloud providers, local LLMs, and ACP agents.</p>
       <div class="meta">
-        <a href="https://github.com/DeadLaurin/tern/releases/latest" id="latestBadge" style="color:var(--sage);text-decoration:none;">v0.9.2</a>
+        <a href="https://github.com/DeadLaurin/tern/releases/latest" id="latestBadge" style="color:var(--sage);text-decoration:none;">v0.9.3</a>
         <span>·</span>
         <span>pure Rust</span>
         <span>·</span>
@@ -277,9 +277,9 @@
     </section>
 
     <section class="section" id="changelog">
-      <h2>What's New <span id="clVer" style="color:var(--sage);font-family:var(--mono);font-size:0.85em;font-weight:500;">v0.9.2</span></h2>
+      <h2>What's New <span id="clVer" style="color:var(--sage);font-family:var(--mono);font-size:0.85em;font-weight:500;">v0.9.3</span></h2>
       <div id="clBody" class="card" style="padding:18px 20px;line-height:1.65;">
-        <p style="margin:0 0 8px;color:var(--text);"><strong>v0.9.2</strong> — Fixed YOLO mode prompting in sub-agents, mid-batch tool calls, TUI, Web UI &amp; ACP; <code>Enter</code> now steers by default while running across TUI &amp; Web UI, <code>Ctrl/Cmd+Enter</code> queues, and <code>Ctrl+S</code> promotes queued messages.</p>
+        <p style="margin:0 0 8px;color:var(--text);"><strong>v0.9.3</strong> — Clickable sub-agent windows &amp; tabs in TUI and Web UI with live child transcripts, real-time SSE sub-agent streaming, <code>Esc</code> / <code>← Main</code> return to the original chat, separate-window pop-out (<code>?agent=&lt;id&gt;</code>) in <code>tern serve</code>, and real TUI sub-agent cancellation.</p>
         <p style="margin:0 0 8px;color:var(--muted);"><strong>v0.9.1</strong> — Native pure-Rust <code>.zip</code> &amp; <code>.tar.gz</code> extraction in <code>tern update</code> (no external <code>unzip</code>/<code>tar</code> required on Windows) and safe Windows running-binary replacement.</p>
         <p style="margin:0 0 8px;color:var(--muted);"><strong>v0.9.0</strong> <span style="color:var(--sage);font-family:var(--mono);font-size:0.8em;">[pure rust]</span> — Pure-Rust 18-crate rewrite graduated to <code>main</code>: 20–38% faster startup (~3.7 ms), 33–37% lower memory (~9 MiB RSS, zero GC pauses), double-buffered <code>ratatui</code> TUI with coastal-tern palette, corner-glow elevated modals, windowed slash menu, full <code>/gh</code> &amp; <code>/cf</code> parity, automatic balance polling, and 60fps coastal-tern Web UI. Legacy Go version archived on <code>archive/go-legacy</code>.</p>
         <p style="margin:0;color:var(--muted);"><strong>v0.8.1</strong> — Added <code>tern experimental update</code> channel support for SHA-256 verified Rust preview builds.</p>

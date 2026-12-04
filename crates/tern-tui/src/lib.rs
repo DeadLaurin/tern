@@ -61,7 +61,8 @@ pub use agents_panel::{AgentPeekModal, AgentsModal};
 pub use app::{
     App, AppMsg, BalanceFetcher, ClipboardWriter, Entry, EntryKind, Layout, PendingApproval,
     PendingAsk, QueuedMessage, SetupCallback, SidebarHit, StatusAction, StatusHit, SteerHandler,
-    ThinkingMode, ToolsMode, TuiOptions, TurnReport, TurnRequest, TurnSpawner, ValueHook,
+    SubagentCanceller, SubagentMessage, TabAction, TabHit, ThinkingMode, ToolsMode, TuiOptions,
+    TurnReport, TurnRequest, TurnSpawner, ValueHook,
 };
 pub use approvals::{ApprovalCard, ApprovalDecision, AskCard, AskResolution};
 pub use clipboard::{ClipboardError, ClipboardMethod, ClipboardOptions, Platform};
@@ -312,6 +313,15 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
             permission_agent.set_permission_mode(mode);
             let updated = permission_agent.permissions();
             permission_subagents.set_permission(Some((*updated).clone()));
+        }
+    }));
+    let cancel_subagents = subagent_manager.clone();
+    app.set_subagent_canceller(Arc::new(move |id: Option<&str>| match id {
+        Some(agent_id) => {
+            cancel_subagents.cancel_one(agent_id);
+        }
+        None => {
+            cancel_subagents.cancel_all();
         }
     }));
 

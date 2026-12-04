@@ -140,6 +140,9 @@ pub fn permission_options() -> Vec<PermissionOption> {
     ]
 }
 
+/// Callback invoked whenever `session/set_mode` updates permissions.
+pub type PermissionChangeHook = Arc<dyn Fn(&Engine) + Send + Sync>;
+
 /// Wires the ACP server to an already constructed tern runtime.
 ///
 /// Prefer the builders over struct literals; fields default to the values used
@@ -167,7 +170,7 @@ pub struct Options {
     /// Modes advertised in session state.
     pub modes: Vec<ModeInfo>,
     /// Optional callback invoked whenever `session/set_mode` updates permissions.
-    pub on_permission_change: Option<Arc<dyn Fn(&Engine) + Send + Sync>>,
+    pub on_permission_change: Option<PermissionChangeHook>,
 }
 
 impl Default for Options {
@@ -319,7 +322,7 @@ struct Inner {
     next_id: AtomicU64,
     serving: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    on_permission_change: Option<Arc<dyn Fn(&Engine) + Send + Sync>>,
+    on_permission_change: Option<PermissionChangeHook>,
 }
 
 impl Inner {

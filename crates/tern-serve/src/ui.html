@@ -980,6 +980,81 @@
     border-radius: 0 5px 5px 0;
   }
   .sa-thought-head { font-size: 0.82em; color: var(--reasoning); margin-bottom: 4px; font-weight: 600; }
+  details.sa-thought summary {
+    cursor: pointer;
+    list-style: none;
+    font-size: 0.85em;
+    color: var(--reasoning);
+    font-weight: 600;
+    user-select: none;
+  }
+  details.sa-thought summary::-webkit-details-marker { display: none; }
+  details.sa-thought[open] summary { margin-bottom: 6px; }
+  .sa-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    z-index: 2;
+  }
+  .sa-header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .sa-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .sa-badge {
+    font-size: 0.78em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .sa-badge.running { border-color: var(--amber); color: var(--amber); }
+  .sa-badge.done { border-color: var(--sage); color: var(--sage); }
+  .sa-badge.failed, .sa-badge.cancelled { border-color: var(--red); color: var(--red); }
+  .sa-task {
+    border-left: 2px solid var(--accent);
+    padding: 6px 10px;
+    background: color-mix(in srgb, var(--surface) 70%, transparent);
+    border-radius: 0 5px 5px 0;
+    color: var(--text);
+    font-size: 0.92em;
+  }
+  .sa-tool {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--surface) 55%, transparent);
+    font-size: 0.86em;
+    overflow: hidden;
+  }
+  .sa-tool-name { color: var(--accent); font-weight: 600; flex-shrink: 0; }
+  .sa-tool-args { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sa-live {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--amber);
+    font-size: 0.88em;
+    padding: 4px 2px;
+  }
 
   /* Centered CLI-styled modal overlay (Provider -> Model wizard & Changelog) */
   .modal-backdrop {
@@ -1838,10 +1913,15 @@
     };
     ["turn_start", "reasoning_delta", "text_delta", "steer", "queue_update",
      "tool_start", "tool_end", "usage", "compact", "turn_end", "error",
-     "approval_request", "approval_resolved", "ask_user", "ask_resolved"].forEach(function (type) {
+     "approval_request", "approval_resolved", "ask_user", "ask_resolved",
+     "subagent_event"].forEach(function (type) {
       es.addEventListener(type, function (ev) {
         var data = {};
         try { data = JSON.parse(ev.data); } catch (e) { return; }
+        if (type === "subagent_event") {
+          handleSubagentEvent(data);
+          return;
+        }
         handleEvent(type, data);
       });
     });
@@ -1911,11 +1991,100 @@
       hideAsk();
     }
     renderSidebarAgentsAndTodos(st);
+    renderViewTabs();
+    maybeOpenDeepLinkedAgent(st);
   }
 
   state.openTabs = [];
   state.activeTab = "main";
   state.subagentPoll = null;
+  state.subagentFingerprints = {};
+  state.subagentLiveTimers = {};
+  state.subagentShowReasoning = false;
+  state.deepLinkHandled = false;
+
+  function maybeOpenDeepLinkedAgent(st) {
+    if (state.deepLinkHandled) { return; }
+    state.deepLinkHandled = true;
+    try {
+      var params = new URLSearchParams(window.location.search || "");
+      var agentId = (params.get("agent") || "").trim();
+      if (!agentId) { return; }
+      var agents = (st && st.subagents) || [];
+      var found = agents.find(function (a) { return a.id === agentId; });
+      var label = found ? subagentTabLabel(found) : agentId;
+      openSubagentTab(agentId, label);
+    } catch (e) {}
+  }
+
+  function subagentGlyph(status) {
+    if (status === "running" || status === "waiting_approval") { return "◐"; }
+    if (status === "queued") { return "○"; }
+    if (status === "done") { return "✓"; }
+    if (status === "failed" || status === "cancelled" || status === "limit_reached") { return "✗"; }
+    return "·";
+  }
+
+  function subagentTabLabel(a) {
+    var raw = (a && (a.description || a.agent_type || a.id)) || "";
+    raw = String(raw).replace(/\s+/g, " ").trim();
+    return raw.length > 26 ? raw.slice(0, 25) + "…" : raw;
+  }
+
+  function findSubagent(id) {
+    var list = (state.status && state.status.subagents) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) { return list[i]; }
+    }
+    return null;
+  }
+
+  function handleSubagentEvent(ev) {
+    if (!ev || !ev.agent_id) { return; }
+    if (!state.status) { state.status = { subagents: [] }; }
+    if (!Array.isArray(state.status.subagents)) { state.status.subagents = []; }
+    var list = state.status.subagents;
+    var existing = null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === ev.agent_id) { existing = list[i]; break; }
+    }
+    if (!existing) {
+      existing = { id: ev.agent_id };
+      list.push(existing);
+    }
+    if (ev.agent_type) { existing.agent_type = ev.agent_type; }
+    if (ev.description) { existing.description = ev.description; }
+    if (ev.status) { existing.status = ev.status; }
+    if (ev.step) { existing.step = ev.step; }
+    if (ev.type === "subagent_end") {
+      existing.current_tool = "";
+    } else if (ev.current_tool) {
+      existing.current_tool = ev.current_tool;
+    }
+    if (ev.summary) { existing.summary = ev.summary; }
+    if (ev.usage && ev.usage.total_tokens) { existing.usage = ev.usage; }
+    if (ev.cost_usd) { existing.cost_usd = ev.cost_usd; }
+
+    // Update label if this agent already has an open tab.
+    state.openTabs.forEach(function (tab) {
+      if (tab.id === ev.agent_id) {
+        tab.label = subagentTabLabel(existing);
+      }
+    });
+
+    renderSidebarAgentsAndTodos(state.status);
+    renderViewTabs();
+
+    if (state.activeTab === ev.agent_id) {
+      var id = ev.agent_id;
+      if (!state.subagentLiveTimers[id]) {
+        state.subagentLiveTimers[id] = setTimeout(function () {
+          delete state.subagentLiveTimers[id];
+          if (state.activeTab === id) { loadSubagentTranscript(id); }
+        }, 180);
+      }
+    }
+  }
 
   function renderViewTabs() {
     if (!el.viewTabs) { return; }
@@ -1924,15 +2093,20 @@
     var mainBtn = document.createElement("button");
     mainBtn.type = "button";
     mainBtn.className = "view-tab" + (state.activeTab === "main" ? " active" : "");
-    mainBtn.textContent = "Main";
+    mainBtn.textContent = (state.running ? "◐ " : "") + "Main";
+    mainBtn.title = "Return to original Main chat (Esc or Alt+1)";
     mainBtn.addEventListener("click", function () { switchTab("main"); });
     el.viewTabs.appendChild(mainBtn);
 
-    state.openTabs.forEach(function (tab) {
+    state.openTabs.forEach(function (tab, idx) {
+      var live = findSubagent(tab.id);
+      var glyph = live ? (subagentGlyph(live.status) + " ") : "";
+      var label = live ? subagentTabLabel(live) : tab.label;
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "view-tab" + (state.activeTab === tab.id ? " active" : "");
-      btn.innerHTML = '<span>' + escapeHTML(tab.label) + '</span><span class="tab-x" title="Close tab">×</span>';
+      btn.title = label + " (Alt+" + (idx + 2) + ")";
+      btn.innerHTML = '<span>' + escapeHTML(glyph + label) + '</span><span class="tab-x" title="Close tab">×</span>';
       btn.addEventListener("click", function (ev) {
         if (ev.target && ev.target.classList.contains("tab-x")) {
           closeSubagentTab(tab.id);
@@ -1953,6 +2127,7 @@
 
   function closeSubagentTab(id) {
     state.openTabs = state.openTabs.filter(function (t) { return t.id !== id; });
+    delete state.subagentFingerprints[id];
     if (state.activeTab === id) { switchTab("main"); } else { renderViewTabs(); }
   }
 
@@ -1963,7 +2138,9 @@
     el.transcript.classList.toggle("hidden", !isMain);
     el.subagentView.classList.toggle("hidden", isMain);
     renderViewTabs();
+    if (state.status) { renderSidebarAgentsAndTodos(state.status); }
     if (!isMain) {
+      delete state.subagentFingerprints[id];
       loadSubagentTranscript(id);
       state.subagentPoll = setInterval(function () {
         if (state.activeTab === id) { loadSubagentTranscript(id); }
@@ -1971,49 +2148,135 @@
     }
   }
 
-  function loadSubagentTranscript(id) {
+  function summarizeToolArgs(raw) {
+    if (!raw) { return ""; }
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        var keys = ["command", "path", "file_path", "pattern", "query", "url", "description", "prompt"];
+        for (var i = 0; i < keys.length; i++) {
+          var v = parsed[keys[i]];
+          if (typeof v === "string" && v.trim()) {
+            var s = v.replace(/\s+/g, " ").trim();
+            return s.length > 120 ? s.slice(0, 119) + "…" : s;
+          }
+        }
+      }
+    } catch (e) {}
+    var flat = String(raw).replace(/\s+/g, " ").trim();
+    return flat.length > 120 ? flat.slice(0, 119) + "…" : flat;
+  }
+
+  function loadSubagentTranscript(id, forceRender) {
     api("/api/subagents/transcript?id=" + encodeURIComponent(id)).then(function (data) {
       if (state.activeTab !== id) { return; }
-      var st = data.status || {};
+      var fingerprint = JSON.stringify({
+        st: data.status || {},
+        msgs: data.messages || [],
+        showReasoning: !!state.subagentShowReasoning
+      });
+      if (!forceRender && state.subagentFingerprints[id] === fingerprint) {
+        return;
+      }
+      var wasNearBottom = (el.subagentView.scrollHeight - el.subagentView.scrollTop - el.subagentView.clientHeight) < 80;
+      var prevScrollTop = el.subagentView.scrollTop;
+      var isFirstRender = !state.subagentFingerprints[id];
+      state.subagentFingerprints[id] = fingerprint;
+
+      var st = data.status || findSubagent(id) || {};
       var msgs = data.messages || [];
       var status = st.status || "";
-      var html = '<div class="filter-bar" style="justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:8px;">' +
-        '<div><strong>' + escapeHTML(st.agent_type || "sub-agent") + '</strong> <span class="sb-dim">' + escapeHTML(id) + ' · ' + escapeHTML(status) + (st.step ? (" · step " + escapeHTML(st.step)) : "") + '</span></div>' +
-        (status === "running" ? '<button class="cli-btn no" id="saCancelBtn" type="button">Cancel agent</button>' : '') +
-        '</div>';
+      var isActive = status === "running" || status === "queued" || status === "waiting_approval";
+      var metrics = [];
+      if (st.step) { metrics.push("step " + st.step); }
+      if (st.usage && st.usage.total_tokens) { metrics.push(compactTokens(st.usage.total_tokens) + " tok"); }
+      if (st.cost_usd && st.cost_usd > 0) { metrics.push("$" + Number(st.cost_usd).toFixed(4)); }
+
+      var html = '<div class="sa-header">' +
+        '<div class="sa-header-left">' +
+          '<button class="cli-btn" id="saBackBtn" type="button" title="Return to Main chat (Esc)">← Main</button>' +
+          '<strong>' + escapeHTML(st.agent_type || "sub-agent") + '</strong>' +
+          (status ? '<span class="sa-badge ' + escapeHTML(status) + '">' + escapeHTML(subagentGlyph(status) + " " + status) + '</span>' : '') +
+          (metrics.length ? '<span class="sb-dim">' + escapeHTML(metrics.join(" · ")) + '</span>' : '') +
+        '</div>' +
+        '<div class="sa-header-actions">' +
+          '<button class="cli-btn" id="saThoughtBtn" type="button" title="Toggle thought blocks">' + (state.subagentShowReasoning ? "▾ Thought" : "▸ Thought") + '</button>' +
+          '<button class="cli-btn" id="saPopoutBtn" type="button" title="Open this sub-agent in a separate browser window">↗ Window</button>' +
+          (isActive ? '<button class="cli-btn no" id="saCancelBtn" type="button">Cancel</button>' : '') +
+        '</div>' +
+      '</div>';
+
       if (st.description) {
-        html += '<div class="sb-dim">Task: ' + escapeHTML(st.description) + '</div>';
+        html += '<div class="sa-task">' + escapeHTML(st.description) + '</div>';
       }
       if (!msgs.length) {
-        html += '<div class="sb-dim">' + (status === "running" ? "Thinking… waiting for first output." : escapeHTML(st.summary || "No transcript messages recorded.")) + '</div>';
+        html += '<div class="sb-dim">' + (isActive ? "Thinking… waiting for first output." : escapeHTML(st.summary || "No transcript messages recorded.")) + '</div>';
       } else {
-        msgs.forEach(function (m) {
+        msgs.forEach(function (m, idx) {
+          if (idx === 0 && m.role === "user" && st.description && (m.content || "").trim() === st.description.trim()) {
+            return;
+          }
           if (m.reasoning) {
-            html += '<div class="sa-thought"><div class="sa-thought-head">▸ Thought process</div>' + escapeHTML(m.reasoning) + '</div>';
+            html += '<details class="sa-thought"' + (state.subagentShowReasoning ? ' open' : '') + '>' +
+              '<summary>Thought process · ' + escapeHTML(String(m.reasoning.length)) + ' chars</summary>' +
+              '<div>' + escapeHTML(m.reasoning) + '</div>' +
+            '</details>';
           }
           if (m.tool_calls && m.tool_calls.length) {
             m.tool_calls.forEach(function (tc) {
-              html += '<div class="sb-dim">⚙ ' + escapeHTML(tc.name) + (tc.args ? (" · " + escapeHTML(tc.args.slice(0, 140))) : "") + '</div>';
+              var summary = summarizeToolArgs(tc.args);
+              html += '<div class="sa-tool"><span class="sa-tool-name">✓ ' + escapeHTML(tc.name) + '</span>' +
+                (summary ? '<span class="sa-tool-args">' + escapeHTML(summary) + '</span>' : '') +
+              '</div>';
             });
           }
           if (m.content) {
             if (m.role === "user") {
               html += '<div class="user-msg">' + escapeHTML(m.content) + '</div>';
             } else if (m.role === "tool") {
-              html += '<pre class="appr-diff">' + escapeHTML(m.content.slice(0, 800)) + '</pre>';
+              html += '<pre class="appr-diff">' + escapeHTML(m.content.slice(0, 800)) + (m.content.length > 800 ? "\n… (truncated)" : "") + '</pre>';
             } else {
               html += '<div class="assistant-text">' + renderMarkdown(m.content) + '</div>';
             }
           }
         });
       }
+      if (isActive) {
+        html += '<div class="sa-live">◐ ' + escapeHTML(st.current_tool ? ("Running " + st.current_tool + "…") : (status === "queued" ? "Queued…" : "Working…")) + '</div>';
+      }
       el.subagentView.innerHTML = html;
+
+      if (isFirstRender || wasNearBottom) {
+        el.subagentView.scrollTop = el.subagentView.scrollHeight;
+      } else {
+        el.subagentView.scrollTop = prevScrollTop;
+      }
+
+      var backBtn = document.getElementById("saBackBtn");
+      if (backBtn) {
+        backBtn.addEventListener("click", function () { switchTab("main"); });
+      }
+      var thoughtBtn = document.getElementById("saThoughtBtn");
+      if (thoughtBtn) {
+        thoughtBtn.addEventListener("click", function () {
+          state.subagentShowReasoning = !state.subagentShowReasoning;
+          loadSubagentTranscript(id, true);
+        });
+      }
+      var popoutBtn = document.getElementById("saPopoutBtn");
+      if (popoutBtn) {
+        popoutBtn.addEventListener("click", function () {
+          var url = new URL(window.location.href);
+          url.searchParams.set("agent", id);
+          window.open(url.toString(), "_blank", "noopener,width=980,height=760");
+        });
+      }
       var cancelBtn = document.getElementById("saCancelBtn");
       if (cancelBtn) {
         cancelBtn.addEventListener("click", function () {
           api("/api/subagents/cancel", { method: "POST", body: { id: id } }).then(function () {
             refreshStatus();
-            loadSubagentTranscript(id);
+            loadSubagentTranscript(id, true);
           });
         });
       }
@@ -2030,11 +2293,12 @@
       agents.forEach(function (a) {
         var btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "sb-item clickable" + (a.status === "running" ? " running" : "") + (state.activeTab === a.id ? " active" : "");
-        var glyph = a.status === "running" ? "◐ " : (a.status === "failed" ? "✗ " : "✓ ");
-        var label = (a.agent_type || a.id);
+        var isRunning = a.status === "running" || a.status === "waiting_approval";
+        btn.className = "sb-item clickable" + (isRunning ? " running" : "") + (state.activeTab === a.id ? " active" : "");
+        var glyph = subagentGlyph(a.status) + " ";
+        var label = subagentTabLabel(a);
         btn.textContent = glyph + label + (a.current_tool ? " · " + a.current_tool : "");
-        btn.title = "Click to open " + label + " thought process in a tab";
+        btn.title = "Click to open " + (a.agent_type || a.id) + " in a dedicated view tab";
         btn.addEventListener("click", function () {
           closeDrawer();
           openSubagentTab(a.id, label);
@@ -4190,6 +4454,10 @@
       return;
     }
 
+    if (state.activeTab !== "main") {
+      switchTab("main");
+    }
+
     // While running, Enter steers by default (unless images are attached or
     // the user held Ctrl/Cmd/Alt or clicked + queue).
     var queuing = state.running && (shouldQueue || imgs.length > 0);
@@ -4383,6 +4651,11 @@
     }
     if (ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "t") {
       ev.preventDefault();
+      if (state.activeTab !== "main") {
+        state.subagentShowReasoning = !state.subagentShowReasoning;
+        loadSubagentTranscript(state.activeTab, true);
+        return;
+      }
       var hidden = el.app.classList.toggle("hide-thinking");
       addInfo(hidden ? "Thinking blocks hidden." : "Thinking blocks shown.");
       return;
@@ -4400,6 +4673,29 @@
     if (ev.shiftKey && ev.key === "Tab") {
       ev.preventDefault();
       cycleEffort();
+      return;
+    }
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key === "ArrowLeft" && state.activeTab !== "main") {
+      ev.preventDefault();
+      switchTab("main");
+      return;
+    }
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && /^[1-9]$/.test(ev.key)) {
+      var tabIdx = parseInt(ev.key, 10) - 1;
+      if (tabIdx === 0) {
+        ev.preventDefault();
+        switchTab("main");
+        return;
+      }
+      if (state.openTabs[tabIdx - 1]) {
+        ev.preventDefault();
+        switchTab(state.openTabs[tabIdx - 1].id);
+        return;
+      }
+    }
+    if (ev.key === "Escape" && state.activeTab !== "main") {
+      ev.preventDefault();
+      switchTab("main");
       return;
     }
     if (ev.key === "Escape" && state.running) {

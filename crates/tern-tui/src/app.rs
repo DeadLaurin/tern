@@ -55,8 +55,8 @@ use crate::setup_modal::{SetupModal, SetupResult, provider_options};
 use crate::sidebar::{self, AgentRow, GitSummary, SidebarState, SidebarTarget};
 use crate::styles::{Styles, ThemeBase};
 use crate::util::{
-    ascii_only, clamp, collapse_whitespace, compact_duration_secs, display_width, format_duration,
-    format_tokens_per_sec, spinner, truncate, window_range,
+    ascii_only, clamp, collapse_whitespace, compact_duration_secs, compact_tokens, display_width,
+    format_duration, format_tokens_per_sec, spinner, truncate, window_range,
 };
 
 /// Controls how reasoning entries are rendered.
@@ -271,6 +271,49 @@ pub type BalanceFetcher =
 /// Injectable clipboard transport. The returned label is shown in the status
 /// line (for example `pbcopy` or `OSC 52`); errors become `Copy failed: …`.
 pub type ClipboardWriter = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+/// Callback that cancels one sub-agent (`Some(id)`) or all sub-agents (`None`).
+pub type SubagentCanceller = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
+/// One rendered message loaded from a sub-agent's child session transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentMessage {
+    /// Message role (`user`, `assistant`, `tool`, `system`).
+    pub role: String,
+    /// Visible message content.
+    pub content: String,
+    /// Reasoning / thought process text, when present.
+    pub reasoning: String,
+    /// Tool calls invoked by this message (`(name, arguments)`).
+    pub tool_calls: Vec<(String, String)>,
+}
+
+/// Clickable action inside the main-pane view tab bar or sub-agent window header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabAction {
+    /// Switch back to the original Main chat.
+    Main,
+    /// Focus a sub-agent window tab.
+    Agent(String),
+    /// Close a sub-agent window tab.
+    CloseAgent(String),
+    /// Toggle showing reasoning inside the sub-agent window.
+    ToggleReasoning,
+    /// Cancel a running sub-agent from its window header.
+    CancelAgent(String),
+}
+
+/// One clickable segment in the view tab bar or sub-agent window header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabHit {
+    /// Absolute screen row.
+    pub row: u16,
+    /// Absolute start column.
+    pub start: u16,
+    /// Absolute end column (exclusive).
+    pub end: u16,
+    /// Click action.
+    pub action: TabAction,
+}
 
 /// A tool approval waiting for the user.
 pub struct PendingApproval {
@@ -446,6 +489,13 @@ pub enum AppMsg {
     },
     /// The workspace was rewound.
     Rewound(Box<RestoreResult>),
+    /// Refreshed child transcript messages for one sub-agent window.
+    SubagentTranscript {
+        /// Sub-agent identifier.
+        id: String,
+        /// Loaded child session messages.
+        messages: Vec<SubagentMessage>,
+    },
     /// Informational message.
     Info(String),
     /// Error message.
@@ -670,6 +720,8 @@ pub struct Layout {
     pub full: Rect,
     /// Legacy top header row (always empty to match Go's headerless layout).
     pub header: Rect,
+    /// View tab bar (`Main` + open sub-agent windows), empty when no tabs are open.
+    pub tabs: Rect,
     /// Transcript viewport.
     pub transcript: Rect,
     /// Calm one-line activity/status notice above the editor.
@@ -798,6 +850,22 @@ pub struct App {
     pub agents: Vec<AgentRow>,
     /// Selected sub-agent row.
     pub agent_focus: usize,
+    /// Sub-agent IDs currently open as dedicated tabs in the main pane.
+    pub open_agent_tabs: Vec<String>,
+    /// Active view tab: `None` = original Main chat, `Some(id)` = sub-agent window.
+    pub active_agent_tab: Option<String>,
+    /// First visible line inside the active sub-agent window.
+    pub subagent_scroll: usize,
+    /// Whether the sub-agent window auto-follows new output.
+    pub subagent_follow_tail: bool,
+    /// Whether thought process blocks are expanded in the sub-agent window.
+    pub subagent_show_reasoning: bool,
+    /// Cached child-session messages per sub-agent id.
+    pub subagent_messages: HashMap<String, Vec<SubagentMessage>>,
+    /// Clickable targets inside the view tab bar and sub-agent window header.
+    pub tab_hits: Vec<TabHit>,
+    /// Sub-agent cancellation callback wired to `tern_subagent::Manager`.
+    subagent_canceller: Option<SubagentCanceller>,
     /// Last rendered geometry.
     pub layout: Layout,
     /// Status-bar click targets.
@@ -917,6 +985,14 @@ impl App {
             tool_index: HashMap::new(),
             agents: Vec::new(),
             agent_focus: 0,
+            open_agent_tabs: Vec::new(),
+            active_agent_tab: None,
+            subagent_scroll: 0,
+            subagent_follow_tail: true,
+            subagent_show_reasoning: false,
+            subagent_messages: HashMap::new(),
+            tab_hits: Vec::new(),
+            subagent_canceller: None,
             layout: Layout::default(),
             status_hits: Vec::new(),
             sidebar_hits: Vec::new(),
@@ -1038,6 +1114,11 @@ impl App {
     /// Sets the permission-mode callback.
     pub fn set_permission_hook(&mut self, hook: ValueHook) {
         self.on_permission = Some(hook);
+    }
+
+    /// Sets the sub-agent cancellation callback (`Some(id)` cancels one, `None` cancels all).
+    pub fn set_subagent_canceller(&mut self, canceller: SubagentCanceller) {
+        self.subagent_canceller = Some(canceller);
     }
 
     /// Sets an injectable clipboard transport.
@@ -1290,6 +1371,15 @@ impl App {
                 if self.running {
                     self.status = self.running_status();
                 }
+                if let Some(active_id) = self.active_agent_tab.clone()
+                    && self.tick.is_multiple_of(10)
+                    && self
+                        .agents
+                        .iter()
+                        .any(|agent| agent.id == active_id && agent.is_active())
+                {
+                    self.refresh_subagent_transcript(&active_id);
+                }
                 // Every two idle minutes the sidebar balance is refreshed,
                 // matching Go's `model.go` ticker.
                 if !self.running
@@ -1304,6 +1394,14 @@ impl App {
             }
             AppMsg::Agent(event) => self.handle_agent_event(event),
             AppMsg::Subagent(event) => self.handle_subagent_event(event),
+            AppMsg::SubagentTranscript { id, messages } => {
+                self.subagent_messages.insert(id.clone(), messages);
+                if self.active_agent_tab.as_deref() == Some(id.as_str())
+                    && self.subagent_follow_tail
+                {
+                    self.subagent_scroll = usize::MAX;
+                }
+            }
             AppMsg::TurnDone { turn, report } => {
                 if turn != 0 && turn != self.turn {
                     return;
@@ -1552,6 +1650,12 @@ impl App {
         if event.elapsed > Duration::ZERO {
             agent.elapsed_secs = event.elapsed.as_secs();
         }
+        if event.usage.total_tokens > 0 {
+            agent.total_tokens = event.usage.total_tokens;
+        }
+        if event.cost_usd > 0.0 {
+            agent.cost_micro_usd = (event.cost_usd * 1_000_000.0).round().max(0.0) as u64;
+        }
         if !event.summary.is_empty() {
             agent.summary = event.summary.clone();
         }
@@ -1586,6 +1690,153 @@ impl App {
         {
             modal.set_agent(snapshot);
         }
+        if self.active_agent_tab.as_deref() == Some(agent_id.as_str()) {
+            if self.subagent_follow_tail {
+                self.subagent_scroll = usize::MAX;
+            }
+            if event.event_type != EVENT_SUBAGENT_DELTA {
+                self.refresh_subagent_transcript(&agent_id);
+            }
+        }
+    }
+
+    /// Opens a sub-agent in a dedicated window tab and switches the main pane to it.
+    pub fn open_agent_tab(&mut self, id: &str) {
+        let Some(index) = self.agents.iter().position(|agent| agent.id == id) else {
+            return;
+        };
+        let id = self.agents[index].id.clone();
+        if !self.open_agent_tabs.iter().any(|tab| tab == &id) {
+            self.open_agent_tabs.push(id.clone());
+        }
+        self.active_agent_tab = Some(id.clone());
+        self.agent_focus = index;
+        self.sidebar.agent_focus = index;
+        self.sidebar.active_agent_id = Some(id.clone());
+        self.subagent_scroll = 0;
+        self.subagent_follow_tail = true;
+        self.modal = None;
+        self.refresh_subagent_transcript(&id);
+        let label = self.agent_tab_label(&self.agents[index]);
+        self.status = format!("Viewing sub-agent · {label} · Esc returns to Main");
+    }
+
+    /// Switches the main pane back to the original Main conversation.
+    pub fn switch_to_main_tab(&mut self) {
+        if self.active_agent_tab.is_none() {
+            return;
+        }
+        self.active_agent_tab = None;
+        self.sidebar.active_agent_id = None;
+        self.status = if self.running {
+            self.running_status()
+        } else {
+            "Ready".to_string()
+        };
+    }
+
+    /// Closes an open sub-agent tab, returning to Main if it was active.
+    pub fn close_agent_tab(&mut self, id: &str) {
+        self.open_agent_tabs.retain(|tab| tab != id);
+        if self.active_agent_tab.as_deref() == Some(id) {
+            self.switch_to_main_tab();
+        }
+    }
+
+    /// Cancels one running sub-agent via the wired manager (if any) and updates
+    /// the local snapshot immediately.
+    pub fn cancel_subagent(&mut self, id: &str) {
+        if let Some(canceller) = &self.subagent_canceller {
+            canceller(Some(id));
+        }
+        if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
+            agent.status = "cancelled".to_string();
+            agent.current_tool.clear();
+        }
+        self.sidebar.agents = self.agents.clone();
+        if let Some(Modal::Agents(modal)) = &mut self.modal {
+            modal.set_agents(self.agents.clone());
+        }
+        self.info(format!("Cancelled sub-agent {id}."));
+    }
+
+    /// Cancels every active sub-agent via the wired manager (if any) and
+    /// updates local snapshots.
+    pub fn cancel_all_subagents(&mut self) {
+        if let Some(canceller) = &self.subagent_canceller {
+            canceller(None);
+        }
+        for agent in &mut self.agents {
+            if agent.is_active() {
+                agent.status = "cancelled".to_string();
+                agent.current_tool.clear();
+            }
+        }
+        self.sidebar.agents = self.agents.clone();
+        if let Some(Modal::Agents(modal)) = &mut self.modal {
+            modal.set_agents(self.agents.clone());
+        }
+        self.info("Cancelled all sub-agents.");
+    }
+
+    fn refresh_subagent_transcript(&self, id: &str) {
+        let (Some(store), Some(runtime)) = (self.session_store.clone(), self.runtime.clone())
+        else {
+            return;
+        };
+        let parent_id = self.opts.session_id.trim().to_string();
+        if parent_id.is_empty() {
+            return;
+        }
+        let target_id = id.to_string();
+        let sender = self.sender.clone();
+        runtime.spawn_blocking(move || {
+            let Ok(session) = store.open(&parent_id) else {
+                return;
+            };
+            let Ok(children) = session.list_children() else {
+                return;
+            };
+            for child in children {
+                let child_id = child.id();
+                if child_id == format!("{parent_id}.sub.{target_id}")
+                    || child_id.ends_with(&format!(".sub.{target_id}"))
+                    || child_id.ends_with(&format!(".{target_id}"))
+                    || child_id.ends_with(&target_id)
+                {
+                    let messages = child
+                        .replay_messages()
+                        .into_iter()
+                        .map(|msg| SubagentMessage {
+                            role: msg.role.as_str().to_string(),
+                            content: msg.content,
+                            reasoning: msg.reasoning_content,
+                            tool_calls: msg
+                                .tool_calls
+                                .into_iter()
+                                .map(|call| (call.function.name, call.function.arguments))
+                                .collect(),
+                        })
+                        .collect();
+                    let _ = sender.send(AppMsg::SubagentTranscript {
+                        id: target_id,
+                        messages,
+                    });
+                    break;
+                }
+            }
+        });
+    }
+
+    fn agent_tab_label(&self, agent: &AgentRow) -> String {
+        let raw = if !agent.description.trim().is_empty() {
+            agent.description.trim()
+        } else if !agent.agent_type.trim().is_empty() {
+            agent.agent_type.trim()
+        } else {
+            agent.id.as_str()
+        };
+        truncate(&collapse_whitespace(raw), 22)
     }
 
     fn handle_agent_event(&mut self, event: tern_agent::Event) {
@@ -1995,8 +2246,17 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.thinking = self.thinking.next();
-            self.status = format!("Thinking {}", self.thinking.label());
+            if self.active_agent_tab.is_some() {
+                self.subagent_show_reasoning = !self.subagent_show_reasoning;
+                self.status = if self.subagent_show_reasoning {
+                    "Sub-agent thought expanded".to_string()
+                } else {
+                    "Sub-agent thought collapsed".to_string()
+                };
+            } else {
+                self.thinking = self.thinking.next();
+                self.status = format!("Thinking {}", self.thinking.label());
+            }
             return;
         }
         if key.code == KeyCode::Char('y')
@@ -2023,22 +2283,53 @@ impl App {
             self.clear_slash_menu();
             return;
         }
+        if key.code == KeyCode::Esc && self.active_agent_tab.is_some() && self.editor.is_empty() {
+            self.switch_to_main_tab();
+            return;
+        }
+        if alt
+            && key.code == KeyCode::Left
+            && self.active_agent_tab.is_some()
+            && self.editor.is_empty()
+        {
+            self.switch_to_main_tab();
+            return;
+        }
+        if alt && let KeyCode::Char(digit @ '1'..='9') = key.code {
+            let index = (digit as u8 - b'1') as usize;
+            if index == 0 {
+                self.switch_to_main_tab();
+                return;
+            }
+            if let Some(id) = self.open_agent_tabs.get(index - 1).cloned() {
+                self.open_agent_tab(&id);
+                return;
+            }
+        }
+        if key.code == KeyCode::Char('w')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.editor.is_empty()
+            && let Some(active_id) = self.active_agent_tab.clone()
+        {
+            self.close_agent_tab(&active_id);
+            return;
+        }
 
         match key.code {
             KeyCode::PageUp => {
-                self.scroll_transcript(-(self.layout.transcript.height as isize).max(2));
+                self.scroll_active_view(-(self.layout.transcript.height as isize).max(2));
                 return;
             }
             KeyCode::PageDown => {
-                self.scroll_transcript(self.layout.transcript.height as isize);
+                self.scroll_active_view(self.layout.transcript.height as isize);
                 return;
             }
             KeyCode::Up if alt => {
-                self.scroll_transcript(-3);
+                self.scroll_active_view(-3);
                 return;
             }
             KeyCode::Down if alt => {
-                self.scroll_transcript(3);
+                self.scroll_active_view(3);
                 return;
             }
             _ => {}
@@ -2168,23 +2459,13 @@ impl App {
             }
             ModalAction::Git(action) => self.perform_git(action),
             ModalAction::Peek(id) => {
-                if let Some(agent) = self.agents.iter().find(|agent| agent.id == id).cloned() {
-                    self.modal = Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(agent)));
-                }
+                self.open_agent_tab(&id);
             }
             ModalAction::CancelAgent(id) => {
-                if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
-                    agent.status = "cancelled".to_string();
-                }
-                self.info(format!("Cancelled sub-agent {id}."));
+                self.cancel_subagent(&id);
             }
             ModalAction::CancelAllAgents => {
-                for agent in &mut self.agents {
-                    if agent.is_active() {
-                        agent.status = "cancelled".to_string();
-                    }
-                }
-                self.info("Cancelled all sub-agents.");
+                self.cancel_all_subagents();
             }
             ModalAction::LoadSkill(name) => {
                 self.load_skill(&name);
@@ -2318,15 +2599,24 @@ impl App {
             }
             KeyCode::Home => {
                 if self.editor.is_empty() {
-                    self.transcript_scroll = 0;
-                    self.follow_tail = false;
+                    if self.active_agent_tab.is_some() {
+                        self.subagent_scroll = 0;
+                        self.subagent_follow_tail = false;
+                    } else {
+                        self.transcript_scroll = 0;
+                        self.follow_tail = false;
+                    }
                 } else {
                     self.editor.move_line_start();
                 }
             }
             KeyCode::End => {
                 if self.editor.is_empty() {
-                    self.follow_tail = true;
+                    if self.active_agent_tab.is_some() {
+                        self.subagent_follow_tail = true;
+                    } else {
+                        self.follow_tail = true;
+                    }
                 } else {
                     self.editor.move_line_end();
                 }
@@ -2381,12 +2671,12 @@ impl App {
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollUp => match self.modal.as_mut() {
-                None => self.scroll_transcript(-3),
+                None => self.scroll_active_view(-3),
                 Some(Modal::Changelog(modal) | Modal::Stats(modal)) => modal.scroll_by(-3),
                 Some(_) => {}
             },
             MouseEventKind::ScrollDown => match self.modal.as_mut() {
-                None => self.scroll_transcript(3),
+                None => self.scroll_active_view(3),
                 Some(Modal::Changelog(modal) | Modal::Stats(modal)) => modal.scroll_by(3),
                 Some(_) => {}
             },
@@ -2451,6 +2741,28 @@ impl App {
             return;
         }
         self.drag_anchor = None;
+        if let Some(hit) = self
+            .tab_hits
+            .iter()
+            .find(|hit| hit.row == row && column >= hit.start && column < hit.end)
+            .cloned()
+        {
+            match hit.action {
+                TabAction::Main => self.switch_to_main_tab(),
+                TabAction::Agent(id) => self.open_agent_tab(&id),
+                TabAction::CloseAgent(id) => self.close_agent_tab(&id),
+                TabAction::ToggleReasoning => {
+                    self.subagent_show_reasoning = !self.subagent_show_reasoning;
+                    self.status = if self.subagent_show_reasoning {
+                        "Sub-agent thought expanded".to_string()
+                    } else {
+                        "Sub-agent thought collapsed".to_string()
+                    };
+                }
+                TabAction::CancelAgent(id) => self.cancel_subagent(&id),
+            }
+            return;
+        }
         if let Some(sidebar_rect) = self.layout.sidebar
             && column >= sidebar_rect.x
             && column < sidebar_rect.x + sidebar_rect.width
@@ -2470,12 +2782,7 @@ impl App {
                     }
                     SidebarTarget::GitOpen => self.open_git_picker(None),
                     SidebarTarget::Agent(id) => {
-                        if let Some(agent) =
-                            self.agents.iter().find(|agent| agent.id == id).cloned()
-                        {
-                            self.modal =
-                                Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(agent)));
-                        }
+                        self.open_agent_tab(&id);
                     }
                 }
             }
@@ -2491,10 +2798,47 @@ impl App {
                 StatusAction::Model => self.open_model_picker(),
                 StatusAction::Yolo => self.toggle_yolo(),
                 StatusAction::Panel => self.sidebar_hidden = !self.sidebar_hidden,
-                StatusAction::Bottom => self.follow_tail = true,
+                StatusAction::Bottom => {
+                    if self.active_agent_tab.is_some() {
+                        self.subagent_follow_tail = true;
+                    } else {
+                        self.follow_tail = true;
+                    }
+                }
                 StatusAction::Queue => self.show_queue(),
             }
         }
+    }
+
+    fn scroll_active_view(&mut self, delta: isize) {
+        if self.active_agent_tab.is_some() {
+            self.scroll_subagent(delta);
+        } else {
+            self.scroll_transcript(delta);
+        }
+    }
+
+    fn scroll_subagent(&mut self, delta: isize) {
+        let Some(active_id) = self.active_agent_tab.clone() else {
+            return;
+        };
+        let height = self.layout.transcript.height.saturating_sub(1) as usize;
+        let total = self
+            .subagent_view_lines(&active_id, self.layout.transcript.width as usize)
+            .len();
+        let max_scroll = total.saturating_sub(height);
+        let current = if self.subagent_follow_tail {
+            max_scroll
+        } else {
+            self.subagent_scroll.min(max_scroll)
+        };
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current + delta as usize).min(max_scroll)
+        };
+        self.subagent_scroll = next;
+        self.subagent_follow_tail = next >= max_scroll;
     }
 
     fn scroll_transcript(&mut self, delta: isize) {
@@ -2550,6 +2894,9 @@ impl App {
             self.editor.set_value(&text);
             self.open_setup(true);
             return;
+        }
+        if self.active_agent_tab.is_some() {
+            self.switch_to_main_tab();
         }
         if self.running {
             if queue_while_running {
@@ -2881,10 +3228,8 @@ impl App {
             Command::Agents(_) => {
                 if args.is_empty() {
                     self.open_agents();
-                } else if let Some(agent) =
-                    self.agents.iter().find(|agent| agent.id == args).cloned()
-                {
-                    self.modal = Some(Modal::Peek(crate::agents_panel::AgentPeekModal::new(agent)));
+                } else if self.agents.iter().any(|agent| agent.id == args) {
+                    self.open_agent_tab(&args);
                 } else {
                     self.error(format!("No sub-agent {args}."));
                 }
@@ -3937,6 +4282,13 @@ impl App {
         {
             return;
         }
+        if let Some(active_id) = self.active_agent_tab.clone() {
+            match self.subagent_copy_text(&active_id) {
+                Some(text) => self.copy_text(&text),
+                None => self.status = "Nothing to copy yet".to_string(),
+            }
+            return;
+        }
         let doc_line = (row - transcript.y) as usize + self.transcript_scroll;
         let text = self
             .transcript_copy_text(doc_line, transcript.width as usize)
@@ -3963,6 +4315,31 @@ impl App {
                 return entry_copy_text(entry);
             }
             offset += count;
+        }
+        None
+    }
+
+    fn subagent_copy_text(&self, id: &str) -> Option<String> {
+        if let Some(messages) = self.subagent_messages.get(id)
+            && let Some(last) = messages
+                .iter()
+                .rev()
+                .find(|msg| msg.role == "assistant" && !msg.content.trim().is_empty())
+        {
+            return Some(last.content.clone());
+        }
+        let agent = self.agents.iter().find(|agent| agent.id == id)?;
+        if !agent.summary.trim().is_empty() {
+            return Some(agent.summary.clone());
+        }
+        let joined: String = agent
+            .transcript
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.trim().is_empty() {
+            return Some(joined);
         }
         None
     }
@@ -4456,6 +4833,8 @@ impl App {
         }
         let layout = self.compute_layout(area);
         self.layout = layout;
+        self.tab_hits.clear();
+        self.draw_tabs(frame, layout);
         self.draw_transcript(frame, layout);
         self.draw_notice(frame, layout);
         self.draw_queue(frame, layout);
@@ -4505,7 +4884,14 @@ impl App {
         let notice_height = u16::from(self.has_status_notice());
         let queue_height = if self.queued.is_empty() { 0 } else { 2 };
         let slash_height = suggestion_lines.min(7);
-        let used = notice_height
+        let tabs_height: u16 =
+            if !self.open_agent_tabs.is_empty() || self.active_agent_tab.is_some() {
+                if area.height >= 10 { 2 } else { 1 }
+            } else {
+                0
+            };
+        let used = tabs_height
+            .saturating_add(notice_height)
             .saturating_add(queue_height)
             .saturating_add(slash_height)
             .saturating_add(editor_height)
@@ -4513,6 +4899,13 @@ impl App {
         let transcript_height = area.height.saturating_sub(used).max(1);
 
         let mut y = area.y;
+        let tabs = Rect {
+            x: col_x,
+            y,
+            width: col_w,
+            height: tabs_height,
+        };
+        y += tabs_height;
         let transcript = Rect {
             x: col_x,
             y,
@@ -4585,6 +4978,7 @@ impl App {
         Layout {
             full: area,
             header: Rect::default(),
+            tabs: clamp_rect(tabs),
             transcript: clamp_rect(transcript),
             notice: clamp_rect(notice),
             queue: clamp_rect(queue),
@@ -4595,6 +4989,143 @@ impl App {
             sidebar: sidebar_rect.map(clamp_rect),
             divider: divider.map(clamp_rect),
         }
+    }
+
+    fn draw_tabs(&mut self, frame: &mut Frame<'_>, layout: Layout) {
+        if Layout::is_empty(layout.tabs) {
+            return;
+        }
+        let styles = &self.styles;
+        let width = layout.tabs.width as usize;
+        let row = layout.tabs.y;
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut used = 0usize;
+
+        // 1. Main conversation tab.
+        let main_active = self.active_agent_tab.is_none();
+        let main_glyph = if self.running {
+            if styles.plain {
+                "* "
+            } else {
+                spinner(self.spinner)
+            }
+        } else {
+            ""
+        };
+        let main_text = if main_glyph.is_empty() {
+            " Main ".to_string()
+        } else if styles.plain {
+            format!(" {main_glyph}Main ")
+        } else {
+            format!(" {main_glyph} Main ")
+        };
+        let main_w = display_width(&main_text);
+        if used + main_w <= width {
+            let start = layout.tabs.x + used as u16;
+            let end = start + main_w as u16;
+            let style = if main_active {
+                styles.selected()
+            } else {
+                styles.muted()
+            };
+            spans.push(Span::styled(main_text, style));
+            self.tab_hits.push(TabHit {
+                row,
+                start,
+                end,
+                action: TabAction::Main,
+            });
+            used += main_w;
+        }
+
+        // 2. Open sub-agent window tabs.
+        let close_glyph = if styles.plain { "x" } else { "×" };
+        for id in self.open_agent_tabs.clone() {
+            let Some(agent) = self.agents.iter().find(|agent| agent.id == id) else {
+                continue;
+            };
+            let is_active = self.active_agent_tab.as_deref() == Some(id.as_str());
+            let sep = " ";
+            if used + 1 >= width {
+                break;
+            }
+            spans.push(Span::raw(sep));
+            used += 1;
+
+            let (icon, icon_style) = if agent.is_active() {
+                (
+                    if styles.plain {
+                        "*"
+                    } else {
+                        spinner(self.spinner)
+                    },
+                    styles.amber(),
+                )
+            } else if agent.status == "done" {
+                (if styles.plain { "+" } else { "✓" }, styles.sage())
+            } else if agent.status == "failed" || agent.status == "cancelled" {
+                (if styles.plain { "!" } else { "✗" }, styles.error())
+            } else {
+                (if styles.plain { "o" } else { "○" }, styles.dim())
+            };
+
+            let remaining = width.saturating_sub(used);
+            if remaining < 8 {
+                break;
+            }
+            let max_label = remaining.saturating_sub(6).min(20);
+            let label = truncate(&self.agent_tab_label(agent), max_label);
+            let body_text = format!(" {icon} {label} ");
+            let close_text = format!("{close_glyph} ");
+            let body_w = display_width(&body_text);
+            let close_w = display_width(&close_text);
+            if used + body_w + close_w > width {
+                break;
+            }
+
+            let body_start = layout.tabs.x + used as u16;
+            let body_end = body_start + body_w as u16;
+            let close_start = body_end;
+            let close_end = close_start + close_w as u16;
+
+            let tab_style = if is_active {
+                styles.selected()
+            } else {
+                styles.dim()
+            };
+            let tab_icon_style = if is_active { tab_style } else { icon_style };
+            spans.push(Span::styled(" ".to_string(), tab_style));
+            spans.push(Span::styled(icon.to_string(), tab_icon_style));
+            spans.push(Span::styled(format!(" {label} "), tab_style));
+            spans.push(Span::styled(
+                close_text,
+                if is_active { tab_style } else { styles.dim() },
+            ));
+
+            self.tab_hits.push(TabHit {
+                row,
+                start: body_start,
+                end: body_end,
+                action: TabAction::Agent(id.clone()),
+            });
+            self.tab_hits.push(TabHit {
+                row,
+                start: close_start,
+                end: close_end,
+                action: TabAction::CloseAgent(id),
+            });
+            used += body_w + close_w;
+        }
+
+        let mut lines = vec![Line::from(spans)];
+        if layout.tabs.height >= 2 {
+            let rule_ch = if styles.plain { "-" } else { "─" };
+            lines.push(Line::from(Span::styled(
+                rule_ch.repeat(width),
+                styles.border(),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines), layout.tabs);
     }
 
     fn draw_notice(&mut self, frame: &mut Frame<'_>, layout: Layout) {
@@ -4626,6 +5157,10 @@ impl App {
         if Layout::is_empty(layout.transcript) {
             return;
         }
+        if let Some(active_id) = self.active_agent_tab.clone() {
+            self.draw_subagent_window(frame, layout.transcript, &active_id);
+            return;
+        }
         let width = layout.transcript.width as usize;
         let lines = self.transcript_lines(width);
         let height = layout.transcript.height as usize;
@@ -4638,6 +5173,422 @@ impl App {
         self.transcript_scroll = start;
         let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
         frame.render_widget(Paragraph::new(visible), layout.transcript);
+    }
+
+    fn draw_subagent_window(&mut self, frame: &mut Frame<'_>, area: Rect, id: &str) {
+        if Layout::is_empty(area) {
+            return;
+        }
+        let width = area.width as usize;
+        let styles = &self.styles;
+        let agent = self.agents.iter().find(|agent| agent.id == id).cloned();
+
+        // Top 1-row action and metadata header.
+        let header_row = area.y;
+        let mut header_spans: Vec<Span<'static>> = Vec::new();
+        let mut used = 0usize;
+
+        let back_label = if styles.plain { "< Main" } else { "← Main" };
+        let back_w = display_width(back_label);
+        if used + back_w <= width {
+            let start = area.x + used as u16;
+            header_spans.push(Span::styled(back_label.to_string(), styles.accent()));
+            self.tab_hits.push(TabHit {
+                row: header_row,
+                start,
+                end: start + back_w as u16,
+                action: TabAction::Main,
+            });
+            used += back_w;
+        }
+
+        if let Some(agent) = &agent {
+            let mut meta_parts: Vec<String> = Vec::new();
+            let agent_type = if agent.agent_type.is_empty() {
+                "agent"
+            } else {
+                agent.agent_type.as_str()
+            };
+            meta_parts.push(agent_type.to_string());
+            if !agent.status.is_empty() {
+                meta_parts.push(agent.status.clone());
+            }
+            if agent.step > 0 {
+                meta_parts.push(format!("step {}", agent.step));
+            }
+            if agent.elapsed_secs > 0 {
+                meta_parts.push(compact_duration_secs(agent.elapsed_secs));
+            }
+            if agent.total_tokens > 0 {
+                meta_parts.push(format!("{} tok", compact_tokens(agent.total_tokens)));
+            }
+            if agent.cost_micro_usd > 0 {
+                let usd = agent.cost_micro_usd as f64 / 1_000_000.0;
+                meta_parts.push(format!("${usd:.4}"));
+            }
+
+            let thought_label = if self.subagent_show_reasoning {
+                if styles.plain {
+                    "[v thought]"
+                } else {
+                    "[▾ thought]"
+                }
+            } else if styles.plain {
+                "[> thought]"
+            } else {
+                "[▸ thought]"
+            };
+            let cancel_label = if agent.is_active() { "[cancel]" } else { "" };
+            let controls_w = display_width(thought_label)
+                + if cancel_label.is_empty() {
+                    0
+                } else {
+                    1 + display_width(cancel_label)
+                }
+                + 2;
+
+            let meta_budget = width.saturating_sub(used + controls_w);
+            if meta_budget > 4 {
+                let meta = truncate(&format!(" · {}", meta_parts.join(" · ")), meta_budget);
+                used += display_width(&meta);
+                header_spans.push(Span::styled(meta, styles.muted()));
+            }
+
+            let pad = width.saturating_sub(used + controls_w.saturating_sub(2));
+            if pad > 0 {
+                header_spans.push(Span::raw(" ".repeat(pad)));
+                used += pad;
+            }
+
+            let thought_w = display_width(thought_label);
+            if used + thought_w <= width {
+                let start = area.x + used as u16;
+                header_spans.push(Span::styled(
+                    thought_label.to_string(),
+                    if self.subagent_show_reasoning {
+                        styles.teal()
+                    } else {
+                        styles.dim()
+                    },
+                ));
+                self.tab_hits.push(TabHit {
+                    row: header_row,
+                    start,
+                    end: start + thought_w as u16,
+                    action: TabAction::ToggleReasoning,
+                });
+                used += thought_w;
+            }
+
+            if !cancel_label.is_empty() {
+                let cancel_w = display_width(cancel_label);
+                if used + 1 + cancel_w <= width {
+                    header_spans.push(Span::raw(" "));
+                    used += 1;
+                    let start = area.x + used as u16;
+                    header_spans.push(Span::styled(cancel_label.to_string(), styles.error()));
+                    self.tab_hits.push(TabHit {
+                        row: header_row,
+                        start,
+                        end: start + cancel_w as u16,
+                        action: TabAction::CancelAgent(agent.id.clone()),
+                    });
+                }
+            }
+        }
+
+        let header_rect = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(Line::from(header_spans)), header_rect);
+
+        if area.height <= 1 {
+            return;
+        }
+        let body_rect = Rect {
+            x: area.x,
+            y: area.y + 1,
+            width: area.width,
+            height: area.height - 1,
+        };
+        let lines = self.subagent_view_lines(id, width);
+        let height = body_rect.height as usize;
+        let max_scroll = lines.len().saturating_sub(height);
+        let start = if self.subagent_follow_tail {
+            max_scroll
+        } else {
+            self.subagent_scroll.min(max_scroll)
+        };
+        self.subagent_scroll = start;
+        let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
+        frame.render_widget(Paragraph::new(visible), body_rect);
+    }
+
+    /// Renders the dedicated sub-agent transcript window body at `width` cells.
+    pub fn subagent_view_lines(&self, id: &str, width: usize) -> Vec<Line<'static>> {
+        let width = width.max(20);
+        let styles = &self.styles;
+        let Some(agent) = self.agents.iter().find(|agent| agent.id == id) else {
+            return vec![Line::from(Span::styled(
+                "Sub-agent not found. Press Esc to return to Main.",
+                styles.muted(),
+            ))];
+        };
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let rule_ch = if styles.plain { "-" } else { "─" };
+        lines.push(Line::from(Span::styled(
+            rule_ch.repeat(width),
+            styles.border(),
+        )));
+
+        // Task header.
+        if !agent.description.trim().is_empty() {
+            let marker = if styles.plain { "> " } else { "❯ " };
+            let rail = if styles.plain { "| " } else { "┃ " };
+            for (idx, part) in
+                crate::util::wrap_plain(agent.description.trim(), width.saturating_sub(4))
+                    .iter()
+                    .enumerate()
+            {
+                let mut spans = Vec::new();
+                if idx == 0 {
+                    spans.push(Span::styled(marker.to_string(), styles.prompt()));
+                } else {
+                    spans.push(Span::styled("  ".to_string(), styles.dim()));
+                }
+                spans.push(Span::styled(rail.to_string(), styles.muted()));
+                spans.push(Span::styled(part.clone(), styles.text()));
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::default());
+        }
+
+        // Persisted child session transcript when available.
+        let persisted = self.subagent_messages.get(id);
+        let mut rendered_messages = false;
+        if let Some(messages) = persisted
+            && !messages.is_empty()
+        {
+            rendered_messages = true;
+            for (idx, msg) in messages.iter().enumerate() {
+                if idx == 0 && msg.role == "user" {
+                    // Only print the full user prompt if it carries more detail
+                    // than the short task description already shown above.
+                    if msg.content.trim() == agent.description.trim() {
+                        continue;
+                    }
+                    let rail = if styles.plain { "| " } else { "│ " };
+                    for part in crate::util::wrap_plain(msg.content.trim(), width.saturating_sub(4))
+                    {
+                        lines.push(Line::from(vec![
+                            Span::styled("  ".to_string(), styles.dim()),
+                            Span::styled(rail.to_string(), styles.border()),
+                            Span::styled(part, styles.muted()),
+                        ]));
+                    }
+                    lines.push(Line::default());
+                    continue;
+                }
+                match msg.role.as_str() {
+                    "assistant" => {
+                        if !msg.reasoning.trim().is_empty() {
+                            if self.subagent_show_reasoning {
+                                let label = if styles.plain {
+                                    "  v Thought"
+                                } else {
+                                    "  ▾ Thought"
+                                };
+                                lines.push(Line::from(Span::styled(
+                                    label.to_string(),
+                                    styles.reasoning(),
+                                )));
+                                let body = markdown::render(
+                                    msg.reasoning.trim(),
+                                    styles,
+                                    MarkdownOptions::new(width.saturating_sub(4)),
+                                );
+                                for line in body {
+                                    let mut spans = vec![Span::styled(
+                                        if styles.plain { "  | " } else { "  │ " }.to_string(),
+                                        styles.border(),
+                                    )];
+                                    for span in line.spans {
+                                        spans.push(Span::styled(
+                                            span.content.into_owned(),
+                                            styles.reasoning(),
+                                        ));
+                                    }
+                                    lines.push(Line::from(spans));
+                                }
+                            } else {
+                                let count = msg.reasoning.chars().count();
+                                let glyph = if styles.plain { ">" } else { "▸" };
+                                lines.push(Line::from(Span::styled(
+                                    format!("  {glyph} Thought · {count} chars (Ctrl+T to expand)"),
+                                    styles.reasoning(),
+                                )));
+                            }
+                        }
+                        for (tool_name, tool_args) in &msg.tool_calls {
+                            let check = if styles.plain { "+" } else { "✓" };
+                            let mut spans = vec![
+                                Span::styled("  ".to_string(), styles.dim()),
+                                Span::styled(check.to_string(), styles.sage()),
+                                Span::styled(format!(" {tool_name}"), styles.status_value()),
+                            ];
+                            let summary = tool_summary(tool_args);
+                            if !summary.is_empty() {
+                                spans.push(Span::styled(format!("  {summary}"), styles.dim()));
+                            }
+                            lines.push(Line::from(spans));
+                        }
+                        if !msg.content.trim().is_empty() {
+                            lines.extend(markdown::render(
+                                msg.content.trim(),
+                                styles,
+                                MarkdownOptions::new(width),
+                            ));
+                            lines.push(Line::default());
+                        }
+                    }
+                    "tool" => {
+                        let snippet = msg.content.trim();
+                        if !snippet.is_empty() {
+                            let max_lines = if self.tools == ToolsMode::Expanded {
+                                16
+                            } else {
+                                3
+                            };
+                            let raw_lines: Vec<&str> = snippet.lines().collect();
+                            for part in raw_lines.iter().take(max_lines) {
+                                lines.push(Line::from(vec![
+                                    Span::styled(
+                                        if styles.plain { "  | " } else { "  │ " }.to_string(),
+                                        styles.border(),
+                                    ),
+                                    Span::styled(
+                                        truncate(part, width.saturating_sub(4)),
+                                        styles.dim(),
+                                    ),
+                                ]));
+                            }
+                            if raw_lines.len() > max_lines {
+                                lines.push(Line::from(Span::styled(
+                                    format!(
+                                        "  {} … {} more lines",
+                                        if styles.plain { "|" } else { "│" },
+                                        raw_lines.len() - max_lines
+                                    ),
+                                    styles.dim(),
+                                )));
+                            }
+                        }
+                    }
+                    _ => {
+                        if !msg.content.trim().is_empty() {
+                            for part in
+                                crate::util::wrap_plain(msg.content.trim(), width.saturating_sub(2))
+                            {
+                                lines.push(Line::from(Span::styled(part, styles.text())));
+                            }
+                            lines.push(Line::default());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live event stream fallback (also fills in live steps/deltas before
+        // child session persistence catches up).
+        if !rendered_messages {
+            if !agent.steps.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Activity",
+                    styles.section_header(),
+                )));
+                for step in &agent.steps {
+                    let bullet = if styles.plain { "- " } else { "· " };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {bullet}"), styles.dim()),
+                        Span::styled(
+                            truncate(&collapse_whitespace(step), width.saturating_sub(4)),
+                            styles.muted(),
+                        ),
+                    ]));
+                }
+                lines.push(Line::default());
+            }
+            for entry in &agent.transcript {
+                if entry.reasoning && !self.subagent_show_reasoning {
+                    let count = entry.text.chars().count();
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {} Thought · {count} chars (Ctrl+T to expand)",
+                            if styles.plain { ">" } else { "▸" }
+                        ),
+                        styles.reasoning(),
+                    )));
+                    continue;
+                }
+                if entry.reasoning {
+                    for part in crate::util::wrap_plain(&entry.text, width.saturating_sub(4)) {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                if styles.plain { "  | " } else { "  │ " }.to_string(),
+                                styles.border(),
+                            ),
+                            Span::styled(part, styles.reasoning()),
+                        ]));
+                    }
+                } else {
+                    lines.extend(markdown::render(
+                        &entry.text,
+                        styles,
+                        MarkdownOptions::new(width),
+                    ));
+                }
+            }
+        }
+
+        // Live status indicator while running.
+        if agent.is_active() {
+            let spin = if styles.plain {
+                "*"
+            } else {
+                spinner(self.spinner)
+            };
+            let activity = if !agent.current_tool.is_empty() {
+                format!("Running {}…", agent.current_tool)
+            } else if agent.status == "queued" {
+                "Queued for execution…".to_string()
+            } else {
+                "Working…".to_string()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{spin} "), styles.amber()),
+                Span::styled(activity, styles.muted()),
+            ]));
+        } else if !agent.summary.trim().is_empty() && !rendered_messages {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("Result", styles.section_header())));
+            lines.extend(markdown::render(
+                agent.summary.trim(),
+                styles,
+                MarkdownOptions::new(width),
+            ));
+        }
+
+        if lines.len() <= 2 {
+            lines.push(Line::from(Span::styled(
+                "Waiting for sub-agent output…",
+                styles.muted(),
+            )));
+        }
+        lines
     }
 
     fn draw_queue(&mut self, frame: &mut Frame<'_>, layout: Layout) {
@@ -4678,11 +5629,17 @@ impl App {
         if Layout::is_empty(layout.editor) {
             return;
         }
-        let running_placeholder = if self.running {
+        let placeholder = if self.running {
             Some(if self.styles.plain {
                 "Steer with Enter... (Ctrl+Enter queues · Ctrl+C stops)"
             } else {
                 "Steer with Enter… (Ctrl+Enter queues · Ctrl+C stops)"
+            })
+        } else if self.active_agent_tab.is_some() {
+            Some(if self.styles.plain {
+                "Viewing sub-agent | Esc returns to Main | Enter sends to Main"
+            } else {
+                "Viewing sub-agent · Esc returns to Main · Enter sends to Main"
             })
         } else {
             None
@@ -4690,7 +5647,7 @@ impl App {
         let lines = self.editor.render_with_placeholder(
             layout.editor_inner.width as usize,
             &self.styles,
-            running_placeholder,
+            placeholder,
         );
         let border_style = if self.config.permission_mode == "yolo" {
             self.styles.coral()
@@ -4784,7 +5741,12 @@ impl App {
                 Some(StatusAction::Queue),
             ));
         }
-        if !self.follow_tail {
+        let scrolled_up = if self.active_agent_tab.is_some() {
+            !self.subagent_follow_tail
+        } else {
+            !self.follow_tail
+        };
+        if scrolled_up {
             let label = "↓ scrolled up".to_string();
             segments.push((
                 vec![Span::styled(label.clone(), styles.warn())],
@@ -4833,18 +5795,27 @@ impl App {
         self.sidebar.using_tools = self.sidebar.using_tools && self.running;
         self.sidebar.agents = self.agents.clone();
         self.sidebar.agent_focus = self.agent_focus;
+        self.sidebar.active_agent_id = self.active_agent_tab.clone();
         self.sidebar.active_secs = self
             .turn_started
             .map(|started| started.elapsed().as_secs())
             .unwrap_or(0);
-        let lines = sidebar::render(
+        let (lines, targets) = sidebar::render_with_targets(
             &self.sidebar,
             rect.width as usize,
             rect.height as usize,
             styles,
             self.spinner,
         );
-        self.sidebar_hits = sidebar_hit_test(&self.sidebar, &lines, rect);
+        self.sidebar_hits = targets
+            .into_iter()
+            .map(|(row, target)| SidebarHit {
+                row,
+                target,
+                start: rect.x,
+                end: rect.x + rect.width,
+            })
+            .collect();
         frame.render_widget(Paragraph::new(lines), rect);
     }
 
@@ -5010,61 +5981,6 @@ pub fn git_summary(status: tern_integrations::git::GitStatus) -> GitSummary {
             .collect(),
         repo: status.repo_slug,
     }
-}
-
-fn sidebar_hit_test(state: &SidebarState, lines: &[Line<'_>], rect: Rect) -> Vec<SidebarHit> {
-    let mut hits = Vec::new();
-    for (row, line) in lines.iter().enumerate() {
-        let text: String = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        if text.contains("Diff · Commit") {
-            hits.push(SidebarHit {
-                row,
-                target: SidebarTarget::GitOpen,
-                start: rect.x,
-                end: rect.x + rect.width,
-            });
-            continue;
-        }
-        // GitHub and Cloudflare rows open the git panel too.
-        if text.trim_start().starts_with("GH ") || text.trim_start().starts_with("CF ") {
-            hits.push(SidebarHit {
-                row,
-                target: SidebarTarget::GitOpen,
-                start: rect.x,
-                end: rect.x + rect.width,
-            });
-            continue;
-        }
-        if let Some(git) = &state.git {
-            for file in &git.files {
-                let stem: String = file.path.chars().take(12).collect();
-                if !stem.is_empty() && text.contains(&stem) {
-                    hits.push(SidebarHit {
-                        row,
-                        target: SidebarTarget::Git(file.path.clone()),
-                        start: rect.x,
-                        end: rect.x + rect.width,
-                    });
-                }
-            }
-        }
-        for agent in &state.agents {
-            let stem: String = agent.description.chars().take(12).collect();
-            if !stem.is_empty() && text.contains(&stem) {
-                hits.push(SidebarHit {
-                    row,
-                    target: SidebarTarget::Agent(agent.id.clone()),
-                    start: rect.x,
-                    end: rect.x + rect.width,
-                });
-            }
-        }
-    }
-    hits
 }
 
 const EMBEDDED_CHANGELOG: &str =
@@ -5696,11 +6612,14 @@ mod tests {
         let text = screen(&mut app, 110, 30);
         assert!(text.contains("scan the repo"));
         app.handle_key(key(KeyCode::Enter));
-        assert!(matches!(app.modal, Some(Modal::Peek(_))));
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_agent_tab.as_deref(), Some("a1"));
         let text = screen(&mut app, 110, 30);
         assert!(text.contains("read src/a.rs"));
-        assert!(text.contains("Agent · a1"));
+        assert!(text.contains("← Main"));
         app.handle_key(key(KeyCode::Esc));
+        assert!(app.active_agent_tab.is_none());
+        app.handle_key(ctrl('o'));
         assert!(matches!(app.modal, Some(Modal::Agents(_))));
         app.handle_key(key(KeyCode::Char('c')));
         assert_eq!(app.agents[0].status, "cancelled");
@@ -6376,7 +7295,9 @@ mod tests {
             sidebar.x + 2,
             sidebar.y + agent_hit.row as u16,
         ));
-        assert!(matches!(app.modal, Some(Modal::Peek(_))));
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_agent_tab.as_deref(), Some("a1"));
+        assert_eq!(app.open_agent_tabs, vec!["a1".to_string()]);
     }
 
     #[test]
@@ -6721,8 +7642,136 @@ mod tests {
         assert!(text.contains("SUB-AGENTS (1 running · 1 total)"));
         app.handle_key(ctrl('o'));
         app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_agent_tab.as_deref(), Some("a1"));
         let text = screen(&mut app, 140, 40);
+        assert!(text.contains("Main"));
+        assert!(text.contains("← Main"));
         assert!(text.contains("read src/a.rs"));
+    }
+
+    #[test]
+    fn subagent_window_tabs_switch_close_render_messages_and_cancel() {
+        let mut app = App::new(TuiOptions::default());
+        app.user_entry("original main chat");
+        let cancelled: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel_sink = cancelled.clone();
+        app.set_subagent_canceller(Arc::new(move |id: Option<&str>| {
+            cancel_sink.lock().unwrap().push(id.map(str::to_string));
+        }));
+
+        let mut a1 = agent_row("a1", "running");
+        a1.description = "explore auth".into();
+        a1.total_tokens = 2500;
+        a1.cost_micro_usd = 1500;
+        let mut a2 = agent_row("a2", "done");
+        a2.agent_type = "review".into();
+        a2.description = "audit diff".into();
+        app.agents = vec![a1, a2];
+
+        // Open a1 from the sidebar click without opening a blocking modal.
+        screen(&mut app, 140, 40);
+        let sidebar = app.layout.sidebar.unwrap();
+        let hit_a1 = app
+            .sidebar_hits
+            .iter()
+            .find(|hit| hit.target == SidebarTarget::Agent("a1".into()))
+            .cloned()
+            .expect("a1 sidebar hit");
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            sidebar.x + 2,
+            sidebar.y + hit_a1.row as u16,
+        ));
+        assert_eq!(app.active_agent_tab.as_deref(), Some("a1"));
+        assert!(app.modal.is_none());
+
+        // Deliver persisted child messages and verify thought toggle & tool cards.
+        app.handle_msg(AppMsg::SubagentTranscript {
+            id: "a1".into(),
+            messages: vec![
+                SubagentMessage {
+                    role: "assistant".into(),
+                    content: "Checked **auth.rs**.".into(),
+                    reasoning: "hidden subagent reasoning".into(),
+                    tool_calls: vec![("read".into(), r#"{"path":"src/auth.rs"}"#.into())],
+                },
+                SubagentMessage {
+                    role: "tool".into(),
+                    content: "fn verify_token() {}".into(),
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                },
+            ],
+        });
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("explore auth"));
+        assert!(text.contains("src/auth.rs"));
+        assert!(text.contains("Checked auth.rs."));
+        assert!(text.contains("2.5k tok"));
+        assert!(!text.contains("hidden subagent reasoning"));
+
+        // Ctrl+T expands reasoning inside the sub-agent window.
+        app.handle_key(ctrl('t'));
+        assert!(app.subagent_show_reasoning);
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("hidden subagent reasoning"));
+
+        // Clicking a second sub-agent in the sidebar switches straight to it.
+        let hit_a2 = app
+            .sidebar_hits
+            .iter()
+            .find(|hit| hit.target == SidebarTarget::Agent("a2".into()))
+            .cloned()
+            .expect("a2 sidebar hit");
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            sidebar.x + 2,
+            sidebar.y + hit_a2.row as u16,
+        ));
+        assert_eq!(app.active_agent_tab.as_deref(), Some("a2"));
+        assert_eq!(
+            app.open_agent_tabs,
+            vec!["a1".to_string(), "a2".to_string()]
+        );
+
+        // Alt+2 jumps back to a1; clicking [cancel] invokes the real canceller.
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert_eq!(app.active_agent_tab.as_deref(), Some("a1"));
+        let _ = screen(&mut app, 140, 40);
+        let cancel_hit = app
+            .tab_hits
+            .iter()
+            .find(|hit| hit.action == TabAction::CancelAgent("a1".into()))
+            .cloned()
+            .expect("cancel hit");
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            cancel_hit.start,
+            cancel_hit.row,
+        ));
+        assert_eq!(cancelled.lock().unwrap().as_slice(), &[Some("a1".into())]);
+        assert_eq!(app.agents[0].status, "cancelled");
+
+        // Pressing Esc returns cleanly to the original Main chat.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.active_agent_tab.is_none());
+        let text = screen(&mut app, 140, 40);
+        assert!(text.contains("original main chat"));
+
+        // Clicking the close glyph on a2 closes its tab.
+        let close_hit = app
+            .tab_hits
+            .iter()
+            .find(|hit| hit.action == TabAction::CloseAgent("a2".into()))
+            .cloned()
+            .expect("close hit");
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close_hit.start,
+            close_hit.row,
+        ));
+        assert_eq!(app.open_agent_tabs, vec!["a1".to_string()]);
     }
 
     #[test]

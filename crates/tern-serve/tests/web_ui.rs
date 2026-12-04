@@ -295,7 +295,41 @@ fn ui_html_has_smooth_streaming_and_copy_affordances() {
         "Low balance",
         "id=\"wIndex\"",
         "st.repo_summary",
+        "handleSubagentEvent",
+        "saBackBtn",
+        "saPopoutBtn",
+        "maybeOpenDeepLinkedAgent",
     ] {
         assert!(UI_HTML.contains(needle), "missing UI affordance {needle}");
     }
+}
+
+#[tokio::test]
+async fn subagent_event_handler_broadcasts_sse_updates() {
+    let dir = TempDir::new().unwrap();
+    let server = new_plain_server(dir.path());
+    let app = server.router();
+
+    let response = request(&app, Method::GET, "/api/events", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reader = common::SseReader::spawn(response);
+
+    let sink = server.subagent_event_handler();
+    sink(tern_subagent::Event {
+        event_type: tern_subagent::EVENT_SUBAGENT_STEP.to_string(),
+        agent_id: "sub_42".to_string(),
+        agent_type: "explore".to_string(),
+        description: "inspect auth flow".to_string(),
+        status: tern_subagent::STATUS_RUNNING.to_string(),
+        step: 3,
+        current_tool: "grep".to_string(),
+        ..tern_subagent::Event::default()
+    });
+
+    let event = reader.wait_for("subagent_event").await;
+    let payload: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+    assert_eq!(payload["agent_id"], json!("sub_42"));
+    assert_eq!(payload["agent_type"], json!("explore"));
+    assert_eq!(payload["current_tool"], json!("grep"));
+    assert_eq!(payload["step"], json!(3));
 }

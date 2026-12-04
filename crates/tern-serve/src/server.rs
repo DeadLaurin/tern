@@ -878,6 +878,30 @@ impl Server {
         })
     }
 
+    /// Returns a sub-agent event sink that pushes live sub-agent updates over SSE.
+    pub fn subagent_event_handler(&self) -> tern_subagent::EventSink {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move |event: tern_subagent::Event| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let payload = json!({
+                "type": event.event_type,
+                "agent_id": event.agent_id,
+                "agent_type": event.agent_type,
+                "description": event.description,
+                "status": event.status,
+                "step": event.step,
+                "current_tool": event.current_tool,
+                "summary": event.summary,
+                "detail": event.detail,
+                "usage": event.usage,
+                "cost_usd": event.cost_usd,
+            });
+            inner.broadcast("subagent_event", &payload);
+        })
+    }
+
     /// Returns the approval handler that resolves prompts through the browser.
     pub fn approval_handler(&self) -> ApprovalHandler {
         let weak = Arc::downgrade(&self.inner);
