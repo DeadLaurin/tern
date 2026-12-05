@@ -17,115 +17,101 @@
       <stop offset="0%" stop-color="#10b981"/>
       <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
-    <style>
-      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
-      .sub { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b9bb0; }
-      .badge { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0d131b; }
-      .card-title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #cbd5e1; }
-      .kpi-val { font: 700 26px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #5eead4; }
-      .kpi-delta { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #34d399; }
-      .kpi-lbl { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #94a3b8; }
-      .bar-lbl { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94a3b8; }
-      .bar-val { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #e2e8f0; }
-      .bar-val-dim { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94a3b8; }
-      .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #64748b; }
-    </style>
   </defs>
 
   <!-- Outer card -->
   <rect x="0.5" y="0.5" width="919" height="469" rx="14" fill="url(#bgGrad)" stroke="#1f2d3d" stroke-width="1"/>
 
   <!-- Header -->
-  <text x="28" y="38" class="title">tern v1.0.0 — Pure Rust Performance &amp; Quality</text>
-  <text x="28" y="57" class="sub">Apple Silicon (darwin/arm64) stripped release builds · median latencies across repeated runs · 18 Rust crates</text>
+  <text x="28" y="38" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#e6edf3">tern v1.0.0 — Pure Rust Performance &amp; Quality</text>
+  <text x="28" y="57" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#8b9bb0">Apple Silicon (darwin/arm64) stripped release builds · median latencies across repeated runs · 18 Rust crates</text>
   <rect x="782" y="20" width="110" height="24" rx="12" fill="url(#accentBar)"/>
-  <text x="837" y="36" text-anchor="middle" class="badge">RELEASE v1.0.0</text>
+  <text x="837" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#0d131b">RELEASE v1.0.0</text>
 
   <!-- KPI Strip (4 cards) -->
   <g transform="translate(28, 76)">
     <rect width="206" height="84" rx="10" fill="#131d29" stroke="#1e2d3f"/>
-    <text x="14" y="23" class="kpi-lbl">CLI STARTUP (--help)</text>
-    <text x="14" y="54" class="kpi-val">3.66 ms</text>
-    <text x="14" y="72" class="kpi-delta">-38% vs Go · 6.2× tighter p95</text>
+    <text x="14" y="23" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#94a3b8">CLI STARTUP (--help)</text>
+    <text x="14" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700" fill="#5eead4">3.66 ms</text>
+    <text x="14" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#34d399">-38% vs Go · 6.2× p95</text>
   </g>
   <g transform="translate(248, 76)">
     <rect width="206" height="84" rx="10" fill="#131d29" stroke="#1e2d3f"/>
-    <text x="14" y="23" class="kpi-lbl">RELEASE BINARY SIZE</text>
-    <text x="14" y="54" class="kpi-val">12.2 MiB</text>
-    <text x="14" y="72" class="kpi-delta">-32.2% vs v0.9.4 (-5.8 MiB)</text>
+    <text x="14" y="23" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#94a3b8">RELEASE BINARY SIZE</text>
+    <text x="14" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700" fill="#5eead4">12.2 MiB</text>
+    <text x="14" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#34d399">-32.2% vs v0.9.4</text>
   </g>
   <g transform="translate(468, 76)">
     <rect width="206" height="84" rx="10" fill="#131d29" stroke="#1e2d3f"/>
-    <text x="14" y="23" class="kpi-lbl">PEAK MEMORY (RSS)</text>
-    <text x="14" y="54" class="kpi-val">8.4 MiB</text>
-    <text x="14" y="72" class="kpi-delta">-37% vs Go · zero GC pauses</text>
+    <text x="14" y="23" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#94a3b8">PEAK MEMORY (RSS)</text>
+    <text x="14" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700" fill="#5eead4">8.4 MiB</text>
+    <text x="14" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#34d399">-37% vs Go · zero GC</text>
   </g>
   <g transform="translate(688, 76)">
     <rect width="204" height="84" rx="10" fill="#131d29" stroke="#1e2d3f"/>
-    <text x="14" y="23" class="kpi-lbl">AUTOMATED TESTS</text>
-    <text x="14" y="54" class="kpi-val">1,303</text>
-    <text x="14" y="72" class="kpi-delta">+140% vs Go · 0 clippy warns</text>
+    <text x="14" y="23" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#94a3b8">AUTOMATED TESTS</text>
+    <text x="14" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700" fill="#5eead4">1,303</text>
+    <text x="14" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#34d399">+140% vs Go · 0 warns</text>
   </g>
 
   <!-- Left Panel: Speed & Latency Comparisons (lower is better) -->
   <g transform="translate(28, 178)">
     <rect width="426" height="248" rx="10" fill="#131d29" stroke="#1e2d3f"/>
-    <text x="16" y="26" class="card-title">Startup, Indexing &amp; Tail Latency (lower is faster)</text>
+    <text x="16" y="26" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Startup, Indexing &amp; Tail Latency (lower is faster)</text>
 
-    <!-- Metric 1: --version median -->
-    <text x="16" y="54" class="bar-lbl">CLI startup median (--version)</text>
-    <rect x="16" y="62" width="265" height="12" rx="4" fill="#233244"/>
-    <rect x="16" y="62" width="265" height="12" rx="4" fill="#475569"/>
-    <text x="290" y="72" class="bar-val-dim">6.02 ms (Go v0.8.1)</text>
-    <rect x="16" y="78" width="163" height="12" rx="4" fill="url(#accentBar)"/>
-    <text x="188" y="88" class="bar-val">3.71 ms (Rust v1.0)</text>
+    <!-- Metric 1: version median -->
+    <text x="16" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">CLI startup median (--version)</text>
+    <rect x="16" y="62" width="230" height="12" rx="4" fill="#475569"/>
+    <text x="254" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#94a3b8">6.02 ms (Go v0.8.1)</text>
+    <rect x="16" y="78" width="142" height="12" rx="4" fill="url(#accentBar)"/>
+    <text x="166" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#e2e8f0">3.71 ms (Rust v1.0)</text>
 
-    <!-- Metric 2: --version p95 -->
-    <text x="16" y="114" class="bar-lbl">Startup p95 tail latency</text>
-    <rect x="16" y="122" width="310" height="12" rx="4" fill="#475569"/>
-    <text x="334" y="132" class="bar-val-dim">24.8 ms (Go)</text>
-    <rect x="16" y="138" width="50" height="12" rx="4" fill="url(#accentBar)"/>
-    <text x="74" y="148" class="bar-val">3.99 ms (6.2× tighter)</text>
+    <!-- Metric 2: version p95 -->
+    <text x="16" y="114" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">Startup p95 tail latency</text>
+    <rect x="16" y="122" width="270" height="12" rx="4" fill="#475569"/>
+    <text x="294" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#94a3b8">24.8 ms (Go)</text>
+    <rect x="16" y="138" width="44" height="12" rx="4" fill="url(#accentBar)"/>
+    <text x="68" y="148" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#e2e8f0">3.99 ms (6.2× tighter)</text>
 
     <!-- Metric 3: Repo map index -->
-    <text x="16" y="174" class="bar-lbl">Workspace repo-map index (209 files, nested .gitignore)</text>
-    <rect x="16" y="182" width="210" height="12" rx="4" fill="#475569"/>
-    <text x="234" y="192" class="bar-val-dim">3.5 ms (v0.9.4)</text>
-    <rect x="16" y="198" width="60" height="12" rx="4" fill="url(#greenBar)"/>
-    <text x="84" y="208" class="bar-val">1.0 ms (~3.5× faster)</text>
+    <text x="16" y="174" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">Repo-map index (209 files, nested .gitignore)</text>
+    <rect x="16" y="182" width="200" height="12" rx="4" fill="#475569"/>
+    <text x="224" y="192" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#94a3b8">3.5 ms (v0.9.4)</text>
+    <rect x="16" y="198" width="57" height="12" rx="4" fill="url(#greenBar)"/>
+    <text x="81" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#e2e8f0">1.0 ms (~3.5× faster)</text>
 
-    <text x="16" y="234" class="foot">TUI streaming transcript: O(N) full re-render → O(1) cached entries</text>
+    <text x="16" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="400" fill="#64748b">TUI streaming: O(N) full re-render → O(1) cached entries</text>
   </g>
 
   <!-- Right Panel: Binary Size, Memory & Test Growth -->
   <g transform="translate(468, 178)">
     <rect width="424" height="248" rx="10" fill="#131d29" stroke="#1e2d3f"/>
-    <text x="16" y="26" class="card-title">Binary Footprint, Memory &amp; Test Coverage</text>
+    <text x="16" y="26" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Binary Footprint, Memory &amp; Test Coverage</text>
 
     <!-- Metric 4: Binary Size -->
-    <text x="16" y="54" class="bar-lbl">Stripped release binary (single static executable)</text>
-    <rect x="16" y="62" width="286" height="12" rx="4" fill="#475569"/>
-    <text x="310" y="72" class="bar-val-dim">17.99 MiB (v0.9.4)</text>
-    <rect x="16" y="78" width="194" height="12" rx="4" fill="url(#accentBar)"/>
-    <text x="218" y="88" class="bar-val">12.21 MiB (-32.2%)</text>
+    <text x="16" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">Stripped release binary (single static executable)</text>
+    <rect x="16" y="62" width="246" height="12" rx="4" fill="#475569"/>
+    <text x="270" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#94a3b8">17.99 MiB (v0.9.4)</text>
+    <rect x="16" y="78" width="167" height="12" rx="4" fill="url(#accentBar)"/>
+    <text x="191" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#e2e8f0">12.21 MiB (-32.2%)</text>
 
     <!-- Metric 5: Peak Memory -->
-    <text x="16" y="114" class="bar-lbl">Peak resident memory (RSS)</text>
-    <rect x="16" y="122" width="268" height="12" rx="4" fill="#475569"/>
-    <text x="292" y="132" class="bar-val-dim">13.9 MiB (Go v0.8.1)</text>
-    <rect x="16" y="138" width="162" height="12" rx="4" fill="url(#accentBar)"/>
-    <text x="186" y="148" class="bar-val">8.4 MiB (-37% RAM)</text>
+    <text x="16" y="114" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">Peak resident memory (RSS)</text>
+    <rect x="16" y="122" width="236" height="12" rx="4" fill="#475569"/>
+    <text x="260" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#94a3b8">13.9 MiB (Go v0.8.1)</text>
+    <rect x="16" y="138" width="143" height="12" rx="4" fill="url(#accentBar)"/>
+    <text x="167" y="148" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#e2e8f0">8.4 MiB (-37% RAM)</text>
 
     <!-- Metric 6: Automated Test Suite -->
-    <text x="16" y="174" class="bar-lbl">Automated test suite (unit + integration + doctests)</text>
-    <rect x="16" y="182" width="118" height="12" rx="4" fill="#475569"/>
-    <text x="142" y="192" class="bar-val-dim">543 (Go v0.8.1)</text>
-    <rect x="16" y="198" width="222" height="12" rx="4" fill="url(#amberBar)"/>
-    <text x="246" y="208" class="bar-val-dim">1,015 (Rust v0.9.0)</text>
-    <rect x="16" y="214" width="286" height="12" rx="4" fill="url(#greenBar)"/>
-    <text x="310" y="224" class="bar-val">1,303 (v1.0.0)</text>
+    <text x="16" y="174" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" fill="#94a3b8">Automated test suite (unit + integration + doctests)</text>
+    <rect x="16" y="182" width="106" height="12" rx="4" fill="#475569"/>
+    <text x="130" y="192" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#94a3b8">543 (Go v0.8.1)</text>
+    <rect x="16" y="198" width="198" height="12" rx="4" fill="url(#amberBar)"/>
+    <text x="222" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#94a3b8">1,015 (Rust v0.9.0)</text>
+    <rect x="16" y="214" width="254" height="12" rx="4" fill="url(#greenBar)"/>
+    <text x="278" y="224" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#e2e8f0">1,303 (v1.0.0)</text>
   </g>
 
   <!-- Footer -->
-  <text x="28" y="450" class="foot">Pure Rust 1.85+ (Edition 2024) · codegen-units=1 · LTO thin · panic=abort · cargo clippy --workspace --all-targets -- -D warnings: 0 warnings</text>
+  <text x="28" y="450" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="400" fill="#64748b">Pure Rust 1.85+ (Edition 2024) · codegen-units=1 · LTO thin · panic=abort · cargo clippy -- -D warnings: 0 warnings</text>
 </svg>
