@@ -224,13 +224,8 @@ pub enum Command {
     /// Manage Claude/Agent skills.
     #[command(visible_alias = "skills")]
     Skill(SkillArgs),
-    /// Manage plugins (formerly extensions).
-    #[command(
-        visible_alias = "plugins",
-        visible_alias = "ext",
-        alias = "extension",
-        alias = "extensions"
-    )]
+    /// Manage plugins.
+    #[command(visible_alias = "plugins")]
     Plugin(PluginArgs),
     /// Trust a workspace so its `.tern/` extensions may load.
     Trust(TrustArgs),
@@ -879,7 +874,7 @@ mod tests {
             Some(Command::Stats(StatsArgs { json: true }))
         ));
         assert!(matches!(
-            parse(&["ext", "list", "--json"]).command,
+            parse(&["plugins", "list", "--json"]).command,
             Some(Command::Plugin(PluginArgs {
                 command: Some(PluginCommand::List(PluginListArgs { json: true }))
             }))

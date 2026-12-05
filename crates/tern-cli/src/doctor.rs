@@ -360,7 +360,7 @@ pub fn render(report: &DoctorReport) -> String {
         }
     }
 
-    out.push_str("\nWorkspace & extensions\n");
+    out.push_str("\nWorkspace & plugins\n");
     if report.workspace.repo_error.is_empty() {
         let summary = if report.workspace.repo_summary.is_empty() {
             format!(
@@ -386,7 +386,7 @@ pub fn render(report: &DoctorReport) -> String {
     ));
     out.push_str(&format!(
         "  {:<18} {}\n",
-        "Extensions",
+        "Plugins",
         format_count(report.workspace.extensions)
     ));
     out.push_str(&format!(

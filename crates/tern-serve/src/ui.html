@@ -1656,7 +1656,6 @@
     { name: "cost",      desc: "Show session cost & cache" },
     { name: "effort",    desc: "Cycle or set reasoning effort" },
     { name: "export",    desc: "Export session transcript (/export [md|html])" },
-    { name: "ext",       desc: "Extensions & runtime (sandbox, LSP, MCP, skills)" },
     { name: "fork",      desc: "Fork current session into a new branch" },
     { name: "gh",        desc: "GitHub status, PRs, issues & releases" },
     { name: "git",       desc: "Git diff, stage, commit & push" },
@@ -1667,7 +1666,7 @@
     { name: "model",     desc: "Browse & switch models (/model free)" },
     { name: "name",      desc: "Rename current session" },
     { name: "plan",      desc: "Toggle read-only plan mode" },
-    { name: "plugins",   desc: "Browse loaded plugins" },
+    { name: "plugins",   desc: "Plugins & runtime (sandbox, LSP, MCP, skills)" },
     { name: "provider",  desc: "Choose or switch AI provider" },
     { name: "queue",     desc: "Inspect, run, or clear queued prompts" },
     { name: "rewind",    desc: "Rewind file edits to an earlier checkpoint" },
@@ -4146,8 +4145,8 @@
     });
   }
 
-  function openExtensionsModal() {
-    openModal("Extensions & Runtime", '<div class="sb-dim">Loading runtime state…</div>', "");
+  function openPluginsModal() {
+    openModal("Plugins & Runtime", '<div class="sb-dim">Loading plugins and runtime state…</div>', "");
     Promise.all([
       api("/api/plugins").catch(function () { return { plugins: [] }; }),
       api("/api/mcp").catch(function () { return { servers: [] }; }),
@@ -4194,11 +4193,11 @@
         return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">/' +
           escapeHTML(name) + '</span></span></div>';
       }).join("") + '</div>' : '<div class="sb-dim">No custom commands loaded.</div>';
-      openModal("Extensions & Runtime",
-        section("RUNTIME", runtime) + section("LSP SERVERS", lspHTML) +
-        section("MCP SERVERS", mcpHTML) + section("SKILLS", skillsHTML) +
-        section("PLUGINS", pluginsHTML) + section("CUSTOM COMMANDS", cmdsHTML),
-        "Esc to close");
+      openModal("Plugins & Runtime",
+        section("PLUGINS", pluginsHTML) + section("RUNTIME", runtime) +
+        section("LSP SERVERS", lspHTML) + section("MCP SERVERS", mcpHTML) +
+        section("SKILLS", skillsHTML) + section("CUSTOM COMMANDS", cmdsHTML),
+        "Manage plugins via: tern plugin list|new|install|remove · Esc to close");
     });
   }
 
@@ -4349,19 +4348,8 @@
         }).catch(function (err) { openModal("Skills", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', ""); });
         return true;
       case "plugins":
-        openModal("Plugins", '<div class="sb-dim">Loading plugins…</div>', "");
-        api("/api/plugins").then(function (r) {
-          var p = r.plugins || [];
-          if (!p.length) { openModal("Plugins", '<div class="sb-dim">No plugins installed. Create one with: tern plugin new &lt;name&gt;</div>', ""); return; }
-          var html = '<div class="modal-list">' + p.map(function (x) {
-            return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' + escapeHTML(x.name) + '</span>' +
-              '<span class="badge">' + (x.enabled ? "enabled" : "disabled") + '</span></span><span class="modal-row-meta">' + escapeHTML(x.description || "") + '</span></div>';
-          }).join("") + '</div>';
-          openModal("Plugins (" + p.length + ")", html, "Manage via: tern plugin list|new|install|remove");
-        }).catch(function (err) { openModal("Plugins", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', ""); });
-        return true;
-      case "ext":
-        openExtensionsModal();
+      case "plugin":
+        openPluginsModal();
         return true;
       case "sessions":
         openSessionsModal();

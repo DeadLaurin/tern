@@ -109,12 +109,6 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         takes_args: true,
     },
     CommandSpec {
-        name: "ext",
-        description: "Browse extensions, tools, hooks and MCP servers",
-        usage: "/ext",
-        takes_args: false,
-    },
-    CommandSpec {
         name: "fork",
         description: "Fork the current session",
         usage: "/fork [name]",
@@ -188,7 +182,7 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "plugins",
-        description: "List loaded plugins and extensions",
+        description: "Browse plugins, sandbox, LSP, MCP servers and skills",
         usage: "/plugins",
         takes_args: false,
     },
@@ -392,8 +386,8 @@ pub enum Command {
     Changelog,
     /// `/version`
     Version,
-    /// `/ext`
-    Ext,
+    /// `/plugins`
+    Plugins,
     /// `/mouse`
     Mouse,
     /// `/quit`
@@ -444,7 +438,7 @@ impl Command {
             Self::Balance => "balance",
             Self::Changelog => "changelog",
             Self::Version => "version",
-            Self::Ext => "ext",
+            Self::Plugins => "plugins",
             Self::Mouse => "mouse",
             Self::Quit => "quit",
         }
@@ -524,7 +518,7 @@ impl Command {
             "balance" => Self::Balance,
             "changelog" | "whatsnew" => Self::Changelog,
             "version" => Self::Version,
-            "ext" | "plugins" | "plugin" => Self::Ext,
+            "plugins" | "plugin" => Self::Plugins,
             "mouse" => Self::Mouse,
             "quit" | "exit" => Self::Quit,
             _ => return None,
@@ -714,8 +708,12 @@ mod tests {
         );
         assert_eq!(
             parse("/plugins", &[]).unwrap(),
-            Parsed::Builtin(Command::Ext)
+            Parsed::Builtin(Command::Plugins)
         );
+        assert!(matches!(
+            parse("/ext", &[]).unwrap(),
+            Parsed::Unknown { .. }
+        ));
         assert_eq!(
             parse("/gh prs", &[]).unwrap(),
             Parsed::Builtin(Command::GitHub("prs".into()))

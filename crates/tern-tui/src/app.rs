@@ -817,7 +817,7 @@ pub struct App {
     pub super_yolo: bool,
     /// Background shell job manager shared with the agent.
     pub job_manager: Option<Arc<JobManager>>,
-    /// Language server manager used by `/ext`.
+    /// Language server manager used by `/plugins`.
     pub lsp: Option<Arc<LspManager>>,
     /// Fraction of the configured cost budget already spent.
     pub budget_ratio: f64,
@@ -1199,7 +1199,7 @@ impl App {
         self.job_manager = Some(manager);
     }
 
-    /// Attaches the language server manager shown by `/ext`.
+    /// Attaches the language server manager shown by `/plugins`.
     pub fn set_lsp(&mut self, lsp: Arc<LspManager>) {
         self.lsp = Some(lsp);
     }
@@ -3679,7 +3679,7 @@ impl App {
             Command::Version => {
                 self.info(format!("tern {}", self.opts.version));
             }
-            Command::Ext => self.open_ext(),
+            Command::Plugins => self.open_plugins(),
             Command::Mouse => {
                 self.mouse_disabled = !self.mouse_disabled;
                 self.status = if self.mouse_disabled {
@@ -4514,8 +4514,8 @@ impl App {
         });
     }
 
-    /// `/ext`: extensions, runtime trust and live LSP status.
-    fn open_ext(&mut self) {
+    /// `/plugins`: plugins, runtime trust and live LSP status.
+    fn open_plugins(&mut self) {
         let backend = tern_tools::sandbox_backend();
         let mut lines = vec![
             "Runtime".to_string(),
@@ -4603,7 +4603,7 @@ impl App {
             }
         }
         self.modal = Some(Modal::Diff(TextModal::new(
-            "Extensions & Runtime",
+            "Plugins & Runtime",
             lines,
             "↑↓ scroll · esc close",
         )));
@@ -7772,10 +7772,10 @@ mod tests {
             app.status
         );
 
-        // `/plugins` is an alias for `/ext`.
+        // `/plugins` opens the unified plugins & runtime view.
         app.handle_slash("/plugins");
         assert!(matches!(app.modal, Some(Modal::Diff(_))));
-        assert!(screen(&mut app, 110, 40).contains("Extensions & Runtime"));
+        assert!(screen(&mut app, 110, 40).contains("Plugins & Runtime"));
     }
 
     #[test]
@@ -8888,11 +8888,11 @@ mod tests {
             description: "Ship it".into(),
             scope: "project".into(),
         }];
-        app.handle_slash("/ext");
+        app.handle_slash("/plugins");
         assert!(matches!(app.modal, Some(Modal::Diff(_))));
         let text = screen(&mut app, 110, 40);
         for expected in [
-            "Extensions & Runtime",
+            "Plugins & Runtime",
             "Sandbox backend",
             "LSP servers",
             "MCP servers (1)",
