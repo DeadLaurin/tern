@@ -12,11 +12,13 @@
 //! `0700` directory.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::{load_account_store, mask_api_key};
 use crate::config::{ENV_API_KEY, ENV_GENERIC_API_KEY};
 use crate::env::{Environment, ProcessEnvironment};
 use crate::fsutil::write_atomic;
@@ -29,12 +31,26 @@ pub const CREDENTIALS_FILE: &str = "credentials.toml";
 /// Provider name used by the legacy single-key functions.
 const DEFAULT_PROVIDER: &str = "deepseek";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Credentials {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     api_key: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     providers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let providers: BTreeMap<&str, String> = self
+            .providers
+            .iter()
+            .map(|(name, key)| (name.as_str(), mask_api_key(key)))
+            .collect();
+        f.debug_struct("Credentials")
+            .field("api_key", &mask_api_key(&self.api_key))
+            .field("providers", &providers)
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -106,9 +122,28 @@ pub fn load_api_key_for_provider_with(
         return Ok(key);
     }
     if name == DEFAULT_PROVIDER {
-        return Ok(sanitize_api_key(&credentials.api_key));
+        let legacy = sanitize_api_key(&credentials.api_key);
+        if !legacy.is_empty() {
+            return Ok(legacy);
+        }
     }
-    Ok(String::new())
+
+    // Accounts added with `tern accounts add` store their key in
+    // `accounts.toml`; use the active enabled account when the environment and
+    // credentials file have no key for this canonical provider.
+    let Ok(store) = load_account_store(config_dir) else {
+        return Ok(String::new());
+    };
+    let Some(active_id) = store.active_account_id(&name) else {
+        return Ok(String::new());
+    };
+    let key = store
+        .accounts_for(&name)
+        .into_iter()
+        .find(|account| account.id == active_id && account.enabled)
+        .map(|account| sanitize_api_key(&account.api_key))
+        .filter(|key| !key.is_empty());
+    Ok(key.unwrap_or_default())
 }
 
 /// Removes whitespace, CR/LF, ANSI escape sequences (such as Windows Terminal
@@ -176,6 +211,33 @@ pub fn save_api_key_for_provider(config_dir: &Path, provider_name: &str, key: &s
     save_credentials(config_dir, &credentials)
 }
 
+/// Removes the stored API key for `provider_name`.
+///
+/// Returns `Ok(false)` when no credentials file exists or the provider had no
+/// stored key. For DeepSeek the legacy top-level `api_key` field is cleared as
+/// well. The file is only rewritten when something actually changed.
+pub fn delete_api_key_for_provider(config_dir: &Path, provider_name: &str) -> Result<bool> {
+    let path = credentials_path(config_dir);
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let mut credentials = load_credentials(config_dir)?;
+    let name = normalize_provider_name(provider_name);
+
+    let mut changed = credentials.providers.remove(&name).is_some();
+    if name == DEFAULT_PROVIDER && !credentials.api_key.is_empty() {
+        credentials.api_key.clear();
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+    save_credentials(config_dir, &credentials)?;
+    Ok(true)
+}
+
 /// Persists the chosen provider, model, and optional custom base URL to
 /// `<config_dir>/config.toml`, preserving all other settings in that file.
 pub fn save_global_provider_selection(
@@ -230,7 +292,10 @@ pub fn save_global_provider_selection(
 }
 
 fn normalize_provider_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase()
+    let name = name.trim();
+    lookup_provider(name)
+        .map(|preset| preset.name.to_string())
+        .unwrap_or_else(|| name.to_ascii_lowercase())
 }
 
 fn sanitized_env(env: &dyn Environment, key: &str) -> Option<String> {
@@ -607,6 +672,191 @@ mod tests {
         let err =
             save_global_provider_selection(config_dir.path(), "deepseek", "", "").unwrap_err();
         assert!(err.to_string().starts_with("config: decode"), "{err}");
+    }
+
+    #[test]
+    fn delete_removes_provider_keys() {
+        let config_dir = TempDir::new().unwrap();
+        save_api_key_for_provider(config_dir.path(), "openrouter", "sk-or").unwrap();
+        save_api_key_for_provider(config_dir.path(), "groq", "sk-groq").unwrap();
+        save_api_key_for_provider(config_dir.path(), "deepseek", "sk-ds").unwrap();
+
+        // Unknown providers and missing files leave the store untouched.
+        assert!(!delete_api_key_for_provider(config_dir.path(), "missing").unwrap());
+        assert!(
+            !delete_api_key_for_provider(&config_dir.path().join("absent"), "openrouter").unwrap()
+        );
+
+        assert!(delete_api_key_for_provider(config_dir.path(), "  OpenRouter ").unwrap());
+        let environment = empty_env();
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "openrouter").unwrap(),
+            ""
+        );
+        // Other providers survive.
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "groq").unwrap(),
+            "sk-groq"
+        );
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "deepseek").unwrap(),
+            "sk-ds"
+        );
+
+        // Deleting again reports no change.
+        assert!(!delete_api_key_for_provider(config_dir.path(), "openrouter").unwrap());
+    }
+
+    #[test]
+    fn delete_clears_legacy_deepseek_key() {
+        let config_dir = TempDir::new().unwrap();
+        write_file(
+            &credentials_path(config_dir.path()),
+            "api_key = \"sk-legacy\"\n[providers]\ndeepseek = \"sk-legacy\"\ngroq = \"sk-groq\"\n",
+        );
+
+        assert!(delete_api_key_for_provider(config_dir.path(), "deepseek").unwrap());
+        let environment = empty_env();
+        assert_eq!(
+            load_api_key_with(&environment, config_dir.path()).unwrap(),
+            ""
+        );
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "groq").unwrap(),
+            "sk-groq"
+        );
+
+        let text = fs::read_to_string(credentials_path(config_dir.path())).unwrap();
+        assert!(!text.contains("sk-legacy"), "{text}");
+        assert!(!text.contains("api_key"), "{text}");
+
+        #[cfg(unix)]
+        assert_eq!(
+            crate::fsutil::permissions(&credentials_path(config_dir.path())),
+            Some(0o600)
+        );
+
+        // A file with no DeepSeek key is left alone.
+        assert!(!delete_api_key_for_provider(config_dir.path(), "deepseek").unwrap());
+    }
+
+    #[test]
+    fn delete_supports_nested_provider_tables_and_malformed_files() {
+        let config_dir = TempDir::new().unwrap();
+        write_file(
+            &credentials_path(config_dir.path()),
+            "[providers.openrouter]\napi_key = \"sk-nested\"\n",
+        );
+        assert!(delete_api_key_for_provider(config_dir.path(), "openrouter").unwrap());
+        let environment = empty_env();
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "openrouter").unwrap(),
+            ""
+        );
+
+        write_file(&credentials_path(config_dir.path()), "api_key = [not toml");
+        let err = delete_api_key_for_provider(config_dir.path(), "openrouter").unwrap_err();
+        assert!(
+            err.to_string().starts_with("config: decode credentials"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn provider_aliases_share_one_canonical_key() {
+        let config_dir = TempDir::new().unwrap();
+        save_api_key_for_provider(config_dir.path(), "anthropic", "sk-ant").unwrap();
+
+        let environment = empty_env();
+        for provider in ["anthropic", "claude", "Anthropic", "CLAUDE"] {
+            assert_eq!(
+                load_api_key_for_provider_with(&environment, config_dir.path(), provider).unwrap(),
+                "sk-ant",
+                "{provider}"
+            );
+        }
+
+        let text = fs::read_to_string(credentials_path(config_dir.path())).unwrap();
+        assert!(text.contains("claude = \"sk-ant\""), "{text}");
+        assert!(!text.contains("anthropic ="), "{text}");
+
+        // Saving through the alias overwrites the same canonical key.
+        save_api_key_for_provider(config_dir.path(), "claude", "sk-ant-2").unwrap();
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "anthropic").unwrap(),
+            "sk-ant-2"
+        );
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "claude").unwrap(),
+            "sk-ant-2"
+        );
+    }
+
+    #[test]
+    fn active_account_key_is_a_fallback() {
+        let config_dir = TempDir::new().unwrap();
+        let store = crate::accounts::upsert_account(
+            config_dir.path(),
+            crate::accounts::ProviderAccount {
+                provider: "claude".into(),
+                label: "Work".into(),
+                api_key: " sk-ant-account ".into(),
+                enabled: true,
+                ..crate::accounts::ProviderAccount::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(store.active_account_id("claude"), Some("work"));
+
+        let environment = empty_env();
+        for provider in ["claude", "anthropic"] {
+            assert_eq!(
+                load_api_key_for_provider_with(&environment, config_dir.path(), provider).unwrap(),
+                "sk-ant-account",
+                "{provider}"
+            );
+        }
+
+        // An explicitly stored credentials key still wins.
+        save_api_key_for_provider(config_dir.path(), "claude", "sk-ant-file").unwrap();
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "anthropic").unwrap(),
+            "sk-ant-file"
+        );
+
+        // A disabled active account contributes no key.
+        crate::accounts::upsert_account(
+            config_dir.path(),
+            crate::accounts::ProviderAccount {
+                provider: "claude".into(),
+                id: "work".into(),
+                label: "Work".into(),
+                api_key: "sk-ant-account".into(),
+                enabled: false,
+                ..crate::accounts::ProviderAccount::default()
+            },
+        )
+        .unwrap();
+        delete_api_key_for_provider(config_dir.path(), "claude").unwrap();
+        assert_eq!(
+            load_api_key_for_provider_with(&environment, config_dir.path(), "claude").unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn credentials_debug_redacts_keys() {
+        let credentials = Credentials {
+            api_key: "sk-legacy-supersecret".into(),
+            providers: BTreeMap::from([
+                ("claude".into(), "sk-ant-supersecret".into()),
+                ("short".into(), "abc".into()),
+            ]),
+        };
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("supersecret"), "{debug}");
+        assert!(!debug.contains("abc"), "{debug}");
+        assert!(debug.contains("Credentials"), "{debug}");
     }
 
     #[test]

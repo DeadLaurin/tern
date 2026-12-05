@@ -25,6 +25,12 @@ pub struct CommandSpec {
 /// Every built-in slash command, alphabetically sorted.
 pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "accounts",
+        description: "Manage multiple accounts and auto-failover",
+        usage: "/accounts",
+        takes_args: false,
+    },
+    CommandSpec {
         name: "agents",
         description: "Inspect sub-agents and their live transcripts",
         usage: "/agents [id]",
@@ -136,6 +142,12 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         name: "jobs",
         description: "Inspect or kill background shell jobs",
         usage: "/jobs [kill <id>]",
+        takes_args: true,
+    },
+    CommandSpec {
+        name: "logout",
+        description: "Log out of a provider and choose another",
+        usage: "/logout [provider]",
         takes_args: true,
     },
     CommandSpec {
@@ -308,6 +320,10 @@ pub fn complete(prefix: &str) -> Vec<&'static CommandSpec> {
 pub enum Command {
     /// `/help`
     Help,
+    /// `/accounts`
+    Accounts,
+    /// `/logout [provider]`
+    Logout(String),
     /// `/model [name]`
     Model(String),
     /// `/provider`
@@ -399,6 +415,8 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Help => "help",
+            Self::Accounts => "accounts",
+            Self::Logout(_) => "logout",
             Self::Attach(_) => "attach",
             Self::Diff(_) => "diff",
             Self::Jobs(_) => "jobs",
@@ -447,6 +465,7 @@ impl Command {
     /// The raw argument string, if the command takes arguments.
     pub fn args(&self) -> &str {
         match self {
+            Self::Logout(args) => args,
             Self::Attach(args)
             | Self::Diff(args)
             | Self::Jobs(args)
@@ -479,12 +498,14 @@ impl Command {
         let args = args.trim().to_string();
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "help" => Self::Help,
+            "accounts" | "account" => Self::Accounts,
+            "logout" | "signout" => Self::Logout(args),
             "attach" => Self::Attach(args),
             "diff" => Self::Diff(args),
             "jobs" | "job" => Self::Jobs(args),
             "memory" | "memories" => Self::Memory(args),
             "super-yolo" | "superyolo" => Self::SuperYolo,
-            "model" => Self::Model(args),
+            "model" | "models" => Self::Model(args),
             "provider" | "providers" => Self::Provider,
             "effort" | "thinking" => Self::Effort(args),
             "mode" => Self::Mode(args),
@@ -655,6 +676,7 @@ mod tests {
             "help", "model", "effort", "mode", "yolo", "plan", "clear", "compact", "sessions",
             "fork", "rewind", "export", "git", "gh", "cf", "agents", "mcp", "skills", "queue",
             "cost", "theme", "setup", "plugins", "quit", "attach", "diff", "jobs", "memory",
+            "accounts", "logout",
         ] {
             assert!(find_spec(required).is_some(), "missing {required}");
         }
@@ -694,6 +716,18 @@ mod tests {
 
     #[test]
     fn parses_commands_and_aliases() {
+        assert_eq!(
+            parse("/accounts", &[]).unwrap(),
+            Parsed::Builtin(Command::Accounts)
+        );
+        assert_eq!(
+            parse("/logout openrouter", &[]).unwrap(),
+            Parsed::Builtin(Command::Logout("openrouter".into()))
+        );
+        assert_eq!(
+            parse("/logout", &[]).unwrap(),
+            Parsed::Builtin(Command::Logout(String::new()))
+        );
         assert_eq!(
             parse("/model gpt-5", &[]).unwrap(),
             Parsed::Builtin(Command::Model("gpt-5".into()))

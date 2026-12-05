@@ -6,6 +6,7 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::de::{self, Deserializer};
@@ -63,6 +64,11 @@ impl futures::Stream for EventStream {
 /// The minimal interface a model backend must implement.
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// A stable human-readable provider/backend name.
+    fn name(&self) -> &str {
+        "provider"
+    }
+
     /// Sends a chat request and returns a stream of incremental events.
     ///
     /// An error is returned when the request could not be started at all
@@ -605,6 +611,8 @@ pub struct ApiError {
     /// Marks requests rejected because the prompt exceeds the model's context
     /// window. Such requests must never be retried.
     pub context_too_long: bool,
+    /// Server-requested delay before retrying, parsed from `Retry-After`.
+    pub retry_after: Option<Duration>,
 }
 
 impl ApiError {
@@ -710,6 +718,16 @@ pub enum ProviderError {
         last: Box<ProviderError>,
     },
 
+    /// The upstream account or subscription hit a rate, usage or quota limit.
+    ///
+    /// `retry_after` is the server-advised delay before another attempt, when
+    /// the provider reported one.
+    #[error("provider: rate limited: {message}")]
+    RateLimited {
+        message: String,
+        retry_after: Option<std::time::Duration>,
+    },
+
     /// The request was cancelled.
     #[error("provider: cancelled")]
     Cancelled,
@@ -721,6 +739,11 @@ pub enum ProviderError {
     /// The provider does not expose an account/credit balance endpoint.
     #[error("provider: balance check not supported for this provider")]
     BalanceUnsupported,
+
+    /// A backend-specific failure that does not map onto any other variant
+    /// (for example a missing local subscription CLI binary).
+    #[error("provider: {0}")]
+    Other(String),
 }
 
 impl ProviderError {
@@ -731,7 +754,8 @@ impl ProviderError {
 
     /// Whether the error is an API rate-limit rejection.
     pub fn is_rate_limited(&self) -> bool {
-        matches!(self, ProviderError::Api(err) if err.is_rate_limited())
+        matches!(self, ProviderError::RateLimited { .. })
+            || matches!(self, ProviderError::Api(err) if err.is_rate_limited())
     }
 
     /// Whether the prompt exceeded the model's context window.
@@ -868,6 +892,7 @@ mod tests {
             retryable: false,
             provider: String::new(),
             context_too_long: false,
+            retry_after: None,
         };
         assert!(
             default_err

@@ -33,7 +33,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
@@ -60,12 +60,16 @@ use tern_agent::{
 };
 use tern_checkpoint::Store as CheckpointStore;
 use tern_config::{
-    Config, builtin_providers, is_canonical_preset_base_url, load_api_key_for_provider,
-    lookup_provider, sanitize_api_key,
+    AccountStore, Config, ProviderAccount, ProviderKind, builtin_providers, clear_account_cooldown,
+    delete_api_key_for_provider, is_canonical_preset_base_url, load_account_store,
+    load_api_key_for_provider, lookup_provider, mark_account_cooldown, mask_api_key,
+    remove_account, sanitize_api_key, save_api_key_for_provider, set_active_account,
+    set_auto_failover, slugify_account_id, upsert_account,
 };
 use tern_permission::{Engine, Mode, Policy};
 use tern_provider::{
-    BalanceChecker, ContentPart, DEFAULT_CONTEXT_WINDOW, Message, Provider, Usage,
+    AnthropicClient, BalanceChecker, ContentPart, DEFAULT_CONTEXT_WINDOW, DeepSeekClient,
+    FailoverCallback, FailoverCandidate, FailoverProvider, Message, Provider, Usage,
     default_model_capabilities, fallback_models_for_provider,
 };
 use tern_session::{Session, SessionMeta, Store};
@@ -1002,7 +1006,17 @@ impl Server {
             .route("/api/mode", post(handle_mode))
             .route("/api/permission", post(handle_mode))
             .route("/api/providers", get(handle_providers))
+            .route("/api/stats/full", get(handle_stats_full))
+            .route("/api/transcribe", post(handle_transcribe))
             .route("/api/provider", post(handle_set_provider))
+            .route("/api/provider/logout", post(handle_provider_logout))
+            .route(
+                "/api/accounts",
+                get(handle_accounts).post(handle_accounts_add),
+            )
+            .route("/api/accounts/select", post(handle_accounts_select))
+            .route("/api/accounts/delete", post(handle_accounts_delete))
+            .route("/api/accounts/failover", post(handle_accounts_failover))
             .route("/api/balance", get(handle_balance))
             .route("/api/compact", post(handle_compact))
             .route("/api/clear", post(handle_clear))
@@ -1050,6 +1064,7 @@ impl Server {
             .route("/api/subagents", get(handle_agents))
             .route("/api/subagents/transcript", get(handle_subagent_transcript))
             .route("/api/subagents/cancel", post(handle_subagent_cancel))
+            .route("/api/subagents/steer", post(handle_subagent_steer))
             .route("/api/todos", get(handle_todos))
             .route("/api/undo", post(crate::parity::handle_undo))
             .route(
@@ -1236,6 +1251,27 @@ impl Server {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
     }
 
+    /// Rebuilds the live provider from the current config, account store and
+    /// failover settings so account changes take effect on the next turn.
+    pub(crate) fn refresh_live_provider(&self) {
+        let config = self.config();
+        let name = provider_name(&config);
+        let Some(provider) = build_live_provider_for_config(
+            &config,
+            self.global_config_dir(),
+            &name,
+            &config.base_url,
+            &config.api_key,
+            &config.model,
+        ) else {
+            return;
+        };
+        self.set_provider_handle(Some(provider.clone()));
+        if let Some(agent) = self.agent() {
+            agent.set_provider(Some(provider));
+        }
+    }
+
     pub(crate) fn set_steps(&self, steps: i64) {
         self.write_config().max_steps = steps;
     }
@@ -1290,6 +1326,11 @@ impl Server {
 
         let server = self.clone();
         tokio::spawn(async move {
+            let mut guard = TurnGuard {
+                server: server.clone(),
+                cancel: cancel.clone(),
+                finished: false,
+            };
             let result = agent.run_turn(text, attachments, cancel.clone()).await;
             let cancelled = cancel.is_cancelled()
                 || result
@@ -1298,7 +1339,7 @@ impl Server {
                     .map(AgentError::is_cancelled)
                     .unwrap_or(false);
             let _ = result;
-            server.finish_turn(cancelled);
+            guard.finish(cancelled);
         });
     }
 
@@ -1668,6 +1709,12 @@ impl Server {
             .map(|manager| manager.status())
             .unwrap_or_default();
 
+        let response_provider = provider.clone();
+        let stt = resolve_stt_config(&config, self.inner.global_config_dir.as_deref());
+        let (voice_stt_available, voice_stt_provider) = match stt {
+            Some((label, _, _, _)) => (true, label),
+            None => (false, String::new()),
+        };
         let mut response = StatusResponse {
             version: self.version().to_string(),
             provider,
@@ -1704,6 +1751,9 @@ impl Server {
             max_cost_usd: config.max_cost_usd,
             budget_warn_ratio: config.budget_warn_ratio,
             budget_ratio,
+            provider_kind: provider_kind_for(&response_provider),
+            voice_stt_available,
+            voice_stt_provider,
             jobs,
             lsp_servers,
         };
@@ -1773,6 +1823,34 @@ impl Drop for ExclusiveGuard {
     }
 }
 
+/// Releases the running-turn claim if the spawned turn task unwinds.
+///
+/// `finish_turn` is normally called at the end of the task, but a panic in
+/// `run_turn` or an event callback would otherwise leave `running` set forever
+/// and wedge every subsequent provider or session mutation.
+struct TurnGuard {
+    server: Server,
+    cancel: CancellationToken,
+    finished: bool,
+}
+
+impl TurnGuard {
+    fn finish(&mut self, cancelled: bool) {
+        self.finished = true;
+        self.server.finish_turn(cancelled);
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let cancelled = self.cancel.is_cancelled();
+        self.server.finish_turn(cancelled);
+    }
+}
+
 /// Response body for `/api/status`.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct StatusResponse {
@@ -1821,6 +1899,15 @@ pub(crate) struct StatusResponse {
     pub budget_warn_ratio: f64,
     #[serde(default)]
     pub budget_ratio: f64,
+    /// Provider category: `"api"` or `"local"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_kind: String,
+    /// Whether server-side speech-to-text is configured.
+    #[serde(default)]
+    pub voice_stt_available: bool,
+    /// Speech-to-text provider label (`"groq"`, `"openai"` or `"custom"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub voice_stt_provider: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<tern_tools::JobSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1829,6 +1916,13 @@ pub(crate) struct StatusResponse {
 
 fn is_zero_i64(value: &i64) -> bool {
     *value == 0
+}
+
+/// Maps a configured provider name to its category id (`api`, `local`).
+fn provider_kind_for(provider: &str) -> String {
+    lookup_provider(provider)
+        .map(|preset| preset.kind.as_str().to_string())
+        .unwrap_or_else(|| ProviderKind::Api.as_str().to_string())
 }
 
 fn on_event(inner: &Arc<Inner>, event: &Event) {
@@ -2039,6 +2133,7 @@ async fn security_middleware(
                 request.headers(),
                 &host,
                 has_body,
+                path,
             ) {
                 failure = Some(reason);
             }
@@ -2936,15 +3031,15 @@ struct ProviderWire {
     recommended: bool,
     has_key: bool,
     active: bool,
+    /// `"api"` or `"local"`.
+    kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    docs_url: String,
 }
 
 async fn handle_providers(State(server): State<Server>) -> Response {
     let config = server.config();
-    let active = if config.provider.trim().is_empty() {
-        "deepseek".to_string()
-    } else {
-        config.provider.trim().to_ascii_lowercase()
-    };
+    let active = provider_name(&config);
     let mut providers = Vec::new();
     for preset in builtin_providers() {
         let mut has_key = !preset.requires_key;
@@ -2967,12 +3062,574 @@ async fn handle_providers(State(server): State<Server>) -> Response {
             recommended: preset.name == "deepseek",
             has_key,
             active: active.eq_ignore_ascii_case(preset.name),
+            kind: preset.kind.as_str().to_string(),
+            docs_url: preset.docs_url.to_string(),
         });
     }
     json_response(
         StatusCode::OK,
-        &json!({ "active": active, "providers": providers }),
+        &json!({
+            "active": active,
+            "active_kind": provider_kind_for(&active),
+            "providers": providers,
+        }),
     )
+}
+
+/// `GET /api/stats/full`
+async fn handle_stats_full(State(server): State<Server>) -> Response {
+    let breakdown = server
+        .session()
+        .map(|session| tern_session::session_breakdown(&session))
+        .unwrap_or_default();
+    let (cache_hit_rate, tokens_per_sec, model) = {
+        let state = server.inner.lock();
+        (state.cache_hit, state.tokens_per_sec, state.model.clone())
+    };
+    let provider = provider_name(&server.config());
+    let mut session = serde_json::to_value(&breakdown).unwrap_or(Value::Null);
+    if let Some(object) = session.as_object_mut() {
+        object.insert("cache_hit_rate".to_string(), json!(cache_hit_rate));
+        object.insert("tokens_per_sec".to_string(), json!(tokens_per_sec));
+        object.insert("model".to_string(), json!(model));
+        object.insert("provider".to_string(), json!(provider));
+    }
+    let environment = server
+        .store()
+        .and_then(|store| store.stats().ok())
+        .unwrap_or_default();
+    let (accounts, auto_failover) = stats_accounts(server.global_config_dir());
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "session": session,
+            "environment": environment,
+            "accounts": accounts,
+            "auto_failover": auto_failover,
+        }),
+    )
+}
+
+/// Summarizes configured API accounts for the stats dashboard. Secrets are
+/// always masked before leaving the server.
+fn stats_accounts(config_dir: Option<&Path>) -> (Vec<Value>, Value) {
+    let store = config_dir
+        .and_then(|dir| load_account_store(dir).ok())
+        .unwrap_or_default();
+    let accounts: Vec<Value> = store
+        .accounts
+        .iter()
+        .map(|account| {
+            json!({
+                "id": account.id,
+                "provider": account.provider,
+                "label": account.label,
+                "masked_key": mask_api_key(&account.api_key),
+                "base_url": account.base_url,
+                "priority": account.priority,
+                "enabled": account.enabled,
+                "active": store.active_account_id(&account.provider) == Some(account.id.as_str()),
+                "cooldown_until": account.cooldown_until,
+                "cooldown_reason": account.cooldown_reason,
+            })
+        })
+        .collect();
+    let mut auto_failover = store.auto_failover.clone();
+    for account in &store.accounts {
+        auto_failover
+            .entry(account.provider.clone())
+            .or_insert_with(|| store.is_auto_failover(&account.provider));
+    }
+    (accounts, json!(auto_failover))
+}
+
+/// Resolves the server-side speech-to-text configuration.
+///
+/// Preference order:
+/// 1. `TERN_STT_URL` (any OpenAI/Whisper-compatible endpoint),
+/// 2. a saved Groq key (fast `whisper-large-v3-turbo`),
+/// 3. a saved OpenAI key (Whisper).
+fn resolve_stt_config(
+    _config: &Config,
+    config_dir: Option<&Path>,
+) -> Option<(String, String, String, String)> {
+    if let Ok(raw_url) = std::env::var("TERN_STT_URL") {
+        let raw_url = raw_url.trim();
+        if !raw_url.is_empty() {
+            // An explicitly configured custom endpoint must be a valid
+            // http(s) URL; never silently fall back to another provider.
+            let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+                return None;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return None;
+            }
+            let key = std::env::var("TERN_STT_API_KEY")
+                .ok()
+                .map(|value| sanitize_api_key(&value))
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "local".to_string());
+            let model = std::env::var("TERN_STT_MODEL")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "whisper-1".to_string());
+            return Some(("custom".to_string(), stt_endpoint_url(raw_url), key, model));
+        }
+    }
+
+    let env_key = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| sanitize_api_key(&value))
+            .filter(|value| !value.is_empty())
+    };
+    let saved_key = |name: &str| {
+        config_dir.and_then(|dir| {
+            load_api_key_for_provider(dir, name)
+                .ok()
+                .map(|value| sanitize_api_key(&value))
+                .filter(|value| !value.is_empty())
+        })
+    };
+
+    if let Some(key) = env_key("GROQ_API_KEY").or_else(|| saved_key("groq")) {
+        return Some((
+            "groq".to_string(),
+            "https://api.groq.com/openai/v1/audio/transcriptions".to_string(),
+            key,
+            "whisper-large-v3-turbo".to_string(),
+        ));
+    }
+    if let Some(key) = env_key("OPENAI_API_KEY").or_else(|| saved_key("openai")) {
+        return Some((
+            "openai".to_string(),
+            "https://api.openai.com/openai/v1/audio/transcriptions".to_string(),
+            key,
+            "whisper-1".to_string(),
+        ));
+    }
+    None
+}
+
+/// Normalizes a custom transcription base URL to a full transcriptions path.
+fn stt_endpoint_url(raw: &str) -> String {
+    let mut url = raw.trim().trim_end_matches('/').to_string();
+    if url.ends_with("/v1") || !url.contains("/audio/transcriptions") {
+        url.push_str("/audio/transcriptions");
+    }
+    url
+}
+
+/// Builds an RFC 7578 `multipart/form-data` body for an audio upload.
+fn build_multipart_body(
+    boundary: &str,
+    filename: &str,
+    mime: &str,
+    audio: &[u8],
+    model: &str,
+    language: Option<&str>,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(audio.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(audio);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+        )
+        .as_bytes(),
+    );
+    if let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{language}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Largest accepted audio upload for `/api/transcribe` (10 MiB).
+const TRANSCRIBE_BODY_LIMIT: usize = 10 * 1024 * 1024;
+
+/// Validates the optional `lang` query parameter.
+///
+/// Accepts a BCP-47-ish primary tag (`2-3` ASCII letters) with an optional
+/// `-` separator and `2-8` ASCII alphanumeric subtags. Crucially this rejects
+/// CR/LF and every other control character before the value reaches the
+/// upstream multipart body.
+fn valid_transcribe_lang(value: &str) -> bool {
+    let (primary, region) = match value.split_once('-') {
+        Some((primary, region)) => (primary, Some(region)),
+        None => (value, None),
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|byte| byte.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    match region {
+        Some(region) => {
+            (2..=8).contains(&region.len())
+                && region.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }
+        None => true,
+    }
+}
+
+/// Maps a request `Content-Type` to the upload filename and part MIME type.
+fn transcribe_upload_kind(content_type: &str) -> (&'static str, &'static str) {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => ("voice.m4a", "audio/m4a"),
+        "audio/ogg" | "audio/opus" => ("voice.ogg", "audio/ogg"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => ("voice.wav", "audio/wav"),
+        _ => ("voice.webm", "audio/webm"),
+    }
+}
+
+/// `POST /api/transcribe` — raw audio in, Whisper transcript out.
+async fn handle_transcribe(State(server): State<Server>, request: Request) -> Response {
+    let language = query_params(&request).get("lang").cloned();
+    if let Some(lang) = language.as_deref()
+        && !valid_transcribe_lang(lang)
+    {
+        return error_response(StatusCode::BAD_REQUEST, "invalid lang parameter");
+    }
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("audio/webm")
+        .to_string();
+    let bytes = match axum::body::to_bytes(request.into_body(), TRANSCRIBE_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "audio upload exceeds 10 MiB");
+        }
+    };
+    if bytes.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "audio body is empty");
+    }
+
+    let config = server.config();
+    let Some((provider, endpoint, api_key, model)) =
+        resolve_stt_config(&config, server.global_config_dir())
+    else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Voice transcription requires GROQ_API_KEY, OPENAI_API_KEY, or TERN_STT_URL.",
+        );
+    };
+
+    let (filename, mime) = transcribe_upload_kind(&content_type);
+    let boundary = format!("tern-{}", uuid::Uuid::new_v4().simple());
+    let body = build_multipart_body(
+        &boundary,
+        filename,
+        mime,
+        &bytes,
+        &model,
+        language.as_deref(),
+    );
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to initialize transcription client",
+            );
+        }
+    };
+    let mut upstream = client
+        .post(&endpoint)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body);
+    if !api_key.is_empty() && api_key != "local" {
+        upstream = upstream.bearer_auth(&api_key);
+    }
+
+    let response = match upstream.send().await {
+        Ok(response) => response,
+        Err(_) => {
+            // Never echo the underlying reqwest error: it can contain the full
+            // upstream URL (including embedded credentials).
+            return error_response(StatusCode::BAD_GATEWAY, "transcription request failed");
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("transcription provider returned HTTP {}", status.as_u16()),
+        );
+    }
+    let payload: Value = match response.json().await {
+        Ok(payload) => payload,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "transcription provider returned invalid JSON",
+            );
+        }
+    };
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "transcription provider returned no text",
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        &json!({ "text": text, "provider": provider }),
+    )
+}
+
+/// Normalized provider name for the current configuration.
+fn provider_name(config: &Config) -> String {
+    if config.provider.trim().is_empty() {
+        "deepseek".to_string()
+    } else {
+        config.provider.trim().to_ascii_lowercase()
+    }
+}
+
+/// Builds a provider for one account (or a plain single-provider config when
+/// no accounts are configured).
+fn build_provider_for_account(
+    _config_dir: Option<&Path>,
+    provider_name: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<Arc<dyn Provider>> {
+    let provider_name = provider_name.trim().to_ascii_lowercase();
+    if provider_name.is_empty() {
+        return None;
+    }
+    let _ = model;
+    if matches!(provider_name.as_str(), "claude" | "anthropic") {
+        return Some(Arc::new(AnthropicClient::new(api_key, base_url)));
+    }
+    let extra_headers = lookup_provider(&provider_name)
+        .map(|preset| preset.extra_headers_map())
+        .unwrap_or_default();
+    Some(Arc::new(DeepSeekClient::new_openai_compat(
+        &provider_name,
+        base_url,
+        api_key,
+        extra_headers,
+    )))
+}
+
+/// Builds the live provider for `config`, honoring saved accounts and automatic
+/// usage-limit failover. When no enabled account exists this falls back to a
+/// single provider built from the explicit values.
+fn build_live_provider_for_config(
+    config: &Config,
+    config_dir: Option<&Path>,
+    provider_name: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<Arc<dyn Provider>> {
+    let provider_name = provider_name.trim().to_ascii_lowercase();
+    if provider_name.is_empty() {
+        return None;
+    }
+    let base_url = if base_url.trim().is_empty() {
+        config.base_url.clone()
+    } else {
+        base_url.trim().to_string()
+    };
+    let api_key = if api_key.trim().is_empty() {
+        config.api_key.clone()
+    } else {
+        api_key.trim().to_string()
+    };
+    let model = if model.trim().is_empty() {
+        config.model.clone()
+    } else {
+        model.trim().to_string()
+    };
+
+    let store = config_dir
+        .and_then(|dir| load_account_store(dir).ok())
+        .unwrap_or_default();
+    let enabled: Vec<ProviderAccount> = store
+        .accounts_for(&provider_name)
+        .into_iter()
+        .filter(|account| account.enabled)
+        .cloned()
+        .collect();
+
+    if !enabled.is_empty() {
+        let mut candidates = Vec::with_capacity(enabled.len());
+        for account in &enabled {
+            let account_url = if account.base_url.trim().is_empty() {
+                base_url.as_str()
+            } else {
+                account.base_url.as_str()
+            };
+            let account_key = if account.api_key.trim().is_empty() {
+                api_key.as_str()
+            } else {
+                account.api_key.as_str()
+            };
+            let provider = build_provider_for_account(
+                config_dir,
+                &provider_name,
+                account_url,
+                account_key,
+                &model,
+            )?;
+            let mut candidate = FailoverCandidate::new(&account.id, &account.label, provider);
+            if let Some(until) = account
+                .cooldown_until
+                .as_deref()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            {
+                candidate.cooldown_until = Some(until.with_timezone(&chrono::Utc));
+            }
+            candidate.cooldown_reason = account.cooldown_reason.clone();
+            candidates.push(candidate);
+        }
+        if candidates.len() == 1 {
+            return candidates
+                .into_iter()
+                .next()
+                .map(|candidate| candidate.provider);
+        }
+
+        let auto_failover = store.is_auto_failover(&provider_name);
+        let dir = config_dir.map(Path::to_path_buf);
+        let callback_provider = provider_name.clone();
+        let callback: FailoverCallback = Arc::new(move |event| {
+            if let Some(dir) = dir.as_deref() {
+                let _ = mark_account_cooldown(
+                    dir,
+                    &callback_provider,
+                    &event.from_account_id,
+                    &event.cooldown_until,
+                    &event.reason,
+                );
+                let _ = set_active_account(dir, &callback_provider, &event.to_account_id);
+            }
+        });
+        return Some(Arc::new(
+            FailoverProvider::new(&provider_name, candidates)
+                .with_auto_failover(auto_failover)
+                .with_on_failover(callback),
+        ));
+    }
+
+    build_provider_for_account(config_dir, &provider_name, &base_url, &api_key, &model)
+}
+
+#[derive(Debug, Serialize)]
+struct AccountWire {
+    id: String,
+    provider: String,
+    label: String,
+    masked_key: String,
+    base_url: String,
+    priority: u32,
+    enabled: bool,
+    active: bool,
+    cooldown_until: Option<String>,
+    cooldown_reason: String,
+    has_key: bool,
+}
+
+fn account_wire(
+    _config_dir: Option<&Path>,
+    account: &ProviderAccount,
+    active_id: Option<&str>,
+) -> AccountWire {
+    AccountWire {
+        id: account.id.clone(),
+        provider: account.provider.clone(),
+        label: account.label.clone(),
+        masked_key: mask_api_key(&account.api_key),
+        base_url: account.base_url.clone(),
+        priority: account.priority,
+        enabled: account.enabled,
+        active: active_id == Some(account.id.as_str()),
+        cooldown_until: account.cooldown_until.clone(),
+        cooldown_reason: account.cooldown_reason.clone(),
+        has_key: !account.api_key.trim().is_empty(),
+    }
+}
+
+fn provider_has_keyed_account(dir: &Path, provider: &str) -> bool {
+    load_account_store(dir)
+        .map(|store| {
+            store.accounts.iter().any(|account| {
+                account.provider.eq_ignore_ascii_case(provider)
+                    && !account.api_key.trim().is_empty()
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Returns the credential of the next enabled, keyed account for `provider`.
+fn remaining_keyed_account_key(dir: &Path, provider: &str) -> Option<String> {
+    let store = load_account_store(dir).ok()?;
+    store
+        .accounts_for(provider)
+        .into_iter()
+        .filter(|account| account.enabled && !account.api_key.trim().is_empty())
+        .map(|account| account.api_key.clone())
+        .next()
+}
+
+/// Keeps `config.api_key` in sync after a provider/account logout or delete.
+///
+/// The removed account's secret must never survive in the live config. Prefer
+/// the next remaining keyed account, then clear it (and drop the live provider)
+/// when no credentials remain.
+fn apply_remaining_provider_key(server: &Server, dir: &Path, provider: &str) {
+    if provider_name(&server.config()) != provider {
+        return;
+    }
+    let is_local = lookup_provider(provider).is_some_and(|preset| !preset.requires_key);
+    if let Some(key) = remaining_keyed_account_key(dir, provider) {
+        server.write_config().api_key = key;
+        server.refresh_live_provider();
+    } else if is_local {
+        server.refresh_live_provider();
+    } else {
+        server.write_config().api_key.clear();
+        server.set_provider_handle(None);
+        if let Some(agent) = server.agent() {
+            agent.set_provider(None);
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3041,6 +3698,15 @@ async fn handle_set_provider(State(server): State<Server>, request: Request) -> 
         if let Err(err) = callback(&provider_name, &base_url, &api_key, &model) {
             return error_response(StatusCode::BAD_REQUEST, &err);
         }
+        let mut config = server.write_config();
+        config.provider = provider_name.clone();
+        if !base_url.is_empty() {
+            config.base_url = base_url.clone();
+        }
+        if !model.is_empty() {
+            config.model = model.clone();
+        }
+        config.api_key = api_key.clone();
     } else {
         {
             let mut config = server.write_config();
@@ -3048,23 +3714,23 @@ async fn handle_set_provider(State(server): State<Server>, request: Request) -> 
             if !base_url.is_empty() {
                 config.base_url = base_url.clone();
             }
-            if !api_key.is_empty() {
-                config.api_key = api_key.clone();
+            if !model.is_empty() {
+                config.model = model.clone();
             }
+            config.api_key = api_key.clone();
         }
+        let config = server.config();
+        let client = build_live_provider_for_config(
+            &config,
+            server.global_config_dir(),
+            &provider_name,
+            &base_url,
+            &api_key,
+            &model,
+        );
+        server.set_provider_handle(client.clone());
         if let Some(agent) = server.agent() {
-            let extra = lookup_provider(&provider_name)
-                .map(|preset| preset.extra_headers_map())
-                .unwrap_or_default();
-            let client = tern_provider::DeepSeekClient::new_openai_compat(
-                &provider_name,
-                &base_url,
-                &api_key,
-                extra,
-            );
-            let client: Arc<dyn Provider> = Arc::new(client);
-            server.set_provider_handle(Some(client.clone()));
-            agent.set_provider(Some(client));
+            agent.set_provider(client);
             if !model.is_empty() {
                 agent.set_model(model.clone());
             }
@@ -3075,6 +3741,363 @@ async fn handle_set_provider(State(server): State<Server>, request: Request) -> 
         server.inner.lock().model = model;
     }
     json_response(StatusCode::OK, &server.status())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProviderLogoutRequest {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    account_id: String,
+}
+
+/// `POST /api/provider/logout` — sign out of a provider or one of its accounts.
+async fn handle_provider_logout(State(server): State<Server>, request: Request) -> Response {
+    let body: ProviderLogoutRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let config = server.config();
+    let provider = if body.provider.trim().is_empty() {
+        provider_name(&config)
+    } else {
+        body.provider.trim().to_ascii_lowercase()
+    };
+    let account_id = body.account_id.trim().to_string();
+    let dir = server.global_config_dir();
+    let Some(dir) = dir else {
+        return error_response(StatusCode::BAD_REQUEST, "config directory is unavailable");
+    };
+    let Some(_busy) = server.begin_busy() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "cannot change accounts while a turn is running",
+        );
+    };
+    let message: String;
+
+    if account_id.is_empty() {
+        if let Ok(store) = load_account_store(dir) {
+            for account in store
+                .accounts
+                .iter()
+                .filter(|account| account.provider.eq_ignore_ascii_case(&provider))
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                let _ = remove_account(dir, &provider, &account.id);
+            }
+        }
+        let _ = delete_api_key_for_provider(dir, &provider);
+        message = format!("Logged out of {provider}. Run /provider to connect another account.");
+    } else {
+        let id = slugify_account_id(&account_id);
+        match remove_account(dir, &provider, &id) {
+            Ok(true) => message = format!("Logged out account {id} for {provider}."),
+            Ok(false) => message = format!("No {id} account was saved for {provider}."),
+            Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+        }
+        if !provider_has_keyed_account(dir, &provider) {
+            let _ = delete_api_key_for_provider(dir, &provider);
+        }
+    }
+
+    let active_provider = provider_name(&config);
+    if active_provider == provider {
+        apply_remaining_provider_key(&server, dir, &provider);
+    }
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "provider": provider,
+            "account_id": account_id,
+            "message": message,
+            "status": server.status(),
+        }),
+    )
+}
+
+/// `GET /api/accounts` — list saved accounts with secrets masked.
+async fn handle_accounts(State(server): State<Server>, request: Request) -> Response {
+    let params = query_params(&request);
+    let filter = params
+        .get("provider")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let dir = server.global_config_dir();
+    let store: AccountStore = match dir {
+        Some(dir) => match load_account_store(dir) {
+            Ok(store) => store,
+            Err(err) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
+            }
+        },
+        None => AccountStore::default(),
+    };
+
+    let mut accounts = Vec::new();
+    for account in &store.accounts {
+        if filter
+            .as_deref()
+            .is_some_and(|provider| !account.provider.eq_ignore_ascii_case(provider))
+        {
+            continue;
+        }
+        let active_id = store.active_account_id(&account.provider);
+        accounts.push(account_wire(dir, account, active_id));
+    }
+
+    let mut auto_failover = store.auto_failover.clone();
+    for account in &store.accounts {
+        auto_failover
+            .entry(account.provider.clone())
+            .or_insert_with(|| store.is_auto_failover(&account.provider));
+    }
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "accounts": accounts,
+            "auto_failover": auto_failover,
+            "active": store.active,
+        }),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AddAccountRequest {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    priority: u32,
+}
+
+/// `POST /api/accounts` — add a multi-key API account.
+async fn handle_accounts_add(State(server): State<Server>, request: Request) -> Response {
+    let body: AddAccountRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let provider = body.provider.trim().to_ascii_lowercase();
+    let label = body.label.trim().to_string();
+    if provider.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "provider is required");
+    }
+    if label.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "label is required");
+    }
+    let Some(dir) = server.global_config_dir() else {
+        return error_response(StatusCode::BAD_REQUEST, "config directory is unavailable");
+    };
+
+    let id = slugify_account_id(&label);
+    let mut account = ProviderAccount {
+        id: id.clone(),
+        provider: provider.clone(),
+        label,
+        priority: body.priority,
+        enabled: true,
+        base_url: body.base_url.trim().to_string(),
+        ..ProviderAccount::default()
+    };
+
+    let api_key = sanitize_api_key(&body.api_key);
+    if api_key.is_empty() {
+        if lookup_provider(&provider).is_some_and(|preset| !preset.requires_key) {
+            account.api_key = "local".to_string();
+        } else {
+            return error_response(StatusCode::BAD_REQUEST, "api_key is required");
+        }
+    } else {
+        account.api_key = api_key;
+    }
+
+    let store = match upsert_account(dir, account) {
+        Ok(store) => store,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    let saved = match store
+        .accounts
+        .iter()
+        .find(|account| account.provider.eq_ignore_ascii_case(&provider) && account.id == id)
+        .cloned()
+    {
+        Some(account) => account,
+        None => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "account was not persisted",
+            );
+        }
+    };
+    let active_id = store.active_account_id(&provider);
+    if active_id == Some(saved.id.as_str()) {
+        let _ = save_api_key_for_provider(dir, &provider, &saved.api_key);
+    }
+    if provider_name(&server.config()) == provider {
+        server.refresh_live_provider();
+    }
+
+    let wire = account_wire(Some(dir), &saved, active_id);
+    json_response(StatusCode::OK, &json!({ "ok": true, "account": wire }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SelectAccountRequest {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    account_id: String,
+}
+
+/// `POST /api/accounts/select` — make one account sticky for its provider.
+async fn handle_accounts_select(State(server): State<Server>, request: Request) -> Response {
+    let body: SelectAccountRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let provider = body.provider.trim().to_ascii_lowercase();
+    let account_id = body.account_id.trim().to_string();
+    if provider.is_empty() || account_id.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "provider and account_id are required",
+        );
+    }
+    let Some(dir) = server.global_config_dir() else {
+        return error_response(StatusCode::BAD_REQUEST, "config directory is unavailable");
+    };
+    let store = match set_active_account(dir, &provider, &account_id) {
+        Ok(store) => store,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    let id = slugify_account_id(&account_id);
+    let selected = store
+        .accounts
+        .iter()
+        .find(|account| account.provider.eq_ignore_ascii_case(&provider) && account.id == id)
+        .cloned();
+    if provider_name(&server.config()) == provider {
+        if let Some(account) = &selected {
+            let mut config = server.write_config();
+            if !account.base_url.trim().is_empty() {
+                config.base_url = account.base_url.clone();
+            }
+            if account.api_key.trim().is_empty() {
+                config.api_key.clear();
+            } else {
+                config.api_key = account.api_key.clone();
+                let _ = save_api_key_for_provider(dir, &provider, &account.api_key);
+            }
+        }
+        server.refresh_live_provider();
+    }
+    json_response(
+        StatusCode::OK,
+        &json!({ "ok": true, "status": server.status() }),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteAccountRequest {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    account_id: String,
+}
+
+/// `POST /api/accounts/delete` — remove an account and its isolated profile.
+async fn handle_accounts_delete(State(server): State<Server>, request: Request) -> Response {
+    let body: DeleteAccountRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let provider = body.provider.trim().to_ascii_lowercase();
+    let account_id = body.account_id.trim().to_string();
+    if provider.is_empty() || account_id.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "provider and account_id are required",
+        );
+    }
+    let Some(dir) = server.global_config_dir() else {
+        return error_response(StatusCode::BAD_REQUEST, "config directory is unavailable");
+    };
+    let Some(_busy) = server.begin_busy() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "cannot change accounts while a turn is running",
+        );
+    };
+    let id = slugify_account_id(&account_id);
+    let removed = match remove_account(dir, &provider, &id) {
+        Ok(removed) => removed,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    if provider_name(&server.config()) == provider {
+        apply_remaining_provider_key(&server, dir, &provider);
+    }
+    json_response(
+        StatusCode::OK,
+        &json!({ "ok": true, "removed": removed, "status": server.status() }),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FailoverAccountRequest {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    clear_cooldown_account_id: String,
+}
+
+/// `POST /api/accounts/failover` — toggle automatic failover or reset cooldowns.
+async fn handle_accounts_failover(State(server): State<Server>, request: Request) -> Response {
+    let body: FailoverAccountRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let provider = body.provider.trim().to_ascii_lowercase();
+    if provider.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "provider is required");
+    }
+    let Some(dir) = server.global_config_dir() else {
+        return error_response(StatusCode::BAD_REQUEST, "config directory is unavailable");
+    };
+    if let Some(enabled) = body.enabled
+        && let Err(err) = set_auto_failover(dir, &provider, enabled)
+    {
+        return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    if !body.clear_cooldown_account_id.trim().is_empty()
+        && let Err(err) =
+            clear_account_cooldown(dir, &provider, body.clear_cooldown_account_id.trim())
+    {
+        return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    if provider_name(&server.config()) == provider {
+        server.refresh_live_provider();
+    }
+    let store = load_account_store(dir).unwrap_or_default();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "auto_failover": store.is_auto_failover(&provider),
+            "active": store.active_account_id(&provider),
+            "status": server.status(),
+        }),
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3098,10 +4121,61 @@ async fn handle_models(State(server): State<Server>) -> Response {
     let current = server.inner.lock().model.clone();
 
     let mut models: Vec<ModelWire> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    // Try live `GET /models` for OpenAI-compatible HTTP providers when a key
+    // (or local server URL) is configured.
+    let is_local = matches!(provider_name.as_str(), "ollama" | "lmstudio")
+        || config.base_url.contains("localhost")
+        || config.base_url.contains("127.0.0.1");
+    let can_fetch_live = !matches!(provider_name.as_str(), "claude" | "anthropic")
+        && !config.base_url.trim().is_empty()
+        && (!config.api_key.trim().is_empty() || is_local);
+    if can_fetch_live {
+        let key = if config.api_key.trim().is_empty() {
+            "local"
+        } else {
+            config.api_key.as_str()
+        };
+        let client = tern_provider::DeepSeekClient::new_openai_compat(
+            &provider_name,
+            &config.base_url,
+            key,
+            lookup_provider(&provider_name)
+                .map(|preset| preset.extra_headers_map())
+                .unwrap_or_default(),
+        );
+        let timeout = if is_local {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_secs(6)
+        };
+        if let Ok(Ok(remote)) =
+            tokio::time::timeout(timeout, tern_provider::fetch_models(&client)).await
+        {
+            for model in remote {
+                if seen.insert(model.id.clone()) {
+                    models.push(ModelWire {
+                        id: model.id,
+                        context_length: model.context_length,
+                        prompt_per_m: model.prompt_per_m,
+                        output_per_m: model.output_per_m,
+                        has_pricing: model.has_pricing,
+                        is_free: model.is_free,
+                        supports_vision: model.supports_vision,
+                    });
+                }
+            }
+        }
+    }
+
     if provider_name == "deepseek" && !config.pricing.is_empty() {
         let mut names: Vec<&String> = config.pricing.keys().collect();
         names.sort();
         for name in names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
             let pricing = &config.pricing[name];
             models.push(ModelWire {
                 id: name.clone(),
@@ -3113,36 +4187,36 @@ async fn handle_models(State(server): State<Server>) -> Response {
                 supports_vision: pricing.supports_vision,
             });
         }
-    } else {
-        let remote = fallback_models_for_provider(&provider_name);
-        let mut seen = std::collections::BTreeSet::new();
-        for model in remote {
-            if !seen.insert(model.id.clone()) {
-                continue;
-            }
-            models.push(ModelWire {
-                id: model.id,
-                context_length: model.context_length,
-                prompt_per_m: model.prompt_per_m,
-                output_per_m: model.output_per_m,
-                has_pricing: model.has_pricing,
-                is_free: model.is_free,
-                supports_vision: model.supports_vision,
-            });
-        }
-        if !current.is_empty() && !seen.contains(&current) {
-            let caps = default_model_capabilities(&current);
-            models.push(ModelWire {
-                id: current.clone(),
-                context_length: caps.context_window,
-                prompt_per_m: 0.0,
-                output_per_m: 0.0,
-                has_pricing: false,
-                is_free: current.to_ascii_lowercase().ends_with(":free"),
-                supports_vision: caps.supports_vision,
-            });
-        }
     }
+
+    for model in fallback_models_for_provider(&provider_name) {
+        if !seen.insert(model.id.clone()) {
+            continue;
+        }
+        models.push(ModelWire {
+            id: model.id,
+            context_length: model.context_length,
+            prompt_per_m: model.prompt_per_m,
+            output_per_m: model.output_per_m,
+            has_pricing: model.has_pricing,
+            is_free: model.is_free,
+            supports_vision: model.supports_vision,
+        });
+    }
+
+    if !current.is_empty() && !seen.contains(&current) {
+        let caps = default_model_capabilities(&current);
+        models.push(ModelWire {
+            id: current.clone(),
+            context_length: caps.context_window,
+            prompt_per_m: 0.0,
+            output_per_m: 0.0,
+            has_pricing: false,
+            is_free: current.to_ascii_lowercase().ends_with(":free"),
+            supports_vision: caps.supports_vision,
+        });
+    }
+
     json_response(
         StatusCode::OK,
         &json!({ "provider": provider_name, "models": models }),
@@ -3360,10 +4434,10 @@ async fn handle_subagent_transcript(State(server): State<Server>, request: Reque
         let parent_id = session.id();
         for child in children {
             let child_id = child.id();
-            if child_id == format!("{parent_id}.sub.{id}")
+            if child_id == id
+                || child_id == format!("{parent_id}.sub.{id}")
                 || child_id.ends_with(&format!(".sub.{id}"))
                 || child_id.ends_with(&format!(".{id}"))
-                || child_id.ends_with(id)
             {
                 for message in child.replay_messages() {
                     messages.push(json!({
@@ -3406,6 +4480,34 @@ async fn handle_subagent_cancel(State(server): State<Server>, request: Request) 
         .map(|manager| manager.cancel_one(id))
         .unwrap_or(false);
     json_response(StatusCode::OK, &json!({ "cancelled": cancelled }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SubagentSteerRequest {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: String,
+}
+
+async fn handle_subagent_steer(State(server): State<Server>, request: Request) -> Response {
+    let body: SubagentSteerRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let id = body.id.trim();
+    let text = body.text.trim();
+    if id.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "id is required");
+    }
+    if text.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "text is required");
+    }
+    let steered = server
+        .subagents()
+        .map(|manager| manager.steer(id, text))
+        .unwrap_or(false);
+    json_response(StatusCode::OK, &json!({ "steered": steered }))
 }
 
 async fn handle_todos(State(server): State<Server>) -> Response {

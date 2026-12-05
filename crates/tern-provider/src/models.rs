@@ -126,6 +126,7 @@ pub async fn fetch_models(client: &DeepSeekClient) -> Result<Vec<RemoteModel>, P
             retryable: false,
             provider: client.provider_name.clone(),
             context_too_long: false,
+            retry_after: None,
         }));
     }
 
@@ -303,6 +304,46 @@ pub fn fallback_models_for_provider(provider_name: &str) -> Vec<RemoteModel> {
     };
 
     match provider_name.trim().to_ascii_lowercase().as_str() {
+        "deepseek" => vec![
+            RemoteModel {
+                id: "deepseek-flash".into(),
+                name: "DeepSeek V4.1 Flash".into(),
+                context_length: 1_000_000,
+                prompt_per_m: 0.30,
+                output_per_m: 0.50,
+                has_pricing: true,
+                supports_vision: true,
+                ..RemoteModel::default()
+            },
+            RemoteModel {
+                id: "deepseek-v4-pro".into(),
+                name: "DeepSeek V4 Pro".into(),
+                context_length: 1_000_000,
+                prompt_per_m: 1.50,
+                output_per_m: 2.64,
+                has_pricing: true,
+                supports_vision: true,
+                ..RemoteModel::default()
+            },
+            RemoteModel {
+                id: "deepseek-chat".into(),
+                name: "DeepSeek Chat".into(),
+                context_length: 128_000,
+                prompt_per_m: 0.27,
+                output_per_m: 1.10,
+                has_pricing: true,
+                ..RemoteModel::default()
+            },
+            RemoteModel {
+                id: "deepseek-reasoner".into(),
+                name: "DeepSeek Reasoner".into(),
+                context_length: 128_000,
+                prompt_per_m: 0.55,
+                output_per_m: 2.19,
+                has_pricing: true,
+                ..RemoteModel::default()
+            },
+        ],
         "gemini" => vec![
             named(
                 "gemini-2.5-flash",
@@ -388,6 +429,20 @@ pub fn fallback_models_for_provider(provider_name: &str) -> Vec<RemoteModel> {
         "together" => vec![
             model("meta-llama/Llama-3.3-70B-Instruct-Turbo", 131_072),
             model("deepseek-ai/DeepSeek-V3", 131_072),
+        ],
+        "claude" | "anthropic" => vec![
+            RemoteModel {
+                supports_vision: true,
+                ..model("claude-sonnet-4-5", 200_000)
+            },
+            RemoteModel {
+                supports_vision: true,
+                ..model("claude-opus-4-1", 200_000)
+            },
+            RemoteModel {
+                supports_vision: true,
+                ..model("claude-haiku-4-5", 200_000)
+            },
         ],
         "ollama" => vec![
             free("qwen2.5-coder:14b", 32_768, false),
@@ -621,6 +676,7 @@ mod tests {
 
     #[test]
     fn fallback_model_lists_cover_presets() {
+        assert_eq!(fallback_models_for_provider("deepseek").len(), 4);
         assert_eq!(fallback_models_for_provider("gemini").len(), 3);
         assert_eq!(fallback_models_for_provider("openrouter").len(), 8);
         assert_eq!(fallback_models_for_provider("OPENAI").len(), 4);
@@ -630,7 +686,13 @@ mod tests {
         assert_eq!(fallback_models_for_provider("together").len(), 2);
         assert_eq!(fallback_models_for_provider("ollama").len(), 2);
         assert_eq!(fallback_models_for_provider("lmstudio").len(), 1);
+        assert_eq!(fallback_models_for_provider("claude").len(), 3);
+        assert_eq!(fallback_models_for_provider("anthropic").len(), 3);
         assert!(fallback_models_for_provider("nope").is_empty());
+
+        let claude = fallback_models_for_provider("claude");
+        assert_eq!(claude[0].id, "claude-sonnet-4-5");
+        assert!(claude[0].supports_vision);
 
         let openai = fallback_models_for_provider("openai");
         assert_eq!(openai[0].id, "gpt-4.1");

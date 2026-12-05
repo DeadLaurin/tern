@@ -388,6 +388,7 @@ fn agent_status_serializes_snake_case() {
         cost_usd: 0.25,
         error: "boom".to_string(),
         summary: "done".to_string(),
+        worktree_path: "/tmp/tern-wt-agent-1".to_string(),
     };
     let value = serde_json::to_value(&status).unwrap();
     for key in [

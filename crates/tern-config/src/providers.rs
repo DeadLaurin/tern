@@ -1,12 +1,46 @@
 //! Built-in provider presets and safe base URL → provider inference.
 //!
+//! Presets are grouped into two categories:
+//!
+//! * [`ProviderKind::Api`] — hosted OpenAI-compatible APIs that need a key.
+//! * [`ProviderKind::Local`] — local inference servers that need no key.
+//!
 //! Matching is always performed on the parsed URL host (and port), never on a
 //! substring, so hosts such as `https://evil.example/api.deepseek.com` cannot
 //! spoof a preset.
 
 use std::net::IpAddr;
 
+use serde::{Deserialize, Serialize};
 use url::Url;
+
+/// Category a built-in provider belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Hosted API accessed with an API key.
+    Api,
+    /// Local inference server.
+    Local,
+}
+
+impl ProviderKind {
+    /// Stable identifier used in configuration files and JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Local => "local",
+        }
+    }
+
+    /// Human-readable label shown in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Api => "API Providers",
+            Self::Local => "Local LLMs",
+        }
+    }
+}
 
 /// Describes a built-in model provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +63,10 @@ pub struct ProviderPreset {
     pub data_notice: &'static str,
     /// Extra HTTP headers required by the provider.
     pub extra_headers: &'static [(&'static str, &'static str)],
+    /// Category the provider belongs to.
+    pub kind: ProviderKind,
+    /// Documentation URL for the provider.
+    pub docs_url: &'static str,
 }
 
 impl ProviderPreset {
@@ -51,10 +89,11 @@ impl ProviderPreset {
 
 const NO_HEADERS: &[(&str, &str)] = &[];
 
-static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
+static BUILTIN_PROVIDERS: [ProviderPreset; 11] = [
+    // --- API Providers -----------------------------------------------------
     ProviderPreset {
         name: "deepseek",
-        display_name: "DeepSeek",
+        display_name: "DeepSeek API",
         base_url: "https://api.deepseek.com",
         env_var: "DEEPSEEK_API_KEY",
         default_model: "deepseek-flash",
@@ -62,6 +101,8 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
         free_tier: false,
         data_notice: "",
         extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://platform.deepseek.com",
     },
     ProviderPreset {
         name: "openrouter",
@@ -76,28 +117,8 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
             ("HTTP-Referer", "https://tern.disgusting.work"),
             ("X-Title", "tern"),
         ],
-    },
-    ProviderPreset {
-        name: "gemini",
-        display_name: "Google Gemini (Free Tier)",
-        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        env_var: "GEMINI_API_KEY",
-        default_model: "gemini-2.5-flash",
-        requires_key: true,
-        free_tier: true,
-        data_notice: "⚠ Free tier (no credit card, via aistudio.google.com): prompts may be used by Google to improve products — do not send secrets or proprietary code.",
-        extra_headers: NO_HEADERS,
-    },
-    ProviderPreset {
-        name: "groq",
-        display_name: "Groq (Free Tier)",
-        base_url: "https://api.groq.com/openai/v1",
-        env_var: "GROQ_API_KEY",
-        default_model: "llama-3.3-70b-versatile",
-        requires_key: true,
-        free_tier: true,
-        data_notice: "Free tier available (no credit card, via console.groq.com) with ultra-fast inference and per-minute rate limits.",
-        extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://openrouter.ai/docs",
     },
     ProviderPreset {
         name: "openai",
@@ -109,10 +130,38 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
         free_tier: false,
         data_notice: "",
         extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://platform.openai.com",
+    },
+    ProviderPreset {
+        name: "claude",
+        display_name: "Anthropic Claude",
+        base_url: "https://api.anthropic.com/v1",
+        env_var: "ANTHROPIC_API_KEY",
+        default_model: "claude-sonnet-4-5",
+        requires_key: true,
+        free_tier: false,
+        data_notice: "",
+        extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://console.anthropic.com",
+    },
+    ProviderPreset {
+        name: "gemini",
+        display_name: "Google Gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        env_var: "GEMINI_API_KEY",
+        default_model: "gemini-2.5-flash",
+        requires_key: true,
+        free_tier: true,
+        data_notice: "⚠ Free tier (no credit card, via aistudio.google.com): prompts may be used by Google to improve products — do not send secrets or proprietary code.",
+        extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://aistudio.google.com",
     },
     ProviderPreset {
         name: "xai",
-        display_name: "xAI",
+        display_name: "xAI (Grok)",
         base_url: "https://api.x.ai/v1",
         env_var: "XAI_API_KEY",
         default_model: "grok-3",
@@ -120,6 +169,22 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
         free_tier: false,
         data_notice: "",
         extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://console.x.ai",
+    },
+    // Additional API providers kept for backwards compatibility.
+    ProviderPreset {
+        name: "groq",
+        display_name: "Groq (Free Tier)",
+        base_url: "https://api.groq.com/openai/v1",
+        env_var: "GROQ_API_KEY",
+        default_model: "llama-3.3-70b-versatile",
+        requires_key: true,
+        free_tier: true,
+        data_notice: "Free tier available (no credit card, via console.groq.com) with ultra-fast inference and per-minute rate limits.",
+        extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://console.groq.com",
     },
     ProviderPreset {
         name: "mistral",
@@ -131,6 +196,8 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
         free_tier: false,
         data_notice: "",
         extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://console.mistral.ai",
     },
     ProviderPreset {
         name: "together",
@@ -142,10 +209,13 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
         free_tier: false,
         data_notice: "",
         extra_headers: NO_HEADERS,
+        kind: ProviderKind::Api,
+        docs_url: "https://api.together.xyz",
     },
+    // --- Local LLMs --------------------------------------------------------
     ProviderPreset {
         name: "ollama",
-        display_name: "Ollama",
+        display_name: "Ollama (Local)",
         base_url: "http://localhost:11434/v1",
         env_var: "",
         default_model: "qwen2.5-coder:14b",
@@ -153,10 +223,12 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
         free_tier: false,
         data_notice: "Local only — prompts stay on your machine.",
         extra_headers: NO_HEADERS,
+        kind: ProviderKind::Local,
+        docs_url: "https://ollama.com",
     },
     ProviderPreset {
         name: "lmstudio",
-        display_name: "LM Studio",
+        display_name: "LM Studio (Local)",
         base_url: "http://localhost:1234/v1",
         env_var: "",
         default_model: "local-model",
@@ -164,6 +236,8 @@ static BUILTIN_PROVIDERS: [ProviderPreset; 10] = [
         free_tier: false,
         data_notice: "Local only — prompts stay on your machine.",
         extra_headers: NO_HEADERS,
+        kind: ProviderKind::Local,
+        docs_url: "https://lmstudio.ai",
     },
 ];
 
@@ -175,12 +249,32 @@ pub fn builtin_providers() -> &'static [ProviderPreset] {
     &BUILTIN_PROVIDERS
 }
 
-/// Finds a preset by name, case-insensitively.
+/// Resolves an alias to the canonical built-in provider name.
+///
+/// Returns `None` when `name` is not an alias; callers should then fall back to
+/// a direct preset lookup.
+fn canonical_alias(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "anthropic" => Some("claude"),
+        _ => None,
+    }
+}
+
+/// Finds a preset by name or alias, case-insensitively.
 pub fn lookup_provider(name: &str) -> Option<&'static ProviderPreset> {
     let name = name.trim();
+    let canonical = canonical_alias(name).unwrap_or(name);
     BUILTIN_PROVIDERS
         .iter()
-        .find(|preset| preset.name.eq_ignore_ascii_case(name))
+        .find(|preset| preset.name.eq_ignore_ascii_case(canonical))
+}
+
+/// Returns every preset of the given category, in declaration order.
+pub fn providers_by_kind(kind: ProviderKind) -> Vec<&'static ProviderPreset> {
+    BUILTIN_PROVIDERS
+        .iter()
+        .filter(|preset| preset.kind == kind)
+        .collect()
 }
 
 /// Order in which hosts are matched when inferring a provider from a base URL.
@@ -188,6 +282,7 @@ const PRESET_INFERENCE_ORDER: &[&str] = &[
     "gemini",
     "openrouter",
     "openai",
+    "claude",
     "groq",
     "xai",
     "mistral",
@@ -299,7 +394,7 @@ mod tests {
 
     #[test]
     fn builtin_providers_match_specification() {
-        let want = [
+        let api = [
             (
                 "deepseek",
                 "https://api.deepseek.com",
@@ -317,22 +412,6 @@ mod tests {
                 true,
             ),
             (
-                "gemini",
-                "https://generativelanguage.googleapis.com/v1beta/openai",
-                "GEMINI_API_KEY",
-                "gemini-2.5-flash",
-                true,
-                true,
-            ),
-            (
-                "groq",
-                "https://api.groq.com/openai/v1",
-                "GROQ_API_KEY",
-                "llama-3.3-70b-versatile",
-                true,
-                true,
-            ),
-            (
                 "openai",
                 "https://api.openai.com/v1",
                 "OPENAI_API_KEY",
@@ -341,12 +420,36 @@ mod tests {
                 false,
             ),
             (
+                "claude",
+                "https://api.anthropic.com/v1",
+                "ANTHROPIC_API_KEY",
+                "claude-sonnet-4-5",
+                true,
+                false,
+            ),
+            (
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "GEMINI_API_KEY",
+                "gemini-2.5-flash",
+                true,
+                true,
+            ),
+            (
                 "xai",
                 "https://api.x.ai/v1",
                 "XAI_API_KEY",
                 "grok-3",
                 true,
                 false,
+            ),
+            (
+                "groq",
+                "https://api.groq.com/openai/v1",
+                "GROQ_API_KEY",
+                "llama-3.3-70b-versatile",
+                true,
+                true,
             ),
             (
                 "mistral",
@@ -364,27 +467,15 @@ mod tests {
                 true,
                 false,
             ),
-            (
-                "ollama",
-                "http://localhost:11434/v1",
-                "",
-                "qwen2.5-coder:14b",
-                false,
-                false,
-            ),
-            (
-                "lmstudio",
-                "http://localhost:1234/v1",
-                "",
-                "local-model",
-                false,
-                false,
-            ),
+        ];
+        let local = [
+            ("ollama", "http://localhost:11434/v1", "qwen2.5-coder:14b"),
+            ("lmstudio", "http://localhost:1234/v1", "local-model"),
         ];
 
-        let providers = builtin_providers();
-        assert_eq!(providers.len(), want.len());
-        for (preset, expected) in providers.iter().zip(want) {
+        let api_presets = providers_by_kind(ProviderKind::Api);
+        assert_eq!(api_presets.len(), api.len());
+        for (preset, expected) in api_presets.iter().zip(api) {
             let (name, base_url, env_var, default_model, requires_key, free_tier) = expected;
             assert_eq!(preset.name, name);
             assert_eq!(preset.base_url, base_url);
@@ -397,7 +488,40 @@ mod tests {
                 "{} has no display name",
                 preset.name
             );
+            assert!(!preset.docs_url.is_empty(), "{} has no docs", preset.name);
         }
+
+        let local_presets = providers_by_kind(ProviderKind::Local);
+        assert_eq!(local_presets.len(), local.len());
+        for (preset, expected) in local_presets.iter().zip(local) {
+            let (name, base_url, default_model) = expected;
+            assert_eq!(preset.name, name);
+            assert_eq!(preset.base_url, base_url);
+            assert_eq!(preset.default_model, default_model);
+            assert_eq!(preset.env_var, "");
+            assert!(!preset.requires_key);
+        }
+
+        assert_eq!(builtin_providers().len(), api.len() + local.len());
+    }
+
+    #[test]
+    fn provider_kind_helpers() {
+        assert_eq!(ProviderKind::Api.as_str(), "api");
+        assert_eq!(ProviderKind::Local.as_str(), "local");
+        assert_eq!(ProviderKind::Api.label(), "API Providers");
+        assert_eq!(ProviderKind::Local.label(), "Local LLMs");
+
+        assert_eq!(
+            serde_json::to_string(&ProviderKind::Api).unwrap(),
+            "\"api\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProviderKind::Local).unwrap(),
+            "\"local\""
+        );
+        let parsed: ProviderKind = serde_json::from_str("\"local\"").unwrap();
+        assert_eq!(parsed, ProviderKind::Local);
     }
 
     #[test]
@@ -426,6 +550,38 @@ mod tests {
     }
 
     #[test]
+    fn lookup_provider_resolves_aliases() {
+        let cases = [
+            ("anthropic", "claude"),
+            ("Anthropic", "claude"),
+            ("claude", "claude"),
+        ];
+        for (alias, want) in cases {
+            let preset = lookup_provider(alias).unwrap_or_else(|| panic!("missing {alias}"));
+            assert_eq!(preset.name, want, "{alias}");
+        }
+    }
+
+    #[test]
+    fn removed_cli_subscription_presets_are_gone() {
+        for name in [
+            "claude-code",
+            "claude_code",
+            "claudecode",
+            "codex",
+            "antigravity",
+            "agy",
+        ] {
+            assert!(lookup_provider(name).is_none(), "{name}");
+        }
+        assert!(
+            builtin_providers()
+                .iter()
+                .all(|p| p.kind == ProviderKind::Api || !p.requires_key)
+        );
+    }
+
+    #[test]
     fn infer_provider_from_base_url_matches_hosts_only() {
         let cases = [
             ("", "deepseek"),
@@ -433,10 +589,13 @@ mod tests {
             ("https://api.deepseek.com", "deepseek"),
             ("https://openrouter.ai/api/v1", "openrouter"),
             ("https://api.openai.com/v1", "openai"),
+            ("https://api.anthropic.com/v1", "claude"),
+            ("https://api.anthropic.com", "claude"),
             ("https://api.groq.com/openai/v1", "groq"),
             ("https://api.x.ai/v1", "xai"),
             ("https://api.mistral.ai/v1", "mistral"),
             ("https://api.together.xyz/v1", "together"),
+            ("cli://claude-code", "custom"),
             ("http://localhost:11434/v1", "ollama"),
             ("http://127.0.0.1:11434/v1", "ollama"),
             ("http://localhost:1234/v1", "lmstudio"),
@@ -455,6 +614,8 @@ mod tests {
             ("https://evil.example/?next=api.deepseek.com", "custom"),
             ("https://evil.example/openrouter.ai/v1", "custom"),
             ("https://evil.example/api.openai.com", "custom"),
+            ("https://evil.example/api.anthropic.com", "custom"),
+            ("https://api.anthropic.com.evil.example", "custom"),
             ("http://localhost.evil.example:11434/v1", "custom"),
             ("https://evil.example/127.0.0.1:11434/v1", "custom"),
             ("https://evil.example#api.deepseek.com", "custom"),
@@ -485,6 +646,12 @@ mod tests {
                 "https://openrouter.ai.evil.example/api/v1",
                 false,
             ),
+            ("claude", "https://api.anthropic.com/v1", true),
+            ("anthropic", "https://api.anthropic.com/v1", true),
+            ("claude", "https://api.anthropic.com.evil.example/v1", false),
+            ("claude-code", "cli://claude-code", false),
+            ("codex", "cli://codex", false),
+            ("antigravity", "cli://antigravity", false),
             ("ollama", "http://127.0.0.1:11434/v1", true),
             ("ollama", "http://localhost:9999/v1", false),
             ("ollama", "https://localhost:11434/v1", false),

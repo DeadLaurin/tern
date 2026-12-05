@@ -30,6 +30,20 @@ pub const DEFAULT_SEARCH_RESULTS: usize = 8;
 pub const MAX_SEARCH_RESULTS: usize = 20;
 /// Default backend when none is configured.
 pub const DEFAULT_SEARCH_BACKEND: &str = tern_web::search::BACKEND_DUCKDUCKGO;
+/// Hard ceiling for a model-supplied `max_chars` value.
+///
+/// A prompt-injected page must not be able to make the fetcher allocate
+/// gigabytes by asking for a huge output buffer.
+pub const MAX_OUTPUT_CHARS_CAP: usize = DEFAULT_MAX_OUTPUT_CHARS * 4;
+
+/// Resolves a requested output size to a safe, bounded value.
+fn clamp_max_chars(requested: usize) -> usize {
+    if requested == 0 {
+        DEFAULT_MAX_OUTPUT_CHARS
+    } else {
+        requested.min(MAX_OUTPUT_CHARS_CAP)
+    }
+}
 
 const WEB_SEARCH_DESCRIPTION: &str = "Search the public web and return titles, URLs and snippets. Use focused queries; follow up with web_fetch on the most relevant URLs.";
 const WEB_FETCH_DESCRIPTION: &str = "Fetch a public URL and return its content converted to Markdown, together with the final URL, status and title.";
@@ -279,7 +293,7 @@ impl Tool for WebFetchTool {
 
         let mut options = self.options.clone();
         if parsed.max_chars > 0 {
-            options.max_output_chars = parsed.max_chars;
+            options.max_output_chars = clamp_max_chars(parsed.max_chars);
         }
         if options.max_output_chars == 0 {
             options.max_output_chars = DEFAULT_MAX_OUTPUT_CHARS;
@@ -355,6 +369,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("invalid arguments"), "{err}");
+    }
+
+    #[test]
+    fn max_chars_is_clamped_to_a_safe_ceiling() {
+        assert_eq!(clamp_max_chars(0), DEFAULT_MAX_OUTPUT_CHARS);
+        assert_eq!(clamp_max_chars(1_000), 1_000);
+        assert_eq!(clamp_max_chars(MAX_OUTPUT_CHARS_CAP), MAX_OUTPUT_CHARS_CAP);
+        assert_eq!(
+            clamp_max_chars(usize::MAX),
+            MAX_OUTPUT_CHARS_CAP,
+            "prompt-supplied sizes must never reach the allocator unbounded"
+        );
     }
 
     #[tokio::test]

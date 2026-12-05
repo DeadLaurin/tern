@@ -327,6 +327,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2256,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "tern-acp"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2274,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "tern-agent"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2302,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "tern-checkpoint"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2316,12 +2325,13 @@ dependencies = [
 
 [[package]]
 name = "tern-cli"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
  "clap",
+ "clap_complete",
  "flate2",
  "hex",
  "reqwest",
@@ -2355,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "tern-config"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -2372,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "tern-context"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "ignore",
@@ -2387,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "tern-ext"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -2401,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "tern-integrations"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "regex",
  "serde",
@@ -2416,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "tern-permission"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "regex",
  "serde",
@@ -2429,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "tern-provider"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2438,6 +2448,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -2446,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "tern-safepath"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -2454,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "tern-serve"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2463,6 +2474,7 @@ dependencies = [
  "hex",
  "http",
  "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
  "subtle",
@@ -2491,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "tern-session"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "fs2",
@@ -2505,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "tern-subagent"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2528,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "tern-theme"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "tempfile",
  "tern-safepath",
@@ -2537,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "tern-tools"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "globset",
@@ -2557,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "tern-tui"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2588,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "tern-web"
-version = "0.9.4"
+version = "1.0.0"
 dependencies = [
  "regex",
  "reqwest",
@@ -2654,7 +2666,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

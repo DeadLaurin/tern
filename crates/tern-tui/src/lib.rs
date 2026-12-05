@@ -61,8 +61,9 @@ pub use agents_panel::{AgentPeekModal, AgentsModal};
 pub use app::{
     App, AppMsg, BalanceFetcher, BoolHook, ClipboardWriter, Entry, EntryKind, Layout,
     PendingApproval, PendingAsk, QueuedMessage, SetupCallback, SidebarHit, StatusAction, StatusHit,
-    SteerHandler, SubagentCanceller, SubagentMessage, TabAction, TabHit, ThinkingMode, ToolsMode,
-    TuiOptions, TurnReport, TurnRequest, TurnSpawner, UpdateChecker, ValueHook,
+    SteerHandler, SubagentCanceller, SubagentMessage, SubagentSteerer, TabAction, TabHit,
+    ThinkingMode, ToolsMode, TuiOptions, TurnReport, TurnRequest, TurnSpawner, UpdateChecker,
+    ValueHook,
 };
 pub use approvals::{ApprovalCard, ApprovalDecision, AskCard, AskResolution};
 pub use clipboard::{ClipboardError, ClipboardMethod, ClipboardOptions, Platform};
@@ -75,10 +76,13 @@ pub use git_panel::{GitAction, GitModal};
 pub use markdown::{MarkdownOptions, render as render_markdown};
 pub use modals::{Modal, ModalAction};
 pub use panels::{
-    HelpModal, McpModal, McpServerRow, ModelChoice, ModelModal, ModelSort, PanelView, RewindModal,
-    RewindTurn, SessionRow, SessionsModal, SkillRow, SkillsModal, TextModal,
+    AccountDraft, AccountRow, AccountsAction, AccountsModal, HelpModal, McpModal, McpServerRow,
+    ModelChoice, ModelModal, ModelSort, PanelView, RewindModal, RewindTurn, SessionRow,
+    SessionsModal, SkillRow, SkillsModal, StatsData, StatsModal, StatsSession, StatsTab, TextModal,
 };
-pub use setup_modal::{ProviderOption, SetupAction, SetupModal, SetupResult, SetupStep};
+pub use setup_modal::{
+    ProviderOption, SetupAction, SetupModal, SetupResult, SetupStep, provider_options,
+};
 pub use sidebar::{AgentRow, GitFile, GitSummary, JobRow, SidebarState, SidebarTarget};
 pub use styles::{Palette, Styles, ThemeBase};
 
@@ -132,7 +136,7 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
     app.set_todos(todos.clone());
 
     // --- Agent and sub-agents -------------------------------------------
-    let provider = build_provider(&opts.config);
+    let provider = build_provider_with_config_dir(&opts.config, opts.config_dir.as_deref());
     let lsp = Arc::new(tern_tools::LspManager::new(opts.work_dir.clone()));
     let registry = tern_tools::Registry::with_lsp(lsp.clone());
     let sandbox = if opts.config.sandbox {
@@ -343,6 +347,10 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
             cancel_subagents.cancel_all();
         }
     }));
+    let steer_subagents = subagent_manager.clone();
+    app.set_subagent_steerer(Arc::new(move |id: &str, message: &str| {
+        steer_subagents.steer(id, message)
+    }));
     let super_agent = agent.clone();
     let super_subagents = subagent_manager.clone();
     app.set_super_yolo_hook(Arc::new(move |enabled: bool| {
@@ -413,6 +421,19 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
             crossterm::event::EnableBracketedPaste
         );
     }
+    // A panic must never leave the user's terminal in mouse-tracking or
+    // bracketed-paste mode. Keep the previous hook so the panic message still
+    // prints normally after the modes are restored.
+    let previous_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut stdout = std::io::stdout();
+        let _ = crossterm::execute!(
+            stdout,
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableBracketedPaste
+        );
+        previous_panic_hook(info);
+    }));
     let mut mouse_captured = true;
     let mut events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
@@ -431,7 +452,21 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
             }
             message = rx.recv() => {
                 match message {
-                    Some(message) => app.handle_msg(message),
+                    Some(message) => {
+                        app.handle_msg(message);
+                        // Coalesce any burst of ready backend messages before
+                        // the next full-screen redraw (fast token streams).
+                        let mut drained = 0;
+                        while drained < 64 {
+                            match rx.try_recv() {
+                                Ok(next) => {
+                                    app.handle_msg(next);
+                                    drained += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     None => break Ok(()),
                 }
             }
@@ -500,18 +535,176 @@ fn normalize_options(opts: &mut TuiOptions) {
     }
     // The interactive binary always restores the prompt history.
     opts.load_history = true;
-    let requires_key = tern_config::providers::lookup_provider(&opts.config.provider)
-        .map(|preset| preset.requires_key)
-        .unwrap_or(true);
-    if requires_key && opts.config.api_key.trim().is_empty() {
+    // Local providers are keyless: only prompt for setup when the resolved
+    // provider actually requires an API key.
+    let preset = tern_config::providers::lookup_provider(&opts.config.provider);
+    let requires_key = preset.map(|preset| preset.requires_key).unwrap_or(true);
+    let local = !requires_key || is_loopback_base_url(&opts.config.base_url);
+    if !local && opts.config.api_key.trim().is_empty() {
         opts.needs_setup = true;
     }
 }
 
-pub(crate) fn build_provider(
+/// Reports whether `raw_url` targets a loopback host (local inference server).
+fn is_loopback_base_url(raw_url: &str) -> bool {
+    tern_provider::is_loopback_url(raw_url)
+}
+
+/// The concrete client chosen for a configuration.
+#[derive(Debug)]
+pub(crate) enum BuiltProvider {
+    /// Native Anthropic Messages API client.
+    Anthropic(tern_provider::AnthropicClient),
+    /// OpenAI-compatible HTTP client.
+    Compat(tern_provider::DeepSeekClient),
+}
+
+impl BuiltProvider {
+    fn into_dyn(self) -> Arc<dyn tern_provider::Provider> {
+        match self {
+            Self::Anthropic(client) => Arc::new(client),
+            Self::Compat(client) => Arc::new(client),
+        }
+    }
+}
+
+/// The provider name after alias resolution (`anthropic` → `claude`).
+fn canonical_provider_name(config: &tern_config::Config) -> String {
+    tern_config::providers::lookup_provider(&config.provider)
+        .map(|preset| preset.name.to_string())
+        .unwrap_or_else(|| config.provider.trim().to_ascii_lowercase())
+}
+
+/// Selects and builds the concrete provider for `config`.
+pub(crate) fn select_provider(config: &tern_config::Config) -> Option<BuiltProvider> {
+    let preset = tern_config::providers::lookup_provider(&config.provider);
+    let requires_key = preset.map(|preset| preset.requires_key).unwrap_or(true);
+    let api_key = config.api_key.trim();
+    if requires_key && api_key.is_empty() && !is_loopback_base_url(&config.base_url) {
+        return None;
+    }
+    let name = canonical_provider_name(config);
+    if name == "claude" {
+        return Some(BuiltProvider::Anthropic(
+            tern_provider::AnthropicClient::new(api_key, config.base_url.trim()),
+        ));
+    }
+    let headers = preset
+        .map(|preset| preset.extra_headers_map())
+        .unwrap_or_default();
+    Some(BuiltProvider::Compat(
+        tern_provider::DeepSeekClient::new_openai_compat(&name, &config.base_url, api_key, headers),
+    ))
+}
+
+pub fn build_provider(config: &tern_config::Config) -> Option<Arc<dyn tern_provider::Provider>> {
+    build_provider_with_config_dir(config, tern_config::config_dir().ok().as_deref())
+}
+
+/// Builds a provider using an explicit tern config directory (for accounts).
+///
+/// When the account store has accounts for the active provider, one provider is
+/// built per account. Two or more accounts are wrapped in a
+/// [`tern_provider::FailoverProvider`] ordered by the sticky active account and
+/// priority. Failover events are persisted back into the account store.
+pub(crate) fn build_provider_with_config_dir(
     config: &tern_config::Config,
+    config_dir: Option<&std::path::Path>,
 ) -> Option<Arc<dyn tern_provider::Provider>> {
-    build_balance_client(config).map(|client| Arc::new(client) as Arc<dyn tern_provider::Provider>)
+    if let Some(dir) = config_dir
+        && let Ok(store) = tern_config::load_account_store(dir)
+    {
+        let name = canonical_provider_name(config);
+        let chain = store.enabled_failover_chain(&name);
+        if !chain.is_empty() {
+            let candidates: Vec<tern_provider::FailoverCandidate> = chain
+                .iter()
+                .filter_map(|account| build_account_candidate(config, &name, account))
+                .collect();
+            if candidates.len() == 1 {
+                return candidates
+                    .into_iter()
+                    .next()
+                    .map(|candidate| candidate.provider);
+            }
+            if !candidates.is_empty() {
+                let auto = store.is_auto_failover(&name);
+                let mut provider = tern_provider::FailoverProvider::new(name.clone(), candidates)
+                    .with_auto_failover(auto);
+                if auto {
+                    let state_dir = dir.to_path_buf();
+                    let state_provider = name.clone();
+                    provider = provider.with_on_failover(Arc::new(move |event| {
+                        let _ = tern_config::mark_account_cooldown(
+                            &state_dir,
+                            &state_provider,
+                            &event.from_account_id,
+                            &event.cooldown_until,
+                            &event.reason,
+                        );
+                        let _ = tern_config::set_active_account(
+                            &state_dir,
+                            &state_provider,
+                            &event.to_account_id,
+                        );
+                    }));
+                }
+                return Some(Arc::new(provider));
+            }
+        }
+    }
+    select_provider(config).map(BuiltProvider::into_dyn)
+}
+
+fn build_account_candidate(
+    config: &tern_config::Config,
+    provider_name: &str,
+    account: &tern_config::ProviderAccount,
+) -> Option<tern_provider::FailoverCandidate> {
+    let api_key = if account.api_key.trim().is_empty() {
+        config.api_key.trim().to_string()
+    } else {
+        account.api_key.trim().to_string()
+    };
+    let base_url = if account.base_url.trim().is_empty() {
+        config.base_url.trim().to_string()
+    } else {
+        account.base_url.trim().to_string()
+    };
+    let provider: Arc<dyn tern_provider::Provider> = if provider_name == "claude" {
+        if api_key.is_empty() {
+            return None;
+        }
+        Arc::new(tern_provider::AnthropicClient::new(api_key, &base_url))
+    } else {
+        let preset = tern_config::providers::lookup_provider(provider_name);
+        let requires_key = preset.map(|preset| preset.requires_key).unwrap_or(true);
+        if requires_key && api_key.is_empty() && !is_loopback_base_url(&base_url) {
+            return None;
+        }
+        let headers = preset
+            .map(|preset| preset.extra_headers_map())
+            .unwrap_or_default();
+        Arc::new(tern_provider::DeepSeekClient::new_openai_compat(
+            provider_name,
+            &base_url,
+            &api_key,
+            headers,
+        ))
+    };
+    let label = if account.label.trim().is_empty() {
+        account.id.clone()
+    } else {
+        account.label.clone()
+    };
+    let mut candidate = tern_provider::FailoverCandidate::new(account.id.clone(), label, provider);
+    candidate.cooldown_until = account
+        .cooldown_until
+        .as_deref()
+        .and_then(|until| chrono::DateTime::parse_from_rfc3339(until.trim()).ok())
+        .map(|until| until.with_timezone(&chrono::Utc));
+    candidate.cooldown_reason = account.cooldown_reason.clone();
+    Some(candidate)
 }
 
 /// Builds the concrete provider client used for balance polling.
@@ -521,7 +714,7 @@ pub(crate) fn build_balance_client(
     let preset = tern_config::providers::lookup_provider(&config.provider);
     let requires_key = preset.map(|preset| preset.requires_key).unwrap_or(true);
     let api_key = config.api_key.trim();
-    if requires_key && api_key.is_empty() {
+    if requires_key && api_key.is_empty() && !is_loopback_base_url(&config.base_url) {
         return None;
     }
     let headers = preset
@@ -668,6 +861,94 @@ mod tests {
         config.provider = "ollama".to_string();
         config.api_key.clear();
         assert!(build_balance_client(&config).is_some());
+    }
+
+    #[test]
+    fn build_provider_selects_anthropic_for_claude() {
+        let mut config = tern_config::Config {
+            provider: "claude".to_string(),
+            api_key: "sk-ant-test".to_string(),
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            ..tern_config::Config::default()
+        };
+        match select_provider(&config).expect("anthropic provider") {
+            BuiltProvider::Anthropic(client) => {
+                assert_eq!(client.api_key, "sk-ant-test");
+                assert_eq!(client.base_url, "https://api.anthropic.com/v1");
+            }
+            other => panic!("expected AnthropicClient, got {other:?}"),
+        }
+        // The alias resolves to the same native client.
+        config.provider = "anthropic".to_string();
+        assert!(matches!(
+            select_provider(&config),
+            Some(BuiltProvider::Anthropic(_))
+        ));
+    }
+
+    #[test]
+    fn build_provider_uses_compat_client_for_api_and_local_providers() {
+        for name in ["deepseek", "openrouter", "gemini", "ollama", "lmstudio"] {
+            let preset = tern_config::providers::lookup_provider(name).expect("preset");
+            let config = tern_config::Config {
+                provider: name.to_string(),
+                api_key: if preset.requires_key {
+                    "sk-test".to_string()
+                } else {
+                    String::new()
+                },
+                base_url: preset.base_url.to_string(),
+                ..tern_config::Config::default()
+            };
+            assert!(
+                matches!(select_provider(&config), Some(BuiltProvider::Compat(_))),
+                "expected a compat client for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_base_url_does_not_require_a_key_or_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = TuiOptions::default()
+            .with_work_dir(dir.path())
+            .with_config_dir(dir.path());
+        opts.config.provider = "custom".to_string();
+        opts.config.base_url = "http://127.0.0.1:8000/v1".to_string();
+        opts.config.api_key.clear();
+        opts.needs_setup = false;
+        normalize_options(&mut opts);
+        assert!(!opts.needs_setup);
+        assert!(matches!(
+            select_provider(&opts.config),
+            Some(BuiltProvider::Compat(_))
+        ));
+    }
+
+    #[test]
+    fn local_provider_does_not_force_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = TuiOptions::default()
+            .with_work_dir(dir.path())
+            .with_config_dir(dir.path());
+        opts.config.provider = "ollama".to_string();
+        opts.config.api_key.clear();
+        opts.needs_setup = false;
+        normalize_options(&mut opts);
+        assert!(!opts.needs_setup);
+    }
+
+    #[test]
+    fn hosted_provider_without_key_forces_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = TuiOptions::default()
+            .with_work_dir(dir.path())
+            .with_config_dir(dir.path());
+        opts.config.provider = "deepseek".to_string();
+        opts.config.api_key.clear();
+        opts.needs_setup = false;
+        normalize_options(&mut opts);
+        assert!(opts.needs_setup);
     }
 
     #[test]

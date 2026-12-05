@@ -4,6 +4,73 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.0] - 2026-12-06
+
+`tern` reaches **v1.0.0** — a major milestone combining a **32% smaller single native Rust binary** (`12.2 MiB`), **O(1) cached TUI streaming**, a **visual 3-tab `/stats` analytics dashboard**, **categorized multi-provider support with native Anthropic Claude**, **multi-account automatic rate-limit failover**, **built-in Whisper voice input**, **enriched T3 Code ACP integration**, **direct sub-agent steering & git worktree isolation**, **shell completions**, and a comprehensive **18-crate security & reliability audit** (`1,303` passing tests, `0` clippy warnings under `-D warnings`).
+
+### Added
+
+- **Visual 3-Tab `/stats` Dashboard — Session & Entire Environment (`tern-session`, `tern-serve`, `tern-tui`, `tern-cli`, `tern-acp`)**:
+  - **Environment-wide analytics (`tern-session`)**: 14-day zero-filled UTC daily token/cost timeseries, per-provider attribution (`SessionMeta.provider` + `infer_provider_from_model`), top 12 tools with error rates, total sub-agent counts, and estimated prompt-cache savings (`estimated_cache_savings_usd`).
+  - **Web UI SVG `/stats` (`GET /api/stats/full`)**: wide 3-tab dashboard with zero external JS/chart dependencies (pure inline SVG, dark & light themes):
+    1. *This Session*: KPI cards, SVG cache-hit ring, per-tool bars with error badges, and per-subagent cost/token bars.
+    2. *Entire Environment*: hero KPIs, 14-day stacked prompt/cached/completion SVG bar chart with hover tooltips (plus clean zero-activity empty state), provider breakdown, model bars, and top tools.
+    3. *Providers & Accounts*: per-provider spend/usage, masked API account status, cooldown indicators, and auto-failover controls.
+  - **TUI `/stats` (`StatsModal`)**: interactive 3-tab terminal dashboard (`Tab`/`←`/`→`/`1`–`3`) with 14-day Unicode sparkline (`▁▂▃▄▅▆▇█`), bar charts, and live scrolling.
+  - **CLI `tern stats`**: expanded terminal dashboard with 14-day sparkline, By Provider, Top Tools, Cache Savings, Models, Recent Sessions, and rich `--json`.
+- **Categorized Providers + Native Anthropic Claude Messages API (`tern-config`, `tern-provider`, `tern-serve`, `tern-tui`, `tern-cli`)**:
+  - Grouped all providers cleanly into **API Providers** (`deepseek`, `openrouter`, `openai`, `claude` / alias `anthropic`, `gemini`, `xai`, `groq`, `mistral`, `together`) and **Local LLMs & Custom** (`ollama`, `lmstudio`, custom OpenAI-compatible).
+  - Added native **`AnthropicClient`** (`/v1/messages` SSE streaming, `tool_use` JSON deltas, extended thinking deltas, `cache_control: ephemeral` on system prompt & last tool, accurate Anthropic prompt/cache token accounting, and cancel-aware retries).
+  - Upgraded `/models` across both TUI and Web UI to build full provider-scoped catalogs and fetch live `GET /models` for OpenAI-compatible endpoints (OpenRouter `:free`, OpenAI, Gemini, xAI, Ollama, LM Studio, DeepSeek), added `/models` alias for `/model`, and fixed `r` in TUI `/models` to refresh in place.
+  - Added one-click **Provider Logout** across Web UI (`POST /api/provider/logout`), TUI (`/logout [provider]` and `x`/`Ctrl+X` inside `/provider` with a visible in-modal notice), and CLI (`tern providers logout <provider> [--account <id>]`).
+- **Multi-Account Pools & Automatic Usage-Limit Failover (`tern-config`, `tern-provider`, `tern-serve`, `tern-tui`, `tern-cli`)**:
+  - Added atomic `0600` multi-account store (`~/.config/tern/accounts.toml`) supporting multiple labeled API keys per provider with priority ordering, masked display (`••••1234`), persisted cooldown timestamps, and per-provider `auto_failover` toggles.
+  - Added **`FailoverProvider`** (`tern-provider`): automatically puts an account into cooldown (honoring `Retry-After` when provided) and seamlessly fails over to the next healthy account on HTTP `429`/`529` or quota/rate-limit errors — with `max_retries(0)` per candidate in multi-account pools for instant (<100 ms) takeover.
+  - Managed everywhere via Web UI (**Accounts & Failover** modal, `/accounts`, `/api/accounts*`), TUI (`/accounts` interactive `AccountsModal` with `←`/`→`/`Tab` provider switcher), and CLI (`tern accounts [list|add|logout|use|failover|reset-cooldown|remove]`).
+- **Built-In Whisper Voice Input for `tern serve` (`tern-serve`)**:
+  - Added **`POST /api/transcribe`** (10 MiB limit, pure-Rust RFC 7578 multipart builder) supporting **Groq Whisper** (`GROQ_API_KEY` → `whisper-large-v3-turbo`), **OpenAI Whisper** (`OPENAI_API_KEY` → `whisper-1`), and custom/local Whisper servers (`TERN_STT_URL`).
+  - Eliminates the browser `"Voice input: network"` error in Brave, Arc, Firefox, Electron/T3 Code Preview, and LAN HTTP tabs by automatically recording with `MediaRecorder` when Whisper STT is configured, with clean single-flight guards, reliable microphone track teardown, and helpful guidance when falling back to browser `SpeechRecognition`.
+- **Direct Sub-Agent Steering & Detached Git Worktree Isolation (`tern-subagent`, `tern-tui`, `tern-serve`)**:
+  - Added `SteeringQueue`, `Manager::steer(agent_id, message)`, `POST /api/subagents/steer`, and direct composer steering while viewing any active sub-agent tab in both TUI and Web UI (`Esc` returns to `Main`).
+  - Added `isolation: "worktree"` to `task` sub-agents for detached git worktrees with RAII `Drop` cleanup, automatic dirty-worktree retention, and per-path write locking.
+- **Interactive TUI & Web UI Productivity Upgrades (`tern-tui`, `tern-serve`)**:
+  - **Delete All Sessions** in `/sessions`: press **`D`** (Shift+D, two-step `y/n` confirmation) or run `/sessions clear` / `/sessions delete-all` in TUI (matching Web UI's `Clear all` button).
+  - **Turn-Level Edit & Fork**: press **`e`** in TUI `/rewind` or hover **`✎ Edit & fork`** on user turns in Web UI (touch-visible on mobile) to restore files to that checkpoint, fork the conversation, and prefill the exact prompt.
+  - **Interactive `/jobs`, `/memory`, and syntax-colored `/diff`** modals in TUI, plus syntax-colored diffs (`renderColoredDiff`) in Web UI.
+- **Optimized T3 Code / ACP Integration & Playbook (`tern-acp`, `tern-cli`, `docs/USE_CASES.md`)**:
+  - Enriched ACP `session/stats` with `provider`, `model`, live `sessionBreakdown`, and full environment analytics (`EstimatedCacheSavingsUSD`, `Daily`, `Providers`, `TopTools`, per-session `Provider`) while preserving 100% backward-compatible Go field names.
+  - Wired active provider model catalogs into `tern acp` (`available_catalogs_with`) without leaking DeepSeek pricing models into non-DeepSeek providers.
+  - Added comprehensive [docs/USE_CASES.md](docs/USE_CASES.md) covering T3 Code ACP + live stats integration, TUI workflows, `tern serve` + Whisper voice STT, multi-account failover, headless/CI pipes, and shell completions.
+- **Shell Completions & Packaging (`tern-cli`, `Cargo.toml`, `.github/workflows/ci.yml`)**:
+  - Added `tern completions <bash|zsh|fish|powershell>` (alias `tern completion`).
+  - Added `[package.metadata.binstall]` for `cargo-binstall`.
+
+### Performance & Architecture
+
+- **32.2% Smaller Release Binary (`17.99 MiB` → `12.21 MiB`, `-5.78 MiB`)**: trimmed unused `tokio` features (replaced `full` with exact needed features) and tuned `[profile.release]` (`codegen-units = 1`, `panic = "abort"`, `lto = "thin"`, `strip = "symbols"`).
+- **O(1) TUI Transcript Rendering & Event-Loop Coalescing (`tern-tui`)**: added `TranscriptCache` with content-hashed `EntryKey` caching finalized entries so streaming only re-renders the active tail, plus 64-message `try_recv()` delta coalescing before redraw.
+- **~3.5× Faster Nested `.gitignore` Repo Indexing (`tern-context`)**: upgraded `repomap.rs` to `ignore::WalkBuilder` with incremental nested `.gitignore`, `.git/info/exclude`, and global gitignore support (`3–4 ms` → `1.0 ms` on 209 files).
+- **Decomposed `tern-tui/src/app.rs`**: split the 8,991-line monolith into 5 focused modules under `crates/tern-tui/src/app/` (`mod.rs`, `commands_exec.rs`, `render.rs`, `subagents.rs`, `tests.rs`).
+- **Strict Zero-Warning CI Gate**: fixed all 28 clippy warnings across the workspace (`0` remaining) and upgraded `.github/workflows/ci.yml` to enforce `cargo clippy --workspace --all-targets --no-deps -- -D warnings`.
+
+### Security & Reliability (Pre-v1.0 Full 18-Crate Audit)
+
+- **Permission & Shell Parser Hardening (`tern-permission`)**:
+  - Blocked `git grep -O` / `--open-files-in-pager` and `--pager` from the read-only git allowlist (closing a command-execution bypass in Plan/Ask modes).
+  - Recursively inspect nested `$(...)` and backtick command substitutions inside `${...}` and `$((...))`.
+  - Added `accounts.toml`, `**/.git/hooks/**`, and `**/.git/config` to `DEFAULT_DENY_WRITE_PATHS` and enforced protected write-path checks on bash output redirections even in Yolo mode.
+- **SSRF, Workspace Trust & LSP Containment (`tern-web`, `tern-config`, `tern-tools`)**:
+  - Canonicalized trailing-dot hostnames (`http://example.com./`) and pinned both raw and stripped host keys in `tern-web` so DNS-rebinding SSRF cannot bypass pinning.
+  - Added `"extensions"` to `MANIFEST_DIRS` in `tern-config/src/trust.rs` so `.tern/extensions/*` changes invalidate workspace trust.
+  - Enforced `tern-safepath` workspace containment and a 16 MiB `Content-Length` cap in `LspManager` (`tern-tools`).
+  - Redacted secrets in `Debug` impls of `ProviderAccount`, `AccountStore`, and `Credentials`.
+- **Crash, Data Integrity & Concurrency Fixes**:
+  - Fixed startup-aborting UTF-8 byte-slice panic on unquoted non-ASCII frontmatter scalars (`Résumé`, `Über uns`) in `tern-context/src/frontmatter.rs`, multi-byte UTF-8 `.git/HEAD` panic in `tern doctor`, and zero-width infinite loop in `tern-tui/src/util.rs::wrap_plain`.
+  - Added chained TUI panic hook disabling mouse capture & bracketed paste on panic; added RAII `TurnGuard` in `tern-serve`, RAII `PendingGuard` & `Worktree::Drop` + `notify_waiters()` + `PARENT_CONTEXT` depth/provenance in `tern-subagent`, and `in_turn` cleanup on session append error in `tern-agent`.
+  - Stopped `edit`/`multi_edit` from silently corrupting non-UTF-8 files with `U+FFFD`; enabled `.gitignore` honoring in `grep`/`glob` (no longer scanning `target/`) with a 50k candidate cap.
+  - Hardened `tern-provider`: cancel-aware HTTP `send()` & error-body reads, relative SSE line-length bounds, strict URL host check in `is_anthropic_endpoint`, `FailoverProvider` strictly gated on quota/rate-limit errors with `Retry-After` propagation, and `AnthropicClient` emitting empty `tool_result` blocks cleanly.
+  - Hardened `tern-serve` & `tern-acp`: validated `/api/transcribe?lang=` against CRLF injection, validated `TERN_STT_URL` scheme, scoped CSRF `audio/*` strictly to `POST /api/transcribe`, cleared stale `config.api_key` on logout/account delete, fixed Web UI Escape in slash autocomplete cancelling active turns, cleared client state on logout/401, added `modalGen` stale-fetch guards, bounded ACP stdin framing (16 MiB) with non-UTF-8 recovery, and cancelled ACP reader on broken stdout.
+
 ## [v0.9.4] - 2026-12-05
 
 ### Added

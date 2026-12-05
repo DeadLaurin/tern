@@ -426,6 +426,20 @@ fn sanitize_theme_css_blocks_external_content() {
 }
 
 #[test]
+fn strip_import_rules_stops_at_newline_when_unterminated() {
+    let input = "@import url(https://evil.example/x.css)\n:root { --bg: #123; }\n";
+    let out = sanitize_theme_css(input);
+    assert!(
+        !out.contains("@import"),
+        "unterminated import survived:\n{out}"
+    );
+    assert!(
+        out.contains(":root { --bg: #123; }"),
+        "unterminated import swallowed following CSS:\n{out}"
+    );
+}
+
+#[test]
 fn load_sanitizes_project_theme() {
     let work_dir = TempDir::new().unwrap();
     let config_dir = TempDir::new().unwrap();

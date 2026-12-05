@@ -284,25 +284,29 @@ pub fn request_has_body(headers: &HeaderMap) -> bool {
 /// * `Sec-Fetch-Site: cross-site` and `same-site`;
 /// * an `Origin` header whose host does not match the request `Host`;
 /// * `Origin: null`;
-/// * requests with a body that are not `application/json`.
+/// * requests with a body that are not `application/json` (the sole
+///   exception is `audio/*` on `POST /api/transcribe`).
 pub fn csrf_check(
     method: &Method,
     headers: &HeaderMap,
     host: &str,
 ) -> Result<(), (StatusCode, &'static str)> {
-    csrf_check_with_body(method, headers, host, request_has_body(headers))
+    csrf_check_with_body(method, headers, host, request_has_body(headers), "")
 }
 
-/// [`csrf_check`] with an explicit body-presence flag.
+/// [`csrf_check`] with an explicit body-presence flag and request path.
 ///
 /// HTTP clients sometimes send a body without a `Content-Length` header (for
 /// example when the transport knows the exact size). The middleware passes the
-/// body size hint here so those requests are still validated.
+/// body size hint here so those requests are still validated. `path` scopes the
+/// `audio/*` exception to `POST /api/transcribe`; all other mutating API calls
+/// on any path must send JSON.
 pub fn csrf_check_with_body(
     method: &Method,
     headers: &HeaderMap,
     host: &str,
     has_body: bool,
+    path: &str,
 ) -> Result<(), (StatusCode, &'static str)> {
     if !is_mutation_method(method) {
         return Ok(());
@@ -337,10 +341,17 @@ pub fn csrf_check_with_body(
             .and_then(|value| value.to_str().ok())
             .map(|value| value.split(';').next().unwrap_or("").trim())
             .unwrap_or("");
-        if !media_type.eq_ignore_ascii_case("application/json") {
+        let json = media_type.eq_ignore_ascii_case("application/json");
+        // Raw audio uploads are only accepted by the transcription endpoint.
+        // Every other mutating API call stays JSON-only as defence in depth.
+        let audio = path == "/api/transcribe"
+            && *method == Method::POST
+            && (media_type.to_ascii_lowercase().starts_with("audio/")
+                || media_type.eq_ignore_ascii_case("application/octet-stream"));
+        if !json && !audio {
             return Err((
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Content-Type must be application/json",
+                "Content-Type must be application/json or audio/*",
             ));
         }
     }
@@ -428,7 +439,31 @@ mod tests {
             csrf_check(&Method::POST, &headers, "localhost"),
             Err((
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Content-Type must be application/json"
+                "Content-Type must be application/json or audio/*"
+            ))
+        );
+    }
+
+    #[test]
+    fn csrf_allows_audio_only_for_transcribe() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, "5".parse().unwrap());
+        headers.insert(CONTENT_TYPE, "audio/webm".parse().unwrap());
+        assert!(
+            csrf_check_with_body(
+                &Method::POST,
+                &headers,
+                "localhost",
+                true,
+                "/api/transcribe"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            csrf_check_with_body(&Method::POST, &headers, "localhost", true, "/api/model"),
+            Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json or audio/*"
             ))
         );
     }

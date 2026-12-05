@@ -36,6 +36,10 @@ pub const DEFAULT_DENY_WRITE_PATHS: &[&str] = &[
     "~/.kube/config",
     "~/.config/gh/hosts.yml",
     "~/.config/tern/credentials.toml",
+    "**/.config/tern/accounts.toml",
+    "**/tern/accounts.toml",
+    "**/.git/hooks/**",
+    "**/.git/config",
     "/etc/passwd",
     "/etc/shadow",
     "/etc/sudoers",
@@ -124,10 +128,10 @@ fn regex_cache() -> &'static RwLock<HashMap<String, Regex>> {
 
 fn compiled_glob(kind: &str, pattern: &str, path_mode: bool) -> Option<Regex> {
     let key = format!("{kind}\u{0}{pattern}");
-    if let Ok(cache) = regex_cache().read() {
-        if let Some(regex) = cache.get(&key) {
-            return Some(regex.clone());
-        }
+    if let Ok(cache) = regex_cache().read()
+        && let Some(regex) = cache.get(&key)
+    {
+        return Some(regex.clone());
     }
     let source = if path_mode {
         path_glob_source(pattern)
@@ -281,11 +285,7 @@ pub fn expand_home_with(path: &str, home: Option<&str>) -> String {
 // --- path helpers -----------------------------------------------------------
 
 fn clean_path_str(path: &str) -> String {
-    to_slash(
-        &safepath::clean_path(Path::new(path))
-            .to_string_lossy()
-            .into_owned(),
-    )
+    to_slash(&safepath::clean_path(Path::new(path)).to_string_lossy())
 }
 
 fn to_slash(path: &str) -> String {
@@ -400,7 +400,7 @@ pub fn path_candidates(path: &str, work_dir: &str) -> Vec<String> {
             return;
         }
         let value = to_slash(&clean_path_str(value));
-        if !out.iter().any(|existing| *existing == value) {
+        if !out.contains(&value) {
             out.push(value);
         }
     }
@@ -630,10 +630,10 @@ pub fn is_protected_target(raw: &str) -> bool {
     if is_protected_root(trimmed) {
         return true;
     }
-    if let Some(root) = protected_glob_root(trimmed) {
-        if is_protected_root(&root) {
-            return true;
-        }
+    if let Some(root) = protected_glob_root(trimmed)
+        && is_protected_root(&root)
+    {
+        return true;
     }
 
     if !is_path_abs(target) {
@@ -648,10 +648,10 @@ pub fn is_protected_target(raw: &str) -> bool {
         if is_protected_root(&candidate) {
             return true;
         }
-        if let Some(root) = protected_glob_root(&candidate) {
-            if is_protected_root(&root) {
-                return true;
-            }
+        if let Some(root) = protected_glob_root(&candidate)
+            && is_protected_root(&root)
+        {
+            return true;
         }
         if is_protected_prefix(&candidate) {
             return true;
@@ -667,7 +667,7 @@ fn protected_path_candidates(target: &str) -> Vec<String> {
             return;
         }
         let path = clean_path_str(path);
-        if !out.iter().any(|existing| *existing == path) {
+        if !out.contains(&path) {
             out.push(path);
         }
     }
@@ -1044,7 +1044,7 @@ mod tests {
         let work_dir = temp.path().to_string_lossy().into_owned();
         assert!(is_inside_workspace(&work_dir, &work_dir));
         assert!(is_inside_workspace("a/b.txt", &work_dir));
-        assert!(is_inside_workspace("../escape.txt", &work_dir) == false);
+        assert!(!is_inside_workspace("../escape.txt", &work_dir));
         assert!(!is_inside_workspace("/etc/passwd", &work_dir));
         assert!(!is_inside_workspace("a.txt", ""));
     }

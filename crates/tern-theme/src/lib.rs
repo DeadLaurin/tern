@@ -532,10 +532,17 @@ fn strip_import_rules(css: &str) -> String {
             continue;
         }
         out.push_str(&css[last..start]);
-        match css[after_keyword..].find(';') {
-            Some(semi) => search = after_keyword + semi + 1,
-            None => search = css.len(),
-        }
+        // An `@import` ends at its semicolon. If it is unterminated, stop at
+        // the end of the line instead of swallowing the rest of the sheet.
+        let tail = &css[after_keyword..];
+        let semi = tail.find(';');
+        let newline = tail.find('\n');
+        search = match (semi, newline) {
+            (Some(semi), Some(newline)) if newline < semi => after_keyword + newline,
+            (Some(semi), _) => after_keyword + semi + 1,
+            (None, Some(newline)) => after_keyword + newline,
+            (None, None) => css.len(),
+        };
         last = search;
     }
     out.push_str(&css[last..]);

@@ -1,16 +1,16 @@
 //! A cheap, deterministic repository map: file list plus optional symbols.
 //!
-//! The walk respects the repository's root `.gitignore` (using the `ignore`
-//! crate's matcher), skips VCS metadata and dependency directories, and caps
+//! The walk respects `.gitignore` files at every level (using the `ignore`
+//! crate's walker), skips VCS metadata and dependency directories, and caps
 //! both traversal depth and the number of recorded entries so the block stays
 //! cheap in tokens.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::WalkBuilder;
 use regex::Regex;
 use serde::Serialize;
 use tern_safepath::read_workspace_file_capped;
@@ -153,116 +153,147 @@ pub fn index_repo_with(
         include_symbols: options.include_symbols,
     };
 
-    let matcher = build_matcher(&root);
+    let mut files = Vec::new();
+    let mut file_count = 0;
+    let mut dir_count = 0;
+    let mut truncated = false;
+
+    // The traversal disables the walker's own ignore handling because ignored
+    // entries must still be counted. Ignore decisions are made in a filter
+    // entry predicate backed by the walker's incremental matchers, which keep
+    // nested `.gitignore` files, global ignores, and `info/exclude` semantics
+    // identical to a normal `ignore` walk.
+    let matcher_builder = walk_builder(&root, &options);
+    let matcher = matcher_builder
+        .build_matchers()
+        .into_iter()
+        .next()
+        .expect("one matcher per walk root");
+    let matcher = Arc::new(Mutex::new(matcher));
+
+    let stats = Arc::new(Mutex::new(WalkStats::default()));
+    let filter_stats = Arc::clone(&stats);
+    let filter_matcher = Arc::clone(&matcher);
+    let filter_root = root.clone();
+
+    let mut builder = walk_builder(&root, &options);
+    builder
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let Some(file_type) = entry.file_type() else {
+                lock(&filter_stats).ignored += 1;
+                return false;
+            };
+            let is_dir = file_type.is_dir();
+            if is_dir {
+                let name = entry.file_name().to_string_lossy();
+                if ALWAYS_SKIPPED_DIRS.contains(&name.as_ref()) {
+                    lock(&filter_stats).ignored += 1;
+                    return false;
+                }
+            }
+            let relative = entry
+                .path()
+                .strip_prefix(&filter_root)
+                .unwrap_or_else(|_| entry.path());
+            if lock(&filter_matcher).matched(relative, is_dir).is_ignore() {
+                lock(&filter_stats).ignored += 1;
+                return false;
+            }
+            true
+        });
+
+    for result in builder.build() {
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(err) => {
+                if err.depth() == Some(0) {
+                    return Err(ContextError::Invalid(format!("index repository: {err}")));
+                }
+                lock(&stats).ignored += 1;
+                continue;
+            }
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(file_type) = entry.file_type() else {
+            lock(&stats).ignored += 1;
+            continue;
+        };
+        let relative = entry
+            .path()
+            .strip_prefix(&root)
+            .unwrap_or_else(|_| entry.path());
+        if file_type.is_dir() {
+            dir_count += 1;
+            if options.max_depth != usize::MAX && entry.depth() >= options.max_depth {
+                truncated = true;
+            }
+        } else {
+            file_count += 1;
+            files.push(to_slash(relative));
+        }
+    }
+
+    files.sort();
+    truncated |= files.len() > options.max_entries;
+
     let mut index = RepoIndex {
-        root: root.clone(),
-        file_count: 0,
-        dir_count: 0,
-        ignored_count: 0,
+        root,
+        file_count,
+        dir_count,
+        ignored_count: lock(&stats).ignored,
         duration: Duration::ZERO,
-        entries: Vec::new(),
-        truncated: false,
+        entries: cap_entries(&files, options.max_entries),
+        truncated,
         symbols: Vec::new(),
     };
 
-    let mut files = Vec::new();
-    walk(&root, &root, 0, &options, &matcher, &mut index, &mut files)?;
-
-    files.sort();
-    index.truncated |= files.len() > options.max_entries;
-    index.entries = cap_entries(&files, options.max_entries);
-
     if options.include_symbols {
-        index.symbols = collect_symbols(&root, &index.entries);
+        index.symbols = collect_symbols(&index.root, &index.entries);
     }
 
     index.duration = started.elapsed();
     Ok(index)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    options: &IndexOptions,
-    matcher: &Gitignore,
-    index: &mut RepoIndex,
-    files: &mut Vec<String>,
-) -> Result<(), ContextError> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if depth == 0 => {
-            return Err(ContextError::io(
-                format!("index repository: read {}", dir.display()),
-                err,
-            ));
-        }
-        Err(_) => {
-            index.ignored_count += 1;
-            return Ok(());
-        }
-    };
-
-    let mut dir_entries = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(entry) => dir_entries.push(entry),
-            Err(_) => {
-                index.ignored_count += 1;
-            }
-        }
-    }
-    dir_entries.sort_by_key(|entry| entry.file_name());
-
-    for entry in dir_entries {
-        let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        let Ok(file_type) = entry.file_type() else {
-            index.ignored_count += 1;
-            continue;
-        };
-
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if ALWAYS_SKIPPED_DIRS.contains(&name.as_ref())
-                || matcher.matched(relative, true).is_ignore()
-            {
-                index.ignored_count += 1;
-                continue;
-            }
-
-            index.dir_count += 1;
-            if depth + 1 >= options.max_depth {
-                index.truncated = true;
-                continue;
-            }
-            walk(root, &path, depth + 1, options, matcher, index, files)?;
+/// A walk honoring every ignore source: nested `.gitignore` files, global git
+/// ignores, and `.git/info/exclude`. Parents are not consulted so indexing a
+/// temporary directory never inherits rules from an enclosing repository, and
+/// `require_git(false)` keeps `.gitignore` working outside git checkouts.
+fn walk_builder(root: &Path, options: &IndexOptions) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(false)
+        .require_git(false)
+        .max_depth(if options.max_depth == usize::MAX {
+            None
         } else {
-            if matcher.matched(relative, false).is_ignore() {
-                index.ignored_count += 1;
-                continue;
-            }
-            index.file_count += 1;
-            files.push(to_slash(relative));
-        }
-    }
-
-    Ok(())
+            Some(options.max_depth)
+        });
+    builder
 }
 
-/// Builds a matcher from the repository's root `.gitignore`.
-///
-/// A missing or unreadable ignore file yields an empty rule set: indexing a
-/// repository must never fail because of an optional file.
-fn build_matcher(root: &Path) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(root);
-    let gitignore = root.join(".gitignore");
-    if gitignore.is_file() {
-        let _ = builder.add(&gitignore);
-    }
-    builder.build().unwrap_or_else(|_| Gitignore::empty())
+#[derive(Default)]
+struct WalkStats {
+    ignored: usize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Returns at most `max_entries` paths. When entries are omitted, the final
@@ -596,6 +627,35 @@ mod tests {
         must_index(&formatted, "</repo-map>");
         must_index(&formatted, "keep.log");
         assert!(!formatted.contains("app.log"), "{formatted}");
+    }
+
+    #[test]
+    fn respects_nested_gitignore_files() {
+        let root = TempDir::new().unwrap();
+        write_test_file(&root.path().join("sub/.gitignore"), "*.gen.rs\n");
+        write_test_file(&root.path().join("sub/keep.rs"), "fn keep() {}\n");
+        write_test_file(&root.path().join("sub/drop.gen.rs"), "fn drop() {}\n");
+        write_test_file(&root.path().join("sub/deep/drop.gen.rs"), "fn drop() {}\n");
+        write_test_file(&root.path().join("sub/deep/keep.rs"), "fn keep() {}\n");
+        write_test_file(&root.path().join("top.gen.rs"), "fn outside() {}\n");
+
+        let index = index_repo(root.path(), 0).unwrap();
+        assert_eq!(index.file_count, 4, "entries: {:?}", index.entries);
+        assert_eq!(
+            index.entries,
+            [
+                "sub/.gitignore",
+                "sub/deep/keep.rs",
+                "sub/keep.rs",
+                "top.gen.rs",
+            ]
+        );
+        assert!(
+            !index
+                .entries
+                .iter()
+                .any(|entry| entry.ends_with(".gen.rs") && entry.starts_with("sub/"))
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
+use tern_config::ProviderKind;
 use tern_config::providers::builtin_providers;
 
 use crate::panels::PanelView;
@@ -17,7 +18,7 @@ use crate::styles::Styles;
 use crate::util::truncate;
 
 /// One selectable provider preset.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderOption {
     /// Preset name.
     pub name: String,
@@ -43,6 +44,34 @@ pub struct ProviderOption {
     pub custom: bool,
     /// Whether a key is already stored.
     pub has_saved_key: bool,
+    /// Number of configured accounts for this provider.
+    pub account_count: usize,
+    /// Whether automatic failover is enabled for this provider.
+    pub auto_failover: bool,
+    /// Provider category.
+    pub kind: ProviderKind,
+}
+
+impl Default for ProviderOption {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            display_name: String::new(),
+            base_url: String::new(),
+            default_model: String::new(),
+            env_var: String::new(),
+            note: String::new(),
+            data_notice: String::new(),
+            requires_key: false,
+            free_tier: false,
+            local: false,
+            custom: false,
+            has_saved_key: false,
+            account_count: 0,
+            auto_failover: true,
+            kind: ProviderKind::Api,
+        }
+    }
 }
 
 /// Builds the provider list. `config_dir` is used to detect stored keys.
@@ -68,6 +97,9 @@ pub fn provider_options(config_dir: Option<&Path>) -> Vec<ProviderOption> {
             _ => ("", ""),
         }
     };
+    let account_store = config_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .and_then(|dir| tern_config::load_account_store(dir).ok());
     let mut options: Vec<ProviderOption> = builtin_providers()
         .iter()
         .map(|preset| {
@@ -90,9 +122,18 @@ pub fn provider_options(config_dir: Option<&Path>) -> Vec<ProviderOption> {
                 data_notice: data_notice.to_string(),
                 requires_key: preset.requires_key,
                 free_tier: preset.free_tier,
-                local: !preset.requires_key,
+                local: preset.kind == ProviderKind::Local,
                 custom: false,
                 has_saved_key,
+                account_count: account_store
+                    .as_ref()
+                    .map(|store| store.accounts_for(preset.name).len())
+                    .unwrap_or(0),
+                auto_failover: account_store
+                    .as_ref()
+                    .map(|store| store.is_auto_failover(preset.name))
+                    .unwrap_or(true),
+                kind: preset.kind,
             }
         })
         .collect();
@@ -109,6 +150,9 @@ pub fn provider_options(config_dir: Option<&Path>) -> Vec<ProviderOption> {
         local: false,
         custom: true,
         has_saved_key: false,
+        account_count: 0,
+        auto_failover: true,
+        kind: ProviderKind::Local,
     });
     options
 }
@@ -145,6 +189,10 @@ pub enum SetupAction {
     Close,
     /// Return to provider selection.
     Back,
+    /// Log out of the named provider.
+    Logout(String),
+    /// Open the multi-account / failover manager for the selected provider.
+    Accounts(String),
     /// Credentials are complete.
     Commit(SetupResult),
 }
@@ -181,6 +229,8 @@ pub struct SetupModal {
     pub base_url: String,
     /// Validation error.
     pub error: Option<String>,
+    /// Transient info/logout notice rendered inside the modal.
+    pub notice: Option<String>,
 }
 
 impl SetupModal {
@@ -200,7 +250,13 @@ impl SetupModal {
             model: String::new(),
             base_url: String::new(),
             error: None,
+            notice: None,
         }
+    }
+
+    /// Sets a visible notice banner inside the modal.
+    pub fn set_notice(&mut self, notice: impl Into<String>) {
+        self.notice = Some(notice.into());
     }
 
     /// The selected provider.
@@ -269,6 +325,22 @@ impl SetupModal {
                 self.enter_configure();
                 SetupAction::None
             }
+            KeyCode::Char('x') | KeyCode::Char('X')
+                if !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.selected()
+                    .map(|option| SetupAction::Logout(option.name.clone()))
+                    .unwrap_or(SetupAction::None)
+            }
+            KeyCode::Char('a')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.selected()
+                    .map(|option| SetupAction::Accounts(option.name.clone()))
+                    .unwrap_or_else(|| SetupAction::Accounts(String::new()))
+            }
             KeyCode::Char(ch) if matches!(ch, '1'..='9') => {
                 let position = ch as usize - '1' as usize;
                 if position < self.options.len() {
@@ -314,6 +386,16 @@ impl SetupModal {
                 }
                 self.error = None;
                 SetupAction::None
+            }
+            KeyCode::Char('x') | KeyCode::Char('X')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                SetupAction::Logout(option.name.clone())
+            }
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                SetupAction::Accounts(option.name.clone())
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(buffer) = self.field_buffer() {
@@ -399,22 +481,33 @@ impl SetupModal {
 
         match self.step {
             SetupStep::Select => {
+                let mut section: Option<ProviderKind> = None;
                 for (index, option) in self.options.iter().enumerate() {
+                    let option_section = if option.custom {
+                        ProviderKind::Local
+                    } else {
+                        option.kind
+                    };
+                    if section != Some(option_section) {
+                        if section.is_some() {
+                            body.push(Line::default());
+                        }
+                        body.push(Line::from(Span::styled(
+                            section_heading(option_section),
+                            styles.heading(),
+                        )));
+                        section = Some(option_section);
+                    }
                     let selected = index == self.index;
                     let marker = if selected { "▸ " } else { "  " };
-                    let badges = format!(
-                        "{}{}{}",
-                        if option.free_tier { " free" } else { "" },
-                        if option.local { " local" } else { "" },
-                        if option.has_saved_key { " key" } else { "" },
-                    );
+                    let badges = select_badges(option);
                     let line = format!(
-                        "{marker}{} {:<26}{}",
+                        "{marker}{} {:<28}{}",
                         index + 1,
-                        truncate(&option.display_name, 26),
+                        truncate(&option.display_name, 28),
                         truncate(
                             &format!("{}{badges}", option.note),
-                            width.saturating_sub(32)
+                            width.saturating_sub(34)
                         )
                     );
                     body.push(Line::from(Span::styled(
@@ -466,21 +559,26 @@ impl SetupModal {
                     }
                 }
                 body.push(Line::default());
+                let footer_note = format!(
+                    "Default model: {} · key from {}",
+                    option.default_model,
+                    if option.env_var.is_empty() {
+                        "the form above"
+                    } else {
+                        &option.env_var
+                    }
+                );
                 body.push(Line::from(Span::styled(
-                    truncate(
-                        &format!(
-                            "Model: {} · key from {}",
-                            option.default_model,
-                            if option.env_var.is_empty() {
-                                "the form above"
-                            } else {
-                                &option.env_var
-                            }
-                        ),
-                        width,
-                    ),
+                    truncate(&footer_note, width),
                     styles.dim(),
                 )));
+            }
+        }
+
+        if let Some(notice) = &self.notice {
+            body.push(Line::default());
+            for line in crate::util::wrap_plain(notice, width) {
+                body.push(Line::from(Span::styled(line, styles.warn())));
             }
         }
 
@@ -497,10 +595,54 @@ impl SetupModal {
             } else {
                 "Provider setup".to_string()
             },
-            footer: "↑/↓ select · enter next · tab field · esc back/close".to_string(),
+            footer: match self.step {
+                SetupStep::Select => {
+                    "↑/↓ select · enter next · x/ctrl+x logout · a accounts · esc close".to_string()
+                }
+                SetupStep::Configure => {
+                    "enter connect · tab field · ctrl+x logout · ctrl+a accounts · esc back"
+                        .to_string()
+                }
+            },
             body,
         }
     }
+}
+
+fn section_heading(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Api => "API PROVIDERS",
+        ProviderKind::Local => "LOCAL LLMS & CUSTOM",
+    }
+}
+
+fn select_badges(option: &ProviderOption) -> String {
+    let mut badges = String::new();
+    if option.free_tier {
+        badges.push_str(" free");
+    }
+    if option.local {
+        badges.push_str(" local");
+    }
+    if option.has_saved_key {
+        badges.push_str(" key");
+    }
+    if option.account_count > 0 {
+        badges.push_str(&format!(
+            " [{}{}",
+            option.account_count,
+            if option.account_count == 1 {
+                " acct"
+            } else {
+                " accts"
+            }
+        ));
+        if option.account_count > 1 && option.auto_failover {
+            badges.push_str(" · failover");
+        }
+        badges.push(']');
+    }
+    badges
 }
 
 fn stepper(step: SetupStep, provider: Option<&str>) -> String {
@@ -645,6 +787,83 @@ mod tests {
         assert_eq!(modal.field, SetupField::Model);
         modal.handle_key(key(KeyCode::BackTab));
         assert_eq!(modal.field, SetupField::BaseUrl);
+    }
+
+    #[test]
+    fn view_groups_api_and_local_providers() {
+        let modal = SetupModal::new(false, options(), "deepseek");
+        let text = texts(&modal.view(90, &Styles::dark())).join("\n");
+        let api = text.find("API PROVIDERS").expect("api section");
+        let local = text.find("LOCAL LLMS & CUSTOM").expect("local section");
+        assert!(api < local);
+        assert!(!text.contains("CLI SUBSCRIPTIONS"));
+        assert!(text.contains("Anthropic Claude"));
+        assert!(text.contains("Ollama"));
+        assert!(text.contains("Custom OpenAI-compatible"));
+    }
+
+    #[test]
+    fn claude_setup_requires_a_key_and_single_field() {
+        let mut modal = SetupModal::new(false, options(), "claude");
+        modal.handle_key(key(KeyCode::Enter));
+        assert_eq!(modal.step, SetupStep::Configure);
+        let option = modal.selected().cloned().unwrap();
+        assert_eq!(option.kind, ProviderKind::Api);
+        assert_eq!(modal.fields(&option), vec![SetupField::ApiKey]);
+        let text = texts(&modal.view(90, &Styles::dark())).join("\n");
+        assert!(text.contains("API key"));
+        // Without a key the wizard refuses to commit.
+        assert_eq!(modal.handle_key(key(KeyCode::Enter)), SetupAction::None);
+        assert!(modal.error.as_deref().unwrap().contains("API key"));
+    }
+
+    #[test]
+    fn logout_shortcuts_work_on_select_and_configure() {
+        let mut modal = SetupModal::new(false, options(), "deepseek");
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('x'))),
+            SetupAction::Logout("deepseek".into())
+        );
+        modal.enter_configure();
+        // Plain `x` still types into the focused field.
+        modal.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(modal.api_key, "x");
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(
+            modal.handle_key(ctrl_x),
+            SetupAction::Logout("deepseek".into())
+        );
+        let view = modal.view(90, &Styles::dark());
+        assert!(view.footer.contains("ctrl+x logout"));
+    }
+
+    #[test]
+    fn multi_account_badge_is_rendered() {
+        let dir = tempfile::tempdir().unwrap();
+        for label in ["Work", "Personal"] {
+            tern_config::upsert_account(
+                dir.path(),
+                tern_config::ProviderAccount {
+                    provider: "deepseek".into(),
+                    label: label.into(),
+                    api_key: "sk-test".into(),
+                    ..tern_config::ProviderAccount::default()
+                },
+            )
+            .unwrap();
+        }
+        let list = provider_options(Some(dir.path()));
+        let deepseek = list
+            .iter()
+            .find(|option| option.name == "deepseek")
+            .unwrap();
+        assert_eq!(deepseek.account_count, 2);
+        assert!(deepseek.auto_failover);
+        let modal = SetupModal::new(false, list, "deepseek");
+        let view = modal.view(110, &Styles::dark());
+        let text = texts(&view).join("\n");
+        assert!(text.contains("[2 accts · failover]"), "{text}");
+        assert!(view.footer.contains("x logout"), "{}", view.footer);
     }
 
     #[test]

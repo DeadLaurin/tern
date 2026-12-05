@@ -176,22 +176,29 @@ pub fn parse_tag_list(value: &str) -> Vec<String> {
 }
 
 /// Trims whitespace and removes one layer of matching quotes.
+///
+/// The quote check happens on the string itself rather than on byte offsets so
+/// that unquoted non-ASCII scalars (`Résumé`, `日`, ...) are returned unchanged
+/// instead of panicking on a non-char-boundary slice.
 pub fn clean_scalar(value: &str) -> String {
     let value = value.trim();
-    if value.len() < 2 {
-        return value.to_string();
+    if let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return inner
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+            .to_string();
     }
-
-    let bytes = value.as_bytes();
-    let inner = &value[1..value.len() - 1];
-    let unquoted = if bytes[0] == b'"' && bytes[value.len() - 1] == b'"' {
-        inner.replace("\\\"", "\"").replace("\\\\", "\\")
-    } else if bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'' {
-        inner.replace("''", "'")
-    } else {
-        return value.to_string();
-    };
-    unquoted.trim().to_string()
+    if let Some(inner) = value
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        return inner.replace("''", "'").trim().to_string();
+    }
+    value.to_string()
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -283,5 +290,28 @@ mod tests {
         assert_eq!(clean_scalar("a"), "a");
         assert_eq!(clean_scalar("\"\""), "");
         assert_eq!(clean_scalar("unbalanced\""), "unbalanced\"");
+    }
+
+    #[test]
+    fn clean_scalar_keeps_unquoted_non_ascii_intact() {
+        for value in ["Résumé", "Über uns", "café", "日"] {
+            assert_eq!(clean_scalar(value), value);
+            assert_eq!(clean_scalar(&format!("  {value}  ")), value);
+        }
+        assert_eq!(clean_scalar("\"café\""), "café");
+        assert_eq!(clean_scalar("'Über uns'"), "Über uns");
+    }
+
+    #[test]
+    fn frontmatter_handles_non_ascii_scalars_without_panicking() {
+        let (meta, body) =
+            split_front_matter("---\nname: Résumé\ndescription: Über uns\n---\nbody\n");
+        assert_eq!(meta.name.as_deref(), Some("Résumé"));
+        assert_eq!(meta.description.as_deref(), Some("Über uns"));
+        assert_eq!(body, "body\n");
+
+        let (meta, _) = split_front_matter("---\nname: \"café\"\ntags: [日, café]\n---\n");
+        assert_eq!(meta.name.as_deref(), Some("café"));
+        assert_eq!(meta.tags, ["日", "café"]);
     }
 }

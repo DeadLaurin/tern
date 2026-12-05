@@ -24,7 +24,9 @@ use tern_subagent::{Event as SubagentEvent, EventSink, Manager, ManagerConfig, T
 use tern_tools::{AskUser, JobManager, LspManager, Registry, SandboxPolicy, TodoStore, TodoTool};
 use tokio_util::sync::CancellationToken;
 
-use crate::provider_factory::{build_provider, is_loopback_base_url, provider_needs_no_key};
+use crate::provider_factory::{
+    build_provider_with_config_dir, is_loopback_base_url, provider_needs_no_key,
+};
 
 /// Controls [`Runtime::build`].
 pub struct RuntimeOptions {
@@ -182,6 +184,7 @@ impl Runtime {
             &session_store,
             &work_dir,
             &opts.config.model,
+            &opts.config.provider,
             opts.resume.as_deref(),
             opts.continue_latest,
         )?);
@@ -417,11 +420,13 @@ impl Runtime {
     /// Returns the effective provider, rebuilding it only when a front end
     /// installed a new configuration.
     pub fn rebuild_provider(&self, config: &Config) -> Arc<dyn Provider> {
-        build_provider(config)
+        build_provider_with_config_dir(config, Some(&self.config_dir))
     }
 
     /// Loads the effective configuration for this runtime's workspace.
     pub fn effective_config(&self, flags: FlagOverrides) -> anyhow::Result<Config> {
+        let flags =
+            crate::flags_with_provider_default_model(&self.work_dir, &self.config_dir, flags)?;
         Ok(tern_config::load(&LoadOptions {
             work_dir: Some(self.work_dir.clone()),
             config_dir: Some(self.config_dir.clone()),
@@ -431,27 +436,38 @@ impl Runtime {
 }
 
 /// Opens the session selected by `resume`/`continue`, or creates a new one.
+///
+/// The active provider is recorded on the transcript so `/stats` and
+/// `tern stats` can attribute every turn to the backend that produced it.
 pub fn open_session(
     store: &SessionStore,
     work_dir: &Path,
     model: &str,
+    provider: &str,
     resume: Option<&str>,
     continue_latest: bool,
 ) -> anyhow::Result<Session> {
+    let provider = provider.trim();
     if let Some(resume) = resume.map(str::trim).filter(|resume| !resume.is_empty()) {
-        return store
+        let session = store
             .open(resume)
-            .map_err(|error| anyhow::anyhow!("resume session {resume:?}: {error}"));
+            .map_err(|error| anyhow::anyhow!("resume session {resume:?}: {error}"))?;
+        record_session_provider(&session, provider);
+        return Ok(session);
     }
     if continue_latest {
         match store.latest_for_work_dir(&work_dir.to_string_lossy()) {
-            Ok(session) => return Ok(session),
+            Ok(session) => {
+                record_session_provider(&session, provider);
+                return Ok(session);
+            }
             Err(error) if error.is_not_found() => {}
             Err(error) => return Err(anyhow::anyhow!("continue session: {error}")),
         }
     }
     let mut meta = tern_session::SessionMeta {
         model: model.to_string(),
+        provider: provider.to_string(),
         work_dir: work_dir.to_string_lossy().to_string(),
         ..tern_session::SessionMeta::default()
     };
@@ -459,6 +475,15 @@ pub fn open_session(
     store
         .create(meta)
         .map_err(|error| anyhow::anyhow!("create session: {error}"))
+}
+
+fn record_session_provider(session: &Session, provider: &str) {
+    if provider.is_empty() || session.provider() == provider {
+        return;
+    }
+    if let Err(error) = session.set_provider(provider) {
+        tracing::debug!("record session provider: {error}");
+    }
 }
 
 /// Resolves an API key for `provider_name`, prompting once when possible.

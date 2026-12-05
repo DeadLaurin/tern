@@ -1183,20 +1183,26 @@ impl Agent {
             user_message.parts = parts;
             user_message.content.clear();
         }
-        if let Err(err) = self.append_message(user_message, false) {
-            self.emit(
-                Event::new(EventType::Error)
-                    .at(turn, 0)
-                    .with_message(err.to_string()),
-            );
-            return Err(err);
-        }
-
         let mut result = TurnResult {
             turn,
             stop_reason: StopReason::Complete,
             ..TurnResult::default()
         };
+
+        if let Err(err) = self.append_message(user_message, false) {
+            // Route through `finish_turn` so `in_turn` is cleared and a
+            // turn_end event is emitted; returning early here used to leave
+            // the agent permanently stuck inside a turn.
+            return self.finish_turn(
+                result,
+                turn,
+                &start_usage,
+                start_cost,
+                StopReason::Error,
+                Some(err),
+            );
+        }
+
         self.emit(
             Event::new(EventType::TurnStart)
                 .at(turn, 0)
@@ -2283,18 +2289,18 @@ impl Agent {
     }
 
     fn append_message(&self, message: Message, external: bool) -> Result<(), AgentError> {
-        {
-            let mut state = self.lock_state_mut();
-            if state.last_prompt_tokens > 0
-                && (message.role == Role::User || message.role == Role::Tool)
-            {
-                state.pending_context_chars += message_chars(&message);
-            }
-            state.history.push(message.clone());
-        }
+        // Persist first so a failed session write never leaves the in-memory
+        // history ahead of the transcript (no rollback or divergence needed).
         if let Some(session) = self.session() {
-            session.append_message_external(message, external)?;
+            session.append_message_external(message.clone(), external)?;
         }
+        let mut state = self.lock_state_mut();
+        if state.last_prompt_tokens > 0
+            && (message.role == Role::User || message.role == Role::Tool)
+        {
+            state.pending_context_chars += message_chars(&message);
+        }
+        state.history.push(message);
         Ok(())
     }
 
@@ -3174,6 +3180,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn session_append_error_clears_in_turn() {
+        let work_dir = TempDir::new().unwrap();
+        let (_session_dir, store) = test_session_store();
+        let session = create_session(&store, "append-error", work_dir.path());
+
+        // Replace the transcript with a directory so every append fails.
+        let transcript = session.path().to_path_buf();
+        std::fs::remove_file(&transcript).unwrap();
+        std::fs::create_dir(&transcript).unwrap();
+
+        let provider = Arc::new(MockProvider::new());
+        provider.queue_sse(sse_fixture("never reached", &[], None));
+        let agent = Agent::new(
+            AgentOptions::default()
+                .with_config(test_config())
+                .with_provider(provider.clone())
+                .with_registry(Registry::new())
+                .with_permissions(yolo(work_dir.path()))
+                .with_session(session)
+                .with_work_dir(work_dir.path()),
+        );
+        assert!(!agent.in_turn());
+
+        let err = agent
+            .run_turn("hello", Vec::new(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Session(_)), "{err}");
+        // A failed append used to leave the state machine stuck in a turn.
+        assert!(!agent.in_turn());
+        assert!(agent.history().is_empty());
+        // The provider was never asked, because the user message was not stored.
+        assert!(provider.requests().is_empty());
+    }
+
     // -----------------------------------------------------------------------
     // Budget, max steps, cancellation
     // -----------------------------------------------------------------------
@@ -3567,6 +3609,7 @@ mod tests {
             retryable: false,
             provider: "deepseek".into(),
             context_too_long: true,
+            retry_after: None,
         }))]);
         provider.queue_sse(sse_fixture(
             "1. Goal: recover\n6. Next steps: retry",

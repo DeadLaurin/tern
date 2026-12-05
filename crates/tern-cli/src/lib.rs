@@ -4,6 +4,7 @@
 //! parser, runtime wiring, print modes and subcommands can be integration
 //! tested without spawning a process.
 
+pub mod accounts_cmd;
 pub mod acp;
 pub mod auth;
 pub mod balance;
@@ -30,7 +31,8 @@ pub mod util;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use tern_config::{Config, FlagOverrides, LoadOptions};
+use clap::CommandFactory;
+use tern_config::{Config, FlagOverrides, LoadOptions, lookup_provider};
 
 use crate::cli::{Cli, Command};
 
@@ -64,6 +66,7 @@ impl Env {
 
     /// Loads the layered configuration for this workspace plus `flags`.
     pub fn load_config(&self, flags: FlagOverrides) -> Result<Config> {
+        let flags = flags_with_provider_default_model(&self.work_dir, &self.config_dir, flags)?;
         tern_config::load(&LoadOptions {
             work_dir: Some(self.work_dir.clone()),
             config_dir: Some(self.config_dir.clone()),
@@ -157,7 +160,22 @@ async fn dispatch_subcommand(
         }
         Command::Balance(args) => balance::run(args, env, &flags, out, err).await,
         Command::Doctor(args) => doctor::run(args, env, out, err),
-        Command::Providers(args) => providers::run(args, env, out, err),
+        Command::Providers(args) => providers::run(args, env, out, err).await,
+        Command::Accounts(args) => {
+            let stdin_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            accounts_cmd::run(
+                args,
+                env,
+                cli.flags.provider.as_deref(),
+                out,
+                err,
+                &mut stdin,
+                stdin_tty,
+            )
+            .await
+        }
         Command::Theme(args) => theme::run(args, env, out, err),
         Command::Skill(args) => skill::run(args, env, out, err),
         Command::Plugin(args) => plugin::run(args, env, out, err).await,
@@ -169,7 +187,7 @@ async fn dispatch_subcommand(
             let mut stdin = stdin.lock();
             sessions::run(args, env, out, err, &mut stdin, stdin_tty)
         }
-        Command::Stats(args) => stats::run(args, env, out, err),
+        Command::Stats(args) => stats::run(args, env, out, err).await,
         Command::Config => config_cmd::run(env, &flags, out, err),
         Command::Commands(args) => commands_cli::run(args, env, out, err),
         Command::Undo(args) => sessions::undo(args, env, out, err),
@@ -195,7 +213,50 @@ async fn dispatch_subcommand(
             let mut stdin = stdin.lock();
             uninstall::run(args, env, out, err, &mut stdin, stdin_tty)
         }
+        Command::Completions(args) => {
+            clap_complete::generate(args.shell, &mut Cli::command(), "tern", out);
+            0
+        }
     }
+}
+
+/// Replaces a persisted model from a different provider when `--provider` is
+/// passed without `--model`.
+///
+/// `tern-config` only applies a preset's default model while the merged model
+/// still equals `DEFAULT_MODEL`, so a persisted `model = "claude-sonnet-4-5"`
+/// would survive `tern serve --provider ollama`. Reconcile the flag layer here,
+/// where the CLI knows the provider was explicitly selected.
+pub(crate) fn flags_with_provider_default_model(
+    work_dir: &Path,
+    config_dir: &Path,
+    mut flags: FlagOverrides,
+) -> Result<FlagOverrides> {
+    let Some(target) = flags
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(flags);
+    };
+    if flags.model.is_some() {
+        return Ok(flags);
+    }
+
+    let baseline = tern_config::load(&LoadOptions {
+        work_dir: Some(work_dir.to_path_buf()),
+        config_dir: Some(config_dir.to_path_buf()),
+        flags: FlagOverrides::default(),
+    })
+    .context("load configuration")?;
+    if !baseline.provider.eq_ignore_ascii_case(&target)
+        && let Some(preset) = lookup_provider(&target)
+    {
+        flags.model = Some(preset.default_model.to_string());
+    }
+    Ok(flags)
 }
 
 #[cfg(test)]
@@ -210,6 +271,49 @@ mod tests {
         assert_eq!(env.config_dir, root.path().join("config"));
         assert_eq!(env.data_dir, root.path().join("data"));
         assert_eq!(env.version, "test");
+    }
+
+    #[test]
+    fn provider_flag_replaces_a_stale_model_from_another_provider() {
+        let root = TempDir::new().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let config_dir = root.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "provider = \"claude\"\nmodel = \"claude-sonnet-4-5\"\n",
+        )
+        .unwrap();
+        let env = Env::for_test(&work, root.path());
+
+        let cfg = env
+            .load_config(FlagOverrides {
+                provider: Some("ollama".into()),
+                ..FlagOverrides::default()
+            })
+            .unwrap();
+        assert_eq!(cfg.provider, "ollama");
+        assert_eq!(cfg.model, "qwen2.5-coder:14b");
+
+        // An explicit --model always wins.
+        let cfg = env
+            .load_config(FlagOverrides {
+                provider: Some("ollama".into()),
+                model: Some("custom-model".into()),
+                ..FlagOverrides::default()
+            })
+            .unwrap();
+        assert_eq!(cfg.model, "custom-model");
+
+        // Same-provider --provider without --model keeps the persisted model.
+        let cfg = env
+            .load_config(FlagOverrides {
+                provider: Some("claude".into()),
+                ..FlagOverrides::default()
+            })
+            .unwrap();
+        assert_eq!(cfg.model, "claude-sonnet-4-5");
     }
 
     #[test]

@@ -33,7 +33,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --no-deps -- -D clippy::correctness
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})

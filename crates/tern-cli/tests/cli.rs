@@ -218,6 +218,48 @@ fn providers_and_commands_emit_json() {
 }
 
 #[test]
+fn providers_no_longer_expose_cli_subscriptions() {
+    let env = TestEnv::new();
+
+    let output = env.run(&["providers", "status"]);
+    assert!(!output.status.success(), "providers status must not exist");
+
+    let output = env.run(&["providers", "install", "codex"]);
+    assert!(!output.status.success(), "providers install must not exist");
+
+    let output = env.run(&["providers", "login", "codex"]);
+    assert!(!output.status.success(), "providers login must not exist");
+
+    let output = env.run(&["accounts", "login", "codex", "work"]);
+    assert!(!output.status.success(), "accounts login must not exist");
+
+    let output = env.run(&["providers"]);
+    assert_ok(&output);
+    let text = stdout(&output);
+    assert!(text.contains("API Providers"), "{text}");
+    assert!(text.contains("Local LLMs"), "{text}");
+    assert!(!text.contains("CLI Subscriptions"), "{text}");
+}
+
+#[test]
+fn providers_logout_forgets_a_stored_key() {
+    let env = TestEnv::new();
+    let output = env.run(&[
+        "auth",
+        "login",
+        "--provider",
+        "deepseek",
+        "--key",
+        "sk-test",
+    ]);
+    assert_ok(&output);
+
+    let output = env.run(&["providers", "logout", "deepseek"]);
+    assert_ok(&output);
+    assert!(stdout(&output).contains("Removed"), "{}", stdout(&output));
+}
+
+#[test]
 fn doctor_json_is_secret_free_and_counts_workspace_items() {
     let env = TestEnv::new();
     std::fs::write(env.work.join("main.rs"), "fn main() {}\n").unwrap();
@@ -454,4 +496,38 @@ fn log_without_a_session_is_friendly() {
     let output = env.run(&["log"]);
     assert_ok(&output);
     assert!(stdout(&output).contains("No sessions found"));
+}
+
+#[test]
+fn completions_emit_scripts_for_every_supported_shell() {
+    let env = TestEnv::new();
+
+    for (shell, marker) in [
+        ("bash", "_tern()"),
+        ("zsh", "#compdef tern"),
+        ("fish", "complete -c tern"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ] {
+        let output = env.run(&["completions", shell]);
+        assert_ok(&output);
+        let script = stdout(&output);
+        assert!(
+            script.contains("tern"),
+            "{shell} completion does not mention tern:\n{script}"
+        );
+        assert!(
+            script.contains(marker),
+            "{shell} completion missing {marker:?}:\n{script}"
+        );
+        // Sanity: the script should be more than a couple of lines.
+        assert!(script.lines().count() > 5, "{shell} completion too short");
+    }
+}
+
+#[test]
+fn completions_has_a_completion_alias() {
+    let env = TestEnv::new();
+    let output = env.run(&["completion", "bash"]);
+    assert_ok(&output);
+    assert!(stdout(&output).contains("tern"));
 }

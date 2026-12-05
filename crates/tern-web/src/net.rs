@@ -14,19 +14,49 @@ use url::{Host, Url};
 
 use crate::error::WebError;
 
+/// Canonicalises a domain host by stripping trailing dots so DNS pinning and
+/// the actual request always use the same host key. `http://example.com./`
+/// resolves exactly like `example.com`, but reqwest's pinned resolver matches
+/// on the literal URL host, so leaving the dot in place bypassed the pin.
+pub(crate) fn canonicalize_host(url: &mut Url) -> Result<(), WebError> {
+    let domain = match url.host() {
+        Some(Host::Domain(domain)) => domain.to_string(),
+        _ => return Ok(()),
+    };
+    let normalized = domain.trim_end_matches('.').to_string();
+    if normalized.is_empty() {
+        return Err(WebError::InvalidUrl {
+            url: url.to_string(),
+            reason: "empty host after trimming trailing dots".to_string(),
+        });
+    }
+    if normalized != domain {
+        url.set_host(Some(&normalized))
+            .map_err(|err| WebError::InvalidUrl {
+                url: url.to_string(),
+                reason: format!("canonicalize host: {err}"),
+            })?;
+    }
+    Ok(())
+}
+
 /// Parses and validates the scheme/host shape of an http(s) URL.
 pub(crate) fn parse_http_url(raw: &str) -> Result<Url, WebError> {
-    let url = Url::parse(raw.trim()).map_err(|err| WebError::InvalidUrl {
+    let mut url = Url::parse(raw.trim()).map_err(|err| WebError::InvalidUrl {
         url: raw.to_string(),
         reason: err.to_string(),
     })?;
     match url.scheme() {
-        "http" | "https" => Ok(url),
-        other => Err(WebError::InvalidUrl {
-            url: raw.to_string(),
-            reason: format!("unsupported scheme {other:?} (want http or https)"),
-        }),
+        "http" | "https" => {}
+        other => {
+            return Err(WebError::InvalidUrl {
+                url: raw.to_string(),
+                reason: format!("unsupported scheme {other:?} (want http or https)"),
+            });
+        }
     }
+    canonicalize_host(&mut url)?;
+    Ok(url)
 }
 
 /// Builds a client that always dials `addr` for `url`'s host.
@@ -49,7 +79,13 @@ pub(crate) fn pinned_client(
         .user_agent(user_agent);
 
     if let Some(Host::Domain(domain)) = url.host() {
-        builder = builder.resolve(domain.trim_end_matches('.'), addr);
+        // Pin the canonical (dot-stripped) key and the raw key when they
+        // differ, so a trailing-dot hostname can never miss the resolver pin.
+        let canonical = domain.trim_end_matches('.');
+        builder = builder.resolve(canonical, addr);
+        if canonical != domain {
+            builder = builder.resolve(domain, addr);
+        }
     }
 
     builder
@@ -76,6 +112,16 @@ pub(crate) fn collapse_whitespace(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_http_url_canonicalizes_trailing_dot_hosts() {
+        let url = parse_http_url("http://example.com./").unwrap();
+        assert_eq!(url.host_str(), Some("example.com"));
+        assert!(!url.as_str().contains("example.com."), "{url}");
+
+        let url = parse_http_url("https://example.com.../path").unwrap();
+        assert_eq!(url.host_str(), Some("example.com"));
+    }
 
     #[test]
     fn parse_http_url_rejects_non_http_schemes() {

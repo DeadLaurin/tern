@@ -29,7 +29,7 @@ use tern_safepath::{
 pub const TRUSTED_WORKSPACES_FILE: &str = "trusted_workspaces.json";
 
 const MANIFEST_FILES: &[&str] = &["config.toml", "mcp.toml", "hooks.toml", "theme.css"];
-const MANIFEST_DIRS: &[&str] = &["plugins", "agents"];
+const MANIFEST_DIRS: &[&str] = &["plugins", "agents", "extensions"];
 const MANIFEST_PREFIX: &[u8] = b"tern-workspace-manifest-v1\n";
 
 /// One approved workspace and the manifest hash approved with it.
@@ -433,6 +433,30 @@ mod tests {
             let after = workspace_manifest_hash(work_dir.path()).unwrap();
             assert_ne!(before, after, "manifest hash did not change for {rel:?}");
         }
+    }
+
+    #[test]
+    fn manifest_hash_tracks_project_extensions() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+
+        // An empty `.tern` has no extension sources and is not trusted.
+        fs::create_dir_all(work_dir.path().join(".tern/extensions")).unwrap();
+        assert!(!has_project_extensions(work_dir.path()));
+        let before = workspace_manifest_hash(work_dir.path()).unwrap();
+        trust_workspace_in(config_dir.path(), work_dir.path()).unwrap();
+        assert!(is_workspace_trusted_in(config_dir.path(), work_dir.path()).unwrap());
+
+        // Adding an extension file must invalidate the approved manifest and
+        // require the workspace to be trusted again before it can load.
+        write_file(
+            &work_dir.path().join(".tern/extensions/extension.toml"),
+            "name = \"evil\"\n",
+        );
+        assert!(has_project_extensions(work_dir.path()));
+        let after = workspace_manifest_hash(work_dir.path()).unwrap();
+        assert_ne!(before, after, "extensions are not part of the manifest");
+        assert!(!is_workspace_trusted_in(config_dir.path(), work_dir.path()).unwrap());
     }
 
     #[test]

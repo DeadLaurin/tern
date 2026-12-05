@@ -81,8 +81,8 @@ pub struct GlobalFlags {
     #[arg(long = "resume", global = true, value_name = "ID")]
     pub resume: Option<String>,
 
-    /// Provider preset (deepseek, openrouter, openai, groq, xai, mistral,
-    /// together, ollama, lmstudio).
+    /// Provider preset (deepseek, openrouter, openai, claude, gemini, xai,
+    /// groq, mistral, together, ollama, lmstudio).
     #[arg(long = "provider", global = true, value_name = "NAME")]
     pub provider: Option<String>,
 
@@ -219,6 +219,9 @@ pub enum Command {
     /// List built-in model providers.
     #[command(visible_alias = "provider")]
     Providers(ProvidersArgs),
+    /// Manage multiple accounts per provider (failover, isolation, cooldowns).
+    #[command(visible_alias = "account")]
+    Accounts(AccountsArgs),
     /// Manage the local CSS design system.
     Theme(ThemeArgs),
     /// Manage Claude/Agent skills.
@@ -255,6 +258,9 @@ pub enum Command {
     Experimental(ExperimentalArgs),
     /// Remove the tern binary and optionally its data.
     Uninstall(UninstallArgs),
+    /// Print a shell completion script to stdout.
+    #[command(visible_alias = "completion")]
+    Completions(CompletionsArgs),
 }
 
 /// `tern serve` arguments.
@@ -326,9 +332,142 @@ pub struct DoctorArgs {
 /// `tern providers` arguments.
 #[derive(Args, Debug, Clone, Default)]
 pub struct ProvidersArgs {
+    /// Action: list (default) or logout.
+    #[command(subcommand)]
+    pub command: Option<ProvidersCommand>,
+    /// Emit JSON.
+    #[arg(long = "json", global = true)]
+    pub json: bool,
+}
+
+/// `tern providers` subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum ProvidersCommand {
+    /// List API providers and local LLMs (default).
+    List,
+    /// Forget an API provider's stored key (or one account's key).
+    Logout(ProvidersLogoutArgs),
+}
+
+/// `tern providers logout` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct ProvidersLogoutArgs {
+    /// Provider name (API preset or local server).
+    #[arg(value_name = "PROVIDER")]
+    pub provider: String,
+    /// Isolated account to log out (defaults to the provider key).
+    #[arg(long = "account", value_name = "ID")]
+    pub account: Option<String>,
+}
+
+/// `tern accounts` arguments.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountsArgs {
+    /// Action: list (default), add, logout, use, failover, reset-cooldown or
+    /// remove.
+    #[command(subcommand)]
+    pub command: Option<AccountsCommand>,
+}
+
+/// `tern accounts` subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum AccountsCommand {
+    /// List configured accounts grouped by provider (default).
+    List(AccountsListArgs),
+    /// Add an API account.
+    Add(AccountsAddArgs),
+    /// Log out one account (or the provider's active account).
+    Logout(AccountsLogoutArgs),
+    /// Make an account the sticky active account for its provider.
+    Use(AccountsUseArgs),
+    /// Enable or disable automatic failover for a provider.
+    Failover(AccountsFailoverArgs),
+    /// Clear an account's cooldown.
+    ResetCooldown(AccountsResetCooldownArgs),
+    /// Remove a stored account.
+    Remove(AccountsRemoveArgs),
+}
+
+/// `tern accounts list` arguments.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountsListArgs {
     /// Emit JSON.
     #[arg(long = "json")]
     pub json: bool,
+}
+
+/// `tern accounts add` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AccountsAddArgs {
+    /// Provider name (API preset or local server).
+    pub provider: String,
+    /// Human-readable account label.
+    pub label: String,
+    /// API key for hosted providers (read from stdin when piped).
+    #[arg(long = "api-key", value_name = "KEY")]
+    pub api_key: Option<String>,
+    /// Optional base URL override for this account.
+    #[arg(long = "base-url", value_name = "URL")]
+    pub base_url: Option<String>,
+}
+
+/// `tern accounts logout` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AccountsLogoutArgs {
+    /// Provider name.
+    pub provider: String,
+    /// Account id or label (defaults to the active account).
+    pub account: Option<String>,
+    /// Emit JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// `tern accounts use` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AccountsUseArgs {
+    /// Provider name.
+    pub provider: String,
+    /// Account id or label.
+    pub account: String,
+}
+
+/// `tern accounts failover` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AccountsFailoverArgs {
+    /// Provider name.
+    pub provider: String,
+    /// `on` or `off`.
+    #[arg(value_name = "STATE", value_enum)]
+    pub state: AccountsFailoverState,
+}
+
+/// Auto-failover toggle accepted by `tern accounts failover`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[value(rename_all = "lower")]
+pub enum AccountsFailoverState {
+    /// Automatically switch to the next account.
+    On,
+    /// Keep using the active account even when it is rate limited.
+    Off,
+}
+
+/// `tern accounts reset-cooldown` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AccountsResetCooldownArgs {
+    /// Provider name.
+    pub provider: String,
+    /// Account id or label.
+    pub account: String,
+}
+
+/// `tern accounts remove` arguments.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AccountsRemoveArgs {
+    /// Provider name.
+    pub provider: String,
+    /// Account id or label.
+    pub account: String,
 }
 
 /// `tern theme` arguments.
@@ -751,6 +890,14 @@ impl UninstallArgs {
     }
 }
 
+/// `tern completions` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct CompletionsArgs {
+    /// Shell to generate a completion script for.
+    #[arg(value_name = "SHELL")]
+    pub shell: clap_complete::Shell,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +1019,99 @@ mod tests {
         assert!(matches!(
             parse(&["stats", "--json"]).command,
             Some(Command::Stats(StatsArgs { json: true }))
+        ));
+        assert!(matches!(
+            parse(&["providers"]).command,
+            Some(Command::Providers(ProvidersArgs {
+                command: None,
+                json: false
+            }))
+        ));
+        assert!(matches!(
+            parse(&["providers", "list", "--json"]).command,
+            Some(Command::Providers(ProvidersArgs {
+                command: Some(ProvidersCommand::List),
+                json: true
+            }))
+        ));
+        assert!(matches!(
+            parse(&[
+                "providers",
+                "logout",
+                "deepseek",
+                "--account",
+                "work"
+            ])
+            .command,
+            Some(Command::Providers(ProvidersArgs {
+                command: Some(ProvidersCommand::Logout(ProvidersLogoutArgs {
+                    provider,
+                    account: Some(account)
+                })),
+                ..
+            })) if provider == "deepseek" && account == "work"
+        ));
+        assert!(matches!(
+            parse(&["accounts"]).command,
+            Some(Command::Accounts(AccountsArgs { command: None }))
+        ));
+        assert!(matches!(
+            parse(&["account", "list", "--json"]).command,
+            Some(Command::Accounts(AccountsArgs {
+                command: Some(AccountsCommand::List(AccountsListArgs { json: true }))
+            }))
+        ));
+        assert!(matches!(
+            parse(&[
+                "accounts",
+                "add",
+                "deepseek",
+                "Work",
+                "--api-key",
+                "sk-test"
+            ])
+            .command,
+            Some(Command::Accounts(AccountsArgs {
+                command: Some(AccountsCommand::Add(AccountsAddArgs { .. }))
+            }))
+        ));
+        assert!(matches!(
+            parse(&["accounts", "logout", "deepseek", "--json"]).command,
+            Some(Command::Accounts(AccountsArgs {
+                command: Some(AccountsCommand::Logout(AccountsLogoutArgs {
+                    json: true,
+                    ..
+                }))
+            }))
+        ));
+        assert!(matches!(
+            parse(&["accounts", "use", "deepseek", "work"]).command,
+            Some(Command::Accounts(AccountsArgs {
+                command: Some(AccountsCommand::Use(AccountsUseArgs { .. }))
+            }))
+        ));
+        assert!(matches!(
+            parse(&["accounts", "failover", "deepseek", "off"]).command,
+            Some(Command::Accounts(AccountsArgs {
+                command: Some(AccountsCommand::Failover(AccountsFailoverArgs {
+                    state: AccountsFailoverState::Off,
+                    ..
+                }))
+            }))
+        ));
+        assert!(matches!(
+            parse(&["accounts", "reset-cooldown", "deepseek", "personal"]).command,
+            Some(Command::Accounts(AccountsArgs {
+                command: Some(AccountsCommand::ResetCooldown(
+                    AccountsResetCooldownArgs { .. }
+                ))
+            }))
+        ));
+        assert!(matches!(
+            parse(&["accounts", "remove", "deepseek", "personal"]).command,
+            Some(Command::Accounts(AccountsArgs {
+                command: Some(AccountsCommand::Remove(AccountsRemoveArgs { .. }))
+            }))
         ));
         assert!(matches!(
             parse(&["plugins", "list", "--json"]).command,
@@ -996,5 +1236,36 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn parses_completions_for_every_supported_shell() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::PowerShell,
+        ] {
+            let cli = parse(&["completions", &shell.to_string()]);
+            match cli.command {
+                Some(Command::Completions(args)) => assert_eq!(args.shell, shell),
+                other => panic!("expected completions, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn completions_accepts_the_completion_alias() {
+        assert!(matches!(
+            parse(&["completion", "bash"]).command,
+            Some(Command::Completions(CompletionsArgs {
+                shell: clap_complete::Shell::Bash
+            }))
+        ));
+    }
+
+    #[test]
+    fn completions_requires_a_shell() {
+        assert!(Cli::try_parse_from(["tern", "completions"]).is_err());
     }
 }

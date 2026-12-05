@@ -697,6 +697,15 @@ pub struct SessionStatsResult {
     /// Cross-session store rollup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<Value>,
+    /// Provider powering the active session, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Model powering the active session, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-tool and per-sub-agent activity for the live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_breakdown: Option<Value>,
 }
 
 #[cfg(test)]

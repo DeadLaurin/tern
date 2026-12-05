@@ -280,6 +280,12 @@ impl Store {
             builder.create(&blobs)?;
         }
 
+        #[cfg(unix)]
+        {
+            enforce_private_dir(&dir)?;
+            enforce_private_dir(&blobs)?;
+        }
+
         let store = Self {
             inner: Arc::new(StoreInner {
                 dir,
@@ -580,7 +586,7 @@ impl StoreInner {
         }
 
         let data = self.read_blob(&record.before_hash)?;
-        write_file_atomic(&record.path, &data, record.before_mode & 0o777)?;
+        write_file_atomic(&record.path, &data, restore_mode(record.before_mode))?;
         Ok(RestoreAction::Write)
     }
 
@@ -757,6 +763,31 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn file_mode(_meta: &fs::Metadata) -> u32 {
     0
+}
+
+/// Returns the permission bits to restore for a recorded pre-turn mode.
+///
+/// Old or hand-edited state may contain `0`; restoring that literally would
+/// leave the file unreadable, so fall back to a conventional default.
+fn restore_mode(before_mode: u32) -> u32 {
+    #[cfg(unix)]
+    {
+        let mode = before_mode & 0o777;
+        if mode == 0 { 0o644 } else { mode }
+    }
+    #[cfg(not(unix))]
+    {
+        before_mode
+    }
+}
+
+#[cfg(unix)]
+fn enforce_private_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::metadata(path)?;
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1012,6 +1043,51 @@ mod tests {
         assert_eq!(read_test_file(&file), "important contents");
         #[cfg(unix)]
         assert_eq!(mode_of(&file), 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_defaults_zero_before_mode_to_readable() {
+        let fixture = test_store("zero-mode");
+        let store = &fixture.store;
+        let file = fixture.work.join("zero.txt");
+        write_test_file(&file, "before", 0o600);
+
+        let turn = store.begin_turn(1, "zero mode");
+        turn.record_before(&file).unwrap();
+        write_test_file(&file, "after", 0o600);
+        turn.commit().unwrap();
+
+        // Simulate legacy/hand-edited state that recorded no mode at all.
+        {
+            let mut state = lock(&store.inner.state);
+            state.turns[0].records[0].before_mode = 0;
+            store.inner.persist_turns(&state.turns).unwrap();
+        }
+        write_test_file(&file, "changed", 0o600);
+
+        let result = store.undo().unwrap();
+        require_contains(&result.restored, &file);
+        assert_eq!(read_test_file(&file), "before");
+        assert_eq!(mode_of(&file), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopening_a_store_enforces_private_directories() {
+        let fixture = test_store("private");
+        let dir = fixture.store.dir().to_path_buf();
+        let blobs = dir.join(BLOBS_DIR_NAME);
+        drop(fixture.store);
+
+        set_mode(&dir, 0o755);
+        set_mode(&blobs, 0o755);
+
+        let reopened = Store::new(fixture._root.path().join("checkpoints"), "private").unwrap();
+        assert_eq!(mode_of(reopened.dir()), 0o700);
+        assert_eq!(mode_of(&reopened.dir().join(BLOBS_DIR_NAME)), 0o700);
+        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(&blobs), 0o700);
     }
 
     #[test]

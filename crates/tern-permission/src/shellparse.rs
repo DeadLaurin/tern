@@ -297,14 +297,9 @@ impl Lexer {
     }
 
     fn starts_with(&self, s: &str) -> bool {
-        let mut index = self.pos;
-        for c in s.chars() {
-            if self.chars.get(index) != Some(&c) {
-                return false;
-            }
-            index += 1;
-        }
-        true
+        s.chars()
+            .enumerate()
+            .all(|(offset, c)| self.chars.get(self.pos + offset) == Some(&c))
     }
 
     fn skip_blanks(&mut self) {
@@ -410,8 +405,7 @@ impl Lexer {
     fn lex_word_body(&mut self, stop_at_delimiters: bool) -> Result<Word, ShellError> {
         let mut parts: Vec<WordPart> = Vec::new();
         let mut lit = String::new();
-        loop {
-            let Some(c) = self.peek() else { break };
+        while let Some(c) = self.peek() {
             // `<(` and `>(` start process substitutions, so they must not be
             // treated as redirection operators.
             let starts_process_substitution =
@@ -560,7 +554,12 @@ impl Lexer {
             Some('(') => {
                 if self.peek_at(2) == Some('(') {
                     self.pos += 3;
-                    let _ = self.scan_parens(2)?;
+                    let source = self.scan_parens(2)?;
+                    // Arithmetic expansion still evaluates nested command
+                    // substitutions: `$(( $(cmd) ))` runs `cmd`.
+                    if source.contains("$(") || source.contains('`') {
+                        self.nested.push(source);
+                    }
                     Ok(Some(WordPart::Arithmetic))
                 } else {
                     self.pos += 2;
@@ -626,6 +625,21 @@ impl Lexer {
                     self.pos += 1;
                     depth += 1;
                     raw.push('{');
+                }
+                Some('$') => match self.peek_at(1) {
+                    // `${x:-$(cmd)}` and `${x:-${y:-$(cmd)}}` must not hide
+                    // command substitutions from recursive analysis.
+                    Some('(') | Some('{') => {
+                        let _ = self.lex_dollar()?;
+                    }
+                    _ => {
+                        self.pos += 1;
+                        raw.push('$');
+                    }
+                },
+                Some('`') => {
+                    // `${x:-`cmd`}` runs `cmd`.
+                    let _ = self.lex_backquote()?;
                 }
                 Some('\\') => {
                     self.pos += 1;
@@ -1227,7 +1241,7 @@ pub fn command_texts_for_deny(command: &str) -> Vec<String> {
 
 fn push_unique(out: &mut Vec<String>, seen: &mut Vec<String>, text: &str) {
     let text = collapse_spaces(text);
-    if text.is_empty() || seen.iter().any(|existing| *existing == text) {
+    if text.is_empty() || seen.contains(&text) {
         return;
     }
     seen.push(text.clone());
@@ -1245,7 +1259,7 @@ fn scan_for_deny(
         return;
     }
     let key = collapse_spaces(command);
-    if key.is_empty() || seen_command.iter().any(|existing| *existing == key) {
+    if key.is_empty() || seen_command.contains(&key) {
         return;
     }
     seen_command.push(key);
@@ -1960,6 +1974,26 @@ mod tests {
             vec!["a", "b", "c", "d", "e", "f"]
         );
         assert_eq!(shell_segments("(a)"), vec!["a"]);
+    }
+
+    #[test]
+    fn nested_substitutions_in_parameter_expansions_are_analysed() {
+        let cases = [
+            "echo ${x:-$(rm -rf /etc)}",
+            "echo ${x:-`rm -rf /etc`}",
+            "echo $(( $(rm -rf /etc) ))",
+        ];
+        for command in cases {
+            let texts = command_texts_for_deny(command);
+            assert!(
+                texts.iter().any(|text| text == "rm -rf /etc"),
+                "nested command not extracted from {command:?}: {texts:?}"
+            );
+            assert!(
+                crate::rules::default_bash_deny_reason(command).is_some(),
+                "destructive deny engine missed {command:?}"
+            );
+        }
     }
 
     #[test]

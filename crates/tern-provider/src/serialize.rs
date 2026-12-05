@@ -206,6 +206,104 @@ pub fn prepare_messages_for_request(history: &[Message]) -> Vec<Message> {
 }
 
 /// Returns the SHA-256 hex digest of the canonical request bytes.
+pub const ANTHROPIC_PROMPT_CACHE_BETA: &str = "prompt-caching-2024-07-31";
+
+/// Returns `true` when `provider_name` selects an Anthropic endpoint.
+pub fn is_anthropic_provider(provider_name: &str) -> bool {
+    let name = provider_name.trim();
+    name.eq_ignore_ascii_case("anthropic") || name.to_ascii_lowercase().contains("anthropic")
+}
+
+/// Returns `true` when `base_url` points at an Anthropic host.
+pub fn is_anthropic_endpoint(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "api.anthropic.com" || host.ends_with(".anthropic.com")
+}
+
+/// Adds Anthropic `cache_control` breakpoints to an already-serialized request
+/// body.
+///
+/// Breakpoints are placed on the stable prompt prefix (last tool definition,
+/// system message) and on the most recent message, so repeated turns hit the
+/// cache instead of re-billing the whole conversation. The transformation is
+/// idempotent: calling it on an already-marked body returns identical bytes.
+///
+/// Callers must only use this for Anthropic endpoints; OpenAI-compatible
+/// requests keep their byte-identical wire format.
+pub fn apply_anthropic_prompt_cache(body: &[u8]) -> Result<Vec<u8>, ProviderError> {
+    let mut value: Value = serde_json::from_slice(body)
+        .map_err(|err| ProviderError::Decode(format!("parse request for cache hints: {err}")))?;
+
+    if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut)
+        && let Some(tool) = tools.last_mut()
+    {
+        mark_cache_control(tool);
+    }
+
+    if let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) {
+        let system_index = messages
+            .iter()
+            .rposition(|message| message.get("role").and_then(Value::as_str) == Some("system"));
+        if let Some(index) = system_index {
+            mark_message_cache_control(&mut messages[index]);
+        }
+        if let Some(index) = messages.len().checked_sub(1)
+            && Some(index) != system_index
+        {
+            mark_message_cache_control(&mut messages[index]);
+        }
+    }
+
+    serde_json::to_vec(&value)
+        .map_err(|err| ProviderError::Decode(format!("serialize request with cache hints: {err}")))
+}
+
+fn mark_message_cache_control(message: &mut Value) {
+    let Some(object) = message.as_object_mut() else {
+        return;
+    };
+    match object.get_mut("content") {
+        Some(Value::String(text)) => {
+            let text = std::mem::take(text);
+            let mut block = serde_json::Map::new();
+            block.insert("type".into(), Value::String("text".into()));
+            block.insert("text".into(), Value::String(text));
+            block.insert("cache_control".into(), cache_control());
+            object.insert("content".into(), Value::Array(vec![Value::Object(block)]));
+        }
+        Some(Value::Array(blocks)) => {
+            if let Some(block) = blocks.last_mut() {
+                mark_cache_control(block);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_cache_control(value: &mut Value) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    if object.contains_key("cache_control") {
+        return false;
+    }
+    object.insert("cache_control".into(), cache_control());
+    true
+}
+
+fn cache_control() -> Value {
+    let mut control = serde_json::Map::new();
+    control.insert("type".into(), Value::String("ephemeral".into()));
+    Value::Object(control)
+}
+
+/// Returns the SHA-256 hex digest of the canonical request bytes.
 pub fn prefix_hash(req: &ChatRequest) -> Result<String, ProviderError> {
     let bytes = marshal_canonical_request(req)?;
     Ok(sha256::hex_digest(&bytes))
@@ -450,6 +548,67 @@ mod tests {
         ];
         assert_eq!(prepare_messages_for_request(&history), history);
         assert!(prepare_messages_for_request(&[]).is_empty());
+    }
+
+    #[test]
+    fn anthropic_detection() {
+        assert!(is_anthropic_provider("anthropic"));
+        assert!(is_anthropic_provider("Anthropic"));
+        assert!(is_anthropic_provider("anthropic-messages"));
+        assert!(!is_anthropic_provider("openrouter"));
+        assert!(!is_anthropic_provider(""));
+        assert!(is_anthropic_endpoint("https://api.anthropic.com/v1"));
+        assert!(is_anthropic_endpoint("https://api.anthropic.com"));
+        assert!(is_anthropic_endpoint("https://eu.anthropic.com/v1"));
+        assert!(!is_anthropic_endpoint("https://api.deepseek.com"));
+        assert!(!is_anthropic_endpoint(
+            "https://anthropic.com.evil.example/v1"
+        ));
+        assert!(!is_anthropic_endpoint("https://notanthropic.com/v1"));
+        assert!(!is_anthropic_endpoint("not a url"));
+    }
+
+    #[test]
+    fn anthropic_cache_breakpoints_are_stable_and_idempotent() {
+        let req = ChatRequest {
+            model: "claude-3.5-sonnet".into(),
+            messages: vec![
+                Message::system("be terse"),
+                Message::user("old"),
+                Message::assistant("answer"),
+                Message::user("current"),
+            ],
+            tools: vec![
+                ToolDef::new("zeta", "", json!({"b": 1})),
+                ToolDef::new("alpha", "", json!({"a": 1})),
+            ],
+            ..ChatRequest::default()
+        };
+        let plain = marshal_request_for_provider(&req, "anthropic").unwrap();
+        let marked = apply_anthropic_prompt_cache(&plain).unwrap();
+        let marked_again = apply_anthropic_prompt_cache(&marked).unwrap();
+        assert_eq!(marked, marked_again, "helper must be idempotent");
+
+        let value: Value = serde_json::from_slice(&marked).unwrap();
+        let tools = value["tools"].as_array().unwrap();
+        // Canonical ordering puts zeta last, so the final tool gets the mark.
+        assert_eq!(tools[1]["function"]["name"], "zeta");
+        assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(value["messages"][0]["content"][0]["text"], "be terse");
+        assert_eq!(
+            value["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            value["messages"][3]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        // The unmarked serialization keeps the OpenAI-compatible wire format.
+        let plain_value: Value = serde_json::from_slice(&plain).unwrap();
+        assert!(plain_value["tools"][1].get("cache_control").is_none());
+        assert!(plain_value["messages"][0]["content"].is_string());
     }
 
     #[test]

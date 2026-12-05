@@ -107,7 +107,7 @@ pub use types::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS_LIMIT, Definition, EVENT_SUBAGENT_APPROVAL,
     EVENT_SUBAGENT_DELTA, EVENT_SUBAGENT_END, EVENT_SUBAGENT_START, EVENT_SUBAGENT_STEP, Event,
     HARD_MAX_DEPTH, RUNNER_DEFAULT_MAX_STEPS, STATUS_CANCELLED, STATUS_DONE, STATUS_FAILED,
-    STATUS_LIMIT_REACHED, STATUS_QUEUED, STATUS_RUNNING, STATUS_WAITING_APPROVAL, Task, TaskResult,
-    YOLO_STEP_LIMIT, agent_infos, builtin_definition, builtin_definitions, general_tools,
-    normalize_tool_names,
+    STATUS_LIMIT_REACHED, STATUS_QUEUED, STATUS_RUNNING, STATUS_WAITING_APPROVAL, SteeringQueue,
+    Task, TaskResult, YOLO_STEP_LIMIT, agent_infos, builtin_definition, builtin_definitions,
+    general_tools, normalize_tool_names,
 };

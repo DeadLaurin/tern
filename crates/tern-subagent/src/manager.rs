@@ -15,7 +15,10 @@
 //!   each finished run appends a [`SubagentLink`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -38,8 +41,8 @@ use crate::runner::{CostFn, EventSink, Runner};
 use crate::types::{
     AGENT_GENERAL, AgentReport, AgentStatus, Budget, Cancellation, DEFAULT_MAX_AGENTS_LIMIT,
     DEFAULT_MAX_DEPTH, Definition, EVENT_SUBAGENT_END, EVENT_SUBAGENT_START, Event, HARD_MAX_DEPTH,
-    STATUS_CANCELLED, STATUS_FAILED, STATUS_LIMIT_REACHED, STATUS_QUEUED, STATUS_RUNNING, Task,
-    YOLO_STEP_LIMIT,
+    STATUS_CANCELLED, STATUS_FAILED, STATUS_LIMIT_REACHED, STATUS_QUEUED, STATUS_RUNNING,
+    SteeringQueue, Task, YOLO_STEP_LIMIT,
 };
 
 /// Configuration for a [`Manager`].
@@ -158,6 +161,7 @@ struct AgentRuntime {
     current_tool: String,
     started: DateTime<Utc>,
     report: Option<AgentReport>,
+    steer: Arc<SteeringQueue>,
 }
 
 #[derive(Debug, Default)]
@@ -216,6 +220,7 @@ struct Registration {
     task: Task,
     cancel: Cancellation,
     timeout: Option<Duration>,
+    guard: PendingGuard,
 }
 
 impl Manager {
@@ -429,6 +434,11 @@ impl Manager {
                     .as_ref()
                     .map(|report| report.summary.clone())
                     .unwrap_or_default(),
+                worktree_path: runtime
+                    .report
+                    .as_ref()
+                    .map(|report| report.worktree_path.clone())
+                    .unwrap_or_default(),
             });
         }
         out
@@ -470,6 +480,47 @@ impl Manager {
             .find(|child| child.id().ends_with(&suffix))
     }
 
+    /// Reports whether `id` is a registered agent that has not finished yet.
+    ///
+    /// UI callers can use this to decide whether a sub-agent window should
+    /// offer direct steering.
+    pub fn is_active(&self, id: &str) -> bool {
+        lock(&self.inner)
+            .agents
+            .get(id)
+            .is_some_and(|runtime| runtime.report.is_none())
+    }
+
+    /// Queues a direct steering instruction for a running sub-agent.
+    ///
+    /// The runner drains the queue before its next model step (which includes
+    /// the moment right after the current tool call), appends
+    /// `[User steering]: <message>` to the child conversation, persists it to
+    /// the child session when attached, and emits a `subagent_step` event with
+    /// `Steering: ...` as the detail.
+    ///
+    /// Returns `false` when the message is empty after trimming, the agent id
+    /// is unknown, or the agent has already finished.
+    pub fn steer(&self, agent_id: &str, message: &str) -> bool {
+        let message = message.trim();
+        if message.is_empty() {
+            return false;
+        }
+        let inner = lock(&self.inner);
+        let Some(runtime) = inner.agents.get(agent_id) else {
+            return false;
+        };
+        if runtime.report.is_some() {
+            return false;
+        }
+        runtime.steer.push(message)
+    }
+
+    /// Alias for [`Manager::steer`], suitable for UI message senders.
+    pub fn send_message(&self, agent_id: &str, message: &str) -> bool {
+        self.steer(agent_id, message)
+    }
+
     /// Cancels only the named agent.
     ///
     /// The parent turn and all other agents continue unaffected.
@@ -501,10 +552,15 @@ impl Manager {
     /// Waits until every currently registered agent has finished.
     pub async fn wait(&self) {
         loop {
+            // Register interest before checking `pending` so a `notify_waiters`
+            // that fires between the check and the await is not lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if lock(&self.inner).pending == 0 {
                 return;
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 
@@ -523,7 +579,7 @@ impl Manager {
     }
 
     fn register(
-        &self,
+        self: &Arc<Self>,
         parent: &CancellationToken,
         task: Task,
     ) -> Result<Registration, Box<AgentReport>> {
@@ -590,11 +646,15 @@ impl Manager {
                 current_tool: String::new(),
                 started: Utc::now(),
                 report: None,
+                steer: Arc::new(SteeringQueue::new()),
             },
         );
         inner.order.push(id.clone());
         inner.pending += 1;
         drop(inner);
+        // The guard releases the pending slot even if `execute` panics or the
+        // spawned task is aborted before `finish` runs.
+        let guard = PendingGuard::new(Arc::clone(self));
 
         let mut event = Event::new(EVENT_SUBAGENT_START, &id)
             .with_status(STATUS_QUEUED)
@@ -609,6 +669,7 @@ impl Manager {
             task,
             cancel,
             timeout,
+            guard,
         })
     }
 
@@ -616,9 +677,10 @@ impl Manager {
         let Registration {
             id,
             definition,
-            task,
+            mut task,
             cancel,
             timeout,
+            mut guard,
         } = registration;
 
         let permit = {
@@ -626,7 +688,14 @@ impl Manager {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    return self.finish(&id, &definition, &task, &cancel, cancellation_report(&id, &task, &cancel));
+                    return self.finish(
+                        &id,
+                        &definition,
+                        &task,
+                        &cancel,
+                        &mut guard,
+                        cancellation_report(&id, &task, &cancel),
+                    );
                 }
                 permit = sem.acquire_owned() => permit,
             }
@@ -641,6 +710,7 @@ impl Manager {
                     &definition,
                     &task,
                     &cancel,
+                    &mut guard,
                     cancelled_report(&id, &task, "manager has been cancelled"),
                 );
             }
@@ -652,6 +722,7 @@ impl Manager {
                 &definition,
                 &task,
                 &cancel,
+                &mut guard,
                 cancellation_report(&id, &task, &cancel),
             );
         }
@@ -676,11 +747,42 @@ impl Manager {
                 &definition,
                 &task,
                 &cancel,
+                &mut guard,
                 limit_report(&id, &task, "session cost budget reached"),
             );
         }
 
         let cfg = self.config();
+
+        // `isolation: "worktree"` gives the agent its own git worktree so its
+        // edits can never touch the parent checkout. The worktree is inspected
+        // and either cleaned up or retained after the run.
+        let mut worktree = if task.isolation.trim().eq_ignore_ascii_case("worktree") {
+            let source = if task.work_dir.trim().is_empty() {
+                cfg.work_dir.clone()
+            } else {
+                PathBuf::from(task.work_dir.trim())
+            };
+            match Worktree::prepare(&source, &id) {
+                Ok(worktree) => {
+                    task.work_dir = worktree.path.to_string_lossy().into_owned();
+                    Some(worktree)
+                }
+                Err(err) => {
+                    return self.finish(
+                        &id,
+                        &definition,
+                        &task,
+                        &cancel,
+                        &mut guard,
+                        failed_report(&id, &task, format!("worktree isolation failed: {err}")),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
         let force_read_only = cfg.plan_mode
             || definition.read_only
             || cfg
@@ -692,7 +794,7 @@ impl Manager {
         if !task.approval_mode.trim().is_empty() {
             override_mode = task.approval_mode.trim().to_string();
         }
-        let child_permission = cfg.permission.clone().map(|engine| {
+        let mut child_permission = cfg.permission.clone().map(|engine| {
             engine.derive_child(
                 if override_mode.is_empty() {
                     None
@@ -702,6 +804,10 @@ impl Manager {
                 force_read_only,
             )
         });
+        if let Some(worktree) = &worktree {
+            child_permission =
+                child_permission.map(|engine| engine.with_work_dir(worktree.path.clone()));
+        }
 
         let mut max_steps = cfg.max_steps;
         if task.max_steps > 0 {
@@ -733,7 +839,11 @@ impl Manager {
         runner.lsp = cfg.lsp.clone();
         runner.session = cfg.session.clone();
         runner.parent_tool_call_id = task.parent_tool_call_id.clone();
-        runner.work_dir = cfg.work_dir.clone();
+        runner.work_dir = worktree
+            .as_ref()
+            .map(|worktree| worktree.path.clone())
+            .unwrap_or_else(|| cfg.work_dir.clone());
+        runner.steer = self.steering_queue(&id);
         runner.shell = cfg.shell.clone();
         runner.search_backend = cfg.search_backend.clone();
         runner.search_endpoint = cfg.search_endpoint.clone();
@@ -762,8 +872,59 @@ impl Manager {
             status_manager.set_runtime_status(&status_id, status, current_tool);
         }));
 
-        let report = Arc::new(runner).run(cancel.clone(), timeout).await;
-        self.finish(&id, &definition, &task, &cancel, report)
+        let mut report = Arc::new(runner).run(cancel.clone(), timeout).await;
+        if let Some(worktree) = &mut worktree {
+            self.finalize_worktree(worktree, &mut report);
+        }
+        self.finish(&id, &definition, &task, &cancel, &mut guard, report)
+    }
+
+    /// Returns the shared steering queue for an active agent.
+    fn steering_queue(&self, id: &str) -> Option<Arc<SteeringQueue>> {
+        lock(&self.inner)
+            .agents
+            .get(id)
+            .map(|runtime| Arc::clone(&runtime.steer))
+    }
+
+    /// Cleans up a clean worktree, or keeps a dirty one and records its path
+    /// and changed files on the report.
+    fn finalize_worktree(&self, worktree: &mut Worktree, report: &mut AgentReport) {
+        match worktree.changes() {
+            Ok(changes) if changes.trim().is_empty() => {
+                worktree.remove();
+                worktree.retained = true;
+            }
+            Ok(changes) => {
+                worktree.retained = true;
+                report.worktree_path = worktree.path.display().to_string();
+                report.summary.push_str(&format!(
+                    "\n\n[Worktree changes in {}]\n{}",
+                    report.worktree_path,
+                    changes.trim_end()
+                ));
+                let mut changed = report.files_changed.clone();
+                for line in changes.lines() {
+                    if let Some(path) = line.get(3..).map(str::trim)
+                        && !path.is_empty()
+                    {
+                        changed.push(path.to_string());
+                    }
+                }
+                report.files_changed = crate::runner::unique_sorted(changed);
+            }
+            Err(err) => {
+                worktree.retained = true;
+                report.worktree_path = worktree.path.display().to_string();
+                if report.error.is_empty() {
+                    report.error = format!("worktree status failed: {err}");
+                }
+                report.summary.push_str(&format!(
+                    "\n\n[Worktree retained at {}: could not inspect changes: {err}]",
+                    report.worktree_path
+                ));
+            }
+        }
     }
 
     fn finish(
@@ -772,6 +933,7 @@ impl Manager {
         definition: &Definition,
         task: &Task,
         cancel: &Cancellation,
+        guard: &mut PendingGuard,
         mut report: AgentReport,
     ) -> AgentReport {
         report.agent_id = id.to_string();
@@ -787,8 +949,10 @@ impl Manager {
                 runtime.report = Some(report.clone());
             }
             inner.completed.insert(id.to_string(), report.clone());
-            inner.pending = inner.pending.saturating_sub(1);
         }
+        // Release the pending slot exactly once; the guard's `Drop` is a no-op
+        // after this point.
+        guard.release();
         self.record_link(task, &report);
 
         let mut event = Event::new(EVENT_SUBAGENT_END, id)
@@ -803,7 +967,8 @@ impl Manager {
         event.summary = report.summary.clone();
         event.detail = report.error.clone();
         self.emit(event);
-        self.notify.notify_one();
+        // Wake every waiter (`wait`, `shutdown`, timeouts), not just one.
+        self.notify.notify_waiters();
         report
     }
 
@@ -856,6 +1021,150 @@ impl Manager {
             duration_ms: i64::try_from(report.duration.as_millis()).unwrap_or(i64::MAX),
         });
     }
+}
+
+/// Releases one slot of `Manager::pending`, even on panic or abort.
+struct PendingGuard {
+    manager: Arc<Manager>,
+    armed: bool,
+}
+
+impl PendingGuard {
+    fn new(manager: Arc<Manager>) -> Self {
+        Self {
+            manager,
+            armed: true,
+        }
+    }
+
+    /// Releases the slot and disarms the guard.
+    fn release(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        {
+            let mut inner = lock(&self.manager.inner);
+            inner.pending = inner.pending.saturating_sub(1);
+        }
+        self.manager.notify.notify_waiters();
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A temporary git worktree created for one sub-agent run.
+#[derive(Debug)]
+struct Worktree {
+    repo_root: PathBuf,
+    path: PathBuf,
+    /// Set once the worktree has been removed or deliberately retained.
+    retained: bool,
+}
+
+impl Drop for Worktree {
+    fn drop(&mut self) {
+        if !self.retained {
+            self.remove();
+        }
+    }
+}
+
+impl Worktree {
+    /// Verifies `work_dir` is inside a git repository and creates a detached
+    /// worktree at `<temp_dir>/tern-wt-<agent_id>` from `HEAD`.
+    fn prepare(work_dir: &Path, agent_id: &str) -> Result<Self, String> {
+        let repo_root = git_output(
+            work_dir,
+            &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
+        )
+        .map_err(|err| {
+            format!(
+                "{} is not inside a git repository (git rev-parse --show-toplevel failed: {})",
+                work_dir.display(),
+                if err.is_empty() {
+                    "not a git repository"
+                } else {
+                    err.as_str()
+                }
+            )
+        })?;
+        if repo_root.trim().is_empty() {
+            return Err(format!(
+                "{} is not inside a git repository",
+                work_dir.display()
+            ));
+        }
+        let repo_root = PathBuf::from(repo_root.trim());
+        // Agent ids are only unique within one manager. Add the process id and
+        // a process-wide sequence so concurrent managers (and stale leftovers
+        // from earlier processes) never collide on a worktree path.
+        static WORKTREE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = WORKTREE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("tern-wt-{agent_id}-{}-{seq}", std::process::id()));
+        if path.exists() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+        git_output(
+            &repo_root,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                path.as_os_str(),
+                OsStr::new("HEAD"),
+            ],
+        )
+        .map_err(|err| format!("could not create worktree at {}: {err}", path.display()))?;
+        Ok(Self {
+            repo_root,
+            path,
+            retained: false,
+        })
+    }
+
+    /// Returns `git status --porcelain` for the worktree.
+    fn changes(&self) -> Result<String, String> {
+        git_output(
+            &self.path,
+            &[OsStr::new("status"), OsStr::new("--porcelain")],
+        )
+    }
+
+    /// Removes the worktree from git and deletes its directory.
+    fn remove(&self) {
+        let _ = git_output(
+            &self.repo_root,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("remove"),
+                OsStr::new("--force"),
+                self.path.as_os_str(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Runs `git -C dir args...`, returning trimmed stdout on success.
+fn git_output(dir: &Path, args: &[&OsStr]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to run git: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Err(if stderr.is_empty() { stdout } else { stderr });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Resolves the sandbox inherited by a child runner.
@@ -1101,6 +1410,77 @@ mod tests {
         // Only the effective child policy is disabled; the manager keeps the
         // configured policy for later non-super-yolo children.
         assert_eq!(manager.config().sandbox, policy);
+    }
+
+    #[test]
+    fn worktree_drop_removes_unretained_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("worktree");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("file.txt"), "dirty").unwrap();
+        let worktree = Worktree {
+            repo_root: dir.path().to_path_buf(),
+            path: path.clone(),
+            retained: false,
+        };
+        drop(worktree);
+        assert!(
+            !path.exists(),
+            "an unretained worktree must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn retained_worktree_survives_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("worktree");
+        std::fs::create_dir_all(&path).unwrap();
+        let worktree = Worktree {
+            repo_root: dir.path().to_path_buf(),
+            path: path.clone(),
+            retained: true,
+        };
+        drop(worktree);
+        assert!(path.exists(), "retained worktrees must not be deleted");
+    }
+
+    #[tokio::test]
+    async fn finish_wakes_every_concurrent_waiter() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Manager::shared(config(dir.path()));
+        lock(&manager.inner).pending = 1;
+        let mut guard = PendingGuard::new(Arc::clone(&manager));
+
+        let w1 = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.wait().await })
+        };
+        let w2 = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.wait().await })
+        };
+        // Give both waiters a chance to park on `notified()`.
+        tokio::task::yield_now().await;
+
+        let definition =
+            find_definition(&crate::types::builtin_definitions(), AGENT_EXPLORE).unwrap();
+        let task = Task::new("waiter test", "x", AGENT_EXPLORE);
+        manager.finish(
+            "agent-1",
+            &definition,
+            &task,
+            &Cancellation::new(),
+            &mut guard,
+            AgentReport::default(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            w1.await.unwrap();
+            w2.await.unwrap();
+        })
+        .await
+        .expect("both waiters must wake after finish");
+        assert_eq!(lock(&manager.inner).pending, 0);
     }
 
     #[test]

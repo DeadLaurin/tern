@@ -19,7 +19,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::models::sanitize_header_token;
-use crate::serialize::{marshal_request_for_provider, prefix_hash, prepare_messages_for_request};
+use crate::serialize::{
+    ANTHROPIC_PROMPT_CACHE_BETA, apply_anthropic_prompt_cache, is_anthropic_endpoint,
+    is_anthropic_provider, marshal_request_for_provider, prefix_hash, prepare_messages_for_request,
+};
 use crate::types::{
     ApiError, ChatRequest, EventStream, ModelCapabilities, Provider, ProviderError, StreamEvent,
     Usage, default_model_capabilities, status_reason,
@@ -32,12 +35,24 @@ pub const DEFAULT_DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
 pub const MAX_SSE_LINE_BYTES: usize = 16 << 20;
 /// Exclusive upper bound for tool-call indices.
 pub const MAX_TOOL_CALL_INDEX: usize = 1024;
+/// Maximum number of transient retries after the initial attempt.
+pub const MAX_TRANSIENT_RETRIES: usize = 3;
 /// Default number of retries after the initial attempt.
-pub const DEFAULT_MAX_RETRIES: usize = 4;
+pub const DEFAULT_MAX_RETRIES: usize = MAX_TRANSIENT_RETRIES;
 /// Default first retry delay.
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(500);
-/// Cap for server-requested retry waits.
-pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Cap for locally computed exponential backoff.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(8);
+/// Cap for server-requested retry waits (`Retry-After`).
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// Returns `true` for HTTP statuses that may succeed on a retry.
+///
+/// Client errors (400/401/403/404/422, context-too-long) are deliberately
+/// excluded: retrying them only wastes time and hides the real failure.
+pub fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+}
 /// Bound for establishing a connection / receiving response headers.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Bound for a single read while consuming a response body.
@@ -192,6 +207,12 @@ impl DeepSeekClient {
         }
     }
 
+    /// Returns `true` when this client talks to Anthropic (by provider name or
+    /// by host), in which case prompt-cache headers and breakpoints apply.
+    pub fn uses_anthropic_prompt_cache(&self) -> bool {
+        is_anthropic_provider(&self.provider_name) || is_anthropic_endpoint(&self.base_url)
+    }
+
     pub(crate) fn endpoint(&self) -> String {
         let base = if self.base_url.is_empty() {
             DEFAULT_DEEPSEEK_BASE_URL
@@ -234,6 +255,14 @@ impl DeepSeekClient {
                 builder = builder.header(header, value);
             }
         }
+        if self.uses_anthropic_prompt_cache()
+            && !self
+                .extra_headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("anthropic-beta"))
+        {
+            builder = builder.header("anthropic-beta", ANTHROPIC_PROMPT_CACHE_BETA);
+        }
         builder
     }
 
@@ -245,12 +274,12 @@ impl DeepSeekClient {
         }
         let mut exp = self.base_backoff();
         for _ in 0..attempt {
-            if exp >= Duration::from_secs(30) {
+            if exp >= MAX_BACKOFF {
                 break;
             }
             exp = exp.saturating_mul(2);
         }
-        let exp = exp.min(Duration::from_secs(30));
+        let exp = exp.min(MAX_BACKOFF);
         let half = exp / 2;
         if half.is_zero() {
             return exp;
@@ -281,16 +310,19 @@ impl DeepSeekClient {
                 .body(body.to_vec());
             builder = self.apply_headers(builder, false);
 
-            let response = match builder.send().await {
+            let response = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                response = builder.send() => response,
+            } {
                 Ok(response) => response,
                 Err(err) => {
                     if cancel.is_cancelled() {
                         return Err(ProviderError::Cancelled);
                     }
                     let error = ProviderError::Request(format!("send chat request: {err}"));
-                    if attempt == attempts - 1 {
-                        last_error = Some(error);
-                        break;
+                    if !is_retryable_transport_error(&err) || attempt == attempts - 1 {
+                        return Err(error);
                     }
                     last_error = Some(error);
                     if !sleep_or_cancel(cancel, self.backoff(attempt, None)).await {
@@ -313,7 +345,11 @@ impl DeepSeekClient {
                     .unwrap_or(""),
                 SystemTime::now(),
             );
-            let api_error = self.read_api_error(response).await;
+            let api_error = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                api_error = self.read_api_error(response) => api_error,
+            };
             let retryable = api_error.retryable;
             let error = ProviderError::Api(api_error);
             if !retryable || attempt == attempts - 1 {
@@ -336,6 +372,17 @@ impl DeepSeekClient {
     /// Drains and closes an error response, returning a typed API error.
     pub(crate) async fn read_api_error(&self, mut response: reqwest::Response) -> ApiError {
         let status = response.status().as_u16();
+        let retry_after = parse_retry_after(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or(""),
+            SystemTime::now(),
+        );
+        let retry_after = (status == 429 || status == 529)
+            .then_some(retry_after)
+            .filter(|delay| !delay.is_zero());
         let status_text = format!("{status} {}", status_reason(status))
             .trim()
             .to_string();
@@ -381,9 +428,10 @@ impl DeepSeekClient {
             status_code: status,
             message,
             error_type,
-            retryable: (status == 429 || status >= 500) && !context_too_long,
+            retryable: is_retryable_status(status) && !context_too_long,
             provider: self.provider_name.clone(),
             context_too_long,
+            retry_after,
         }
     }
 }
@@ -399,7 +447,10 @@ impl Provider for DeepSeekClient {
         prepared.messages = prepare_messages_for_request(&prepared.messages);
         prepared.stream = true;
 
-        let body = marshal_request_for_provider(&prepared, &self.provider_name)?;
+        let mut body = marshal_request_for_provider(&prepared, &self.provider_name)?;
+        if self.uses_anthropic_prompt_cache() {
+            body = apply_anthropic_prompt_cache(&body)?;
+        }
         if let Some(logger) = &self.debug_cache_logger
             && let Ok(hash) = prefix_hash(&prepared)
         {
@@ -503,6 +554,31 @@ fn pseudo_random() -> u64 {
     value
 }
 
+/// Returns `true` for transport failures worth retrying: timeouts, connection
+/// resets/aborts, and other transient socket errors. Errors produced by a
+/// cancelled request are filtered out by the caller before this check.
+pub(crate) fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() || err.is_request() {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(inner) = source {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::WouldBlock
+            );
+        }
+        source = inner.source();
+    }
+    false
+}
+
 async fn sleep_or_cancel(cancel: &CancellationToken, delay: Duration) -> bool {
     if delay.is_zero() {
         return true;
@@ -530,9 +606,18 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Duration {
         }
         return Duration::from_secs(seconds as u64);
     }
-    if value.bytes().all(|byte| byte.is_ascii_digit()) {
-        // Numeric but too large for i64: cap rather than wrapping.
-        return MAX_RETRY_AFTER;
+    // Fractional delta-seconds (for example `0.5`) are legal in practice even
+    // though RFC 9110 specifies an integer. Overflowing values cap instead of
+    // wrapping.
+    if let Ok(seconds) = value.parse::<f64>() {
+        if !seconds.is_finite() {
+            return MAX_RETRY_AFTER;
+        }
+        if seconds <= 0.0 {
+            return Duration::ZERO;
+        }
+        return Duration::from_secs_f64(seconds.min(MAX_RETRY_AFTER.as_secs_f64()))
+            .min(MAX_RETRY_AFTER);
     }
     if let Some(when) = parse_http_date(value) {
         let now = chrono::DateTime::<chrono::Utc>::from(now);
@@ -738,7 +823,7 @@ impl SseParser {
             .position(|&byte| byte == b'\n')
         {
             let newline = consumed + offset;
-            if newline + 1 > MAX_SSE_LINE_BYTES {
+            if newline - consumed + 1 > MAX_SSE_LINE_BYTES {
                 self.fail(
                     ProviderError::SseLineTooLong(MAX_SSE_LINE_BYTES),
                     &mut events,
@@ -1477,7 +1562,11 @@ mod tests {
             (String::new(), Duration::ZERO),
             ("5".to_string(), Duration::from_secs(5)),
             ("0".to_string(), Duration::ZERO),
+            ("0.0".to_string(), Duration::ZERO),
             ("-5".to_string(), Duration::ZERO),
+            ("-0.25".to_string(), Duration::ZERO),
+            ("0.5".to_string(), Duration::from_millis(500)),
+            ("1.75".to_string(), Duration::from_millis(1750)),
             ("soon".to_string(), Duration::ZERO),
             ((MAX_RETRY_AFTER.as_secs() + 1).to_string(), MAX_RETRY_AFTER),
             ("10000000000".to_string(), MAX_RETRY_AFTER),
@@ -1500,8 +1589,7 @@ mod tests {
         };
         for attempt in 0..10 {
             let delay = client.backoff(attempt, None);
-            let exp =
-                (Duration::from_millis(10) * (1 << attempt.min(12))).min(Duration::from_secs(30));
+            let exp = (Duration::from_millis(10) * (1 << attempt.min(12))).min(MAX_BACKOFF);
             let half = exp / 2;
             assert!(delay >= half, "attempt {attempt}: {delay:?} < {half:?}");
             assert!(delay < exp, "attempt {attempt}: {delay:?} >= {exp:?}");
@@ -1579,6 +1667,146 @@ mod tests {
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_content_and_done(&events, "ok", "stop");
+    }
+
+    #[tokio::test]
+    async fn retries_503_then_succeeds() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let server = TestServer::spawn(move |_request: TestRequest| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                TestResponse::new(
+                    503,
+                    r#"{"error":{"message":"overloaded","type":"server_error"}}"#,
+                )
+            } else {
+                TestResponse::sse(SUCCESS_SSE)
+            }
+        })
+        .await;
+
+        let events = collect(
+            test_client(&server)
+                .stream(
+                    ChatRequest::new("deepseek-flash", vec![crate::types::Message::user("hi")]),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("stream starts"),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_content_and_done(&events, "ok", "stop");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_retry_backoff_aborts_promptly() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let server = TestServer::spawn(move |_request: TestRequest| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            TestResponse::new(503, r#"{"error":{"message":"overloaded"}}"#)
+        })
+        .await;
+
+        let client = DeepSeekClient {
+            api_key: "test-key".into(),
+            base_url: server.base_url(),
+            max_retries: 3,
+            base_backoff: Duration::from_secs(10),
+            ..DeepSeekClient::default()
+        };
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let error = client
+            .stream(
+                ChatRequest::new("deepseek-flash", vec![crate::types::Message::user("hi")]),
+                cancel,
+            )
+            .await
+            .expect_err("cancellation must abort the backoff");
+        assert!(matches!(error, ProviderError::Cancelled), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "backoff ignored cancellation: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn anthropic_requests_carry_cache_headers_and_breakpoints() {
+        let requests = Arc::new(Mutex::new(Vec::<TestRequest>::new()));
+        let captured = requests.clone();
+        let server = TestServer::spawn(move |request: TestRequest| {
+            captured.lock().unwrap().push(request);
+            TestResponse::sse(SUCCESS_SSE)
+        })
+        .await;
+
+        let client = DeepSeekClient {
+            api_key: "test-key".into(),
+            base_url: server.base_url(),
+            provider_name: "anthropic".into(),
+            max_retries: 1,
+            base_backoff: Duration::from_millis(1),
+            ..DeepSeekClient::default()
+        };
+        assert!(client.uses_anthropic_prompt_cache());
+        let events = collect(
+            client
+                .stream(
+                    ChatRequest::new(
+                        "claude-3.5-sonnet",
+                        vec![
+                            crate::types::Message::system("be terse"),
+                            crate::types::Message::user("hi"),
+                        ],
+                    ),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("stream starts"),
+        )
+        .await;
+        assert_content_and_done(&events, "ok", "stop");
+
+        let guard = requests.lock().unwrap();
+        let request = guard.first().expect("server saw request");
+        assert_eq!(
+            request.header("anthropic-beta"),
+            Some(ANTHROPIC_PROMPT_CACHE_BETA)
+        );
+        let body: Value = serde_json::from_slice(&request.body).expect("json body");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+    }
+
+    #[test]
+    fn non_anthropic_clients_keep_openai_wire_format() {
+        let client = DeepSeekClient::new("key");
+        assert!(!client.uses_anthropic_prompt_cache());
+        let openrouter = DeepSeekClient::new_openai_compat(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "key",
+            [],
+        );
+        assert!(!openrouter.uses_anthropic_prompt_cache());
+        let custom = DeepSeekClient::new("key").with_base_url("https://api.anthropic.com/v1");
+        assert!(custom.uses_anthropic_prompt_cache());
     }
 
     #[tokio::test]
@@ -1903,13 +2131,116 @@ mod tests {
             client.endpoint(),
             "https://api.deepseek.com/chat/completions"
         );
-        assert_eq!(client.max_retries(), 4);
+        assert_eq!(client.max_retries(), 3);
         assert_eq!(client.base_backoff(), DEFAULT_BASE_BACKOFF);
 
         let client = DeepSeekClient::default().with_base_url("http://host/v1///");
         assert_eq!(client.endpoint(), "http://host/v1/chat/completions");
-        assert_eq!(client.max_retries(), 4);
+        assert_eq!(client.max_retries(), 3);
+        assert_eq!(client.max_retries(), MAX_TRANSIENT_RETRIES);
         assert_eq!(client.base_backoff(), DEFAULT_BASE_BACKOFF);
         assert_eq!(client.auth_token(), None);
+        assert!(client.backoff(64, None) <= MAX_BACKOFF);
+    }
+
+    #[test]
+    fn retryable_status_set_is_explicit() {
+        for status in [429, 500, 502, 503, 504, 529] {
+            assert!(is_retryable_status(status), "{status} should retry");
+        }
+        for status in [400, 401, 403, 404, 409, 422, 501] {
+            assert!(!is_retryable_status(status), "{status} must not retry");
+        }
+    }
+    #[tokio::test]
+    async fn api_error_carries_retry_after_for_rate_limits() {
+        let server = TestServer::spawn(|_request: TestRequest| {
+            TestResponse::new(429, r#"{"error":{"message":"slow down"}}"#)
+                .header("Retry-After", "30")
+        })
+        .await;
+        let response = reqwest::get(server.base_url()).await.expect("response");
+        let client = test_client(&server);
+        let error = client.read_api_error(response).await;
+        assert_eq!(error.status_code, 429);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(30)));
+
+        let server = TestServer::spawn(|_request: TestRequest| {
+            TestResponse::new(529, r#"{"error":{"message":"overloaded"}}"#)
+                .header("Retry-After", "7")
+        })
+        .await;
+        let response = reqwest::get(server.base_url()).await.expect("response");
+        let client = test_client(&server);
+        let error = client.read_api_error(response).await;
+        assert_eq!(error.retry_after, Some(Duration::from_secs(7)));
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_while_waiting_for_headers() {
+        let server = TestServer::spawn(|_request: TestRequest| {
+            TestResponse::new(200, "").delay_before_headers(Duration::from_secs(5))
+        })
+        .await;
+        let client = test_client(&server);
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_task.cancel();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.stream(
+                ChatRequest::new("deepseek-flash", vec![crate::types::Message::user("hi")]),
+                cancel,
+            ),
+        )
+        .await
+        .expect("cancellation must abort the send promptly");
+        assert_eq!(result.expect_err("cancelled"), ProviderError::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_slow_error_bodies() {
+        let server = TestServer::spawn(|_request: TestRequest| {
+            TestResponse::new(400, r#"{"error":{"message":"bad"}}"#)
+                .chunked()
+                .delay_after_body(Duration::from_secs(5))
+        })
+        .await;
+        let client = test_client(&server);
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_task.cancel();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.stream(
+                ChatRequest::new("deepseek-flash", vec![crate::types::Message::user("hi")]),
+                cancel,
+            ),
+        )
+        .await
+        .expect("cancellation must abort the error body read");
+        assert_eq!(result.expect_err("cancelled"), ProviderError::Cancelled);
+    }
+
+    #[test]
+    fn sse_line_limit_is_relative_to_the_current_line() {
+        let mut parser = SseParser::new();
+        let mut line = vec![b':'];
+        line.extend(std::iter::repeat_n(b'x', MAX_SSE_LINE_BYTES / 2));
+        line.push(b'\n');
+        let mut input = Vec::new();
+        input.extend_from_slice(&line);
+        input.extend_from_slice(&line);
+        let _ = parser.feed(&input);
+        assert!(
+            parser.error().is_none(),
+            "a short line after a long consumed prefix must not fail"
+        );
     }
 }

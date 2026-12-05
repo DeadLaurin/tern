@@ -165,6 +165,11 @@ impl Tool for TaskTool {
                 "isolated": {
                     "type": "boolean",
                     "description": "Run a write agent against a temporary workspace copy and return a patch."
+                },
+                "isolation": {
+                    "type": "string",
+                    "enum": ["worktree"],
+                    "description": "Optional isolation mode. Set to worktree to run the agent in a temporary git worktree; edits never touch the parent checkout. Dirty worktrees are retained and their path is returned."
                 }
             },
             "required": ["description", "prompt"],
@@ -229,6 +234,7 @@ impl Tool for TaskTool {
             approval_mode: String::new(),
             timeout: None,
             work_dir: ctx.work_dir.to_string_lossy().into_owned(),
+            isolation: args.isolation.trim().to_string(),
         };
 
         let report = manager.run(&ctx.cancellation, task).await;
@@ -260,6 +266,8 @@ struct TaskArgs {
     max_steps: usize,
     #[serde(default)]
     isolated: bool,
+    #[serde(default)]
+    isolation: String,
 }
 
 /// Renders the tool description shown to the parent model.
@@ -283,6 +291,7 @@ pub fn build_description(infos: &[AgentInfo]) -> String {
         out.push_str(&format!("- {}: {}\n", info.name, info.description));
     }
     out.push_str("\nSet isolated=true for write-capable agents when you want their changes returned as a unified patch instead of applied directly to the workspace.");
+    out.push_str("\nOr set isolation=\"worktree\" to run the agent in an isolated git worktree; changes are left there (never in your checkout) and the worktree path plus changed files are reported back.");
     out
 }
 
@@ -295,6 +304,9 @@ fn report_metadata(report: &AgentReport) -> serde_json::Map<String, Value> {
     metadata.insert("files_read".to_string(), json!(report.files_read));
     metadata.insert("files_changed".to_string(), json!(report.files_changed));
     metadata.insert("cost_usd".to_string(), json!(report.cost_usd));
+    if !report.worktree_path.is_empty() {
+        metadata.insert("worktree_path".to_string(), json!(report.worktree_path));
+    }
     metadata.insert(
         "usage".to_string(),
         serde_json::to_value(&report.usage).unwrap_or_else(|_| json!({})),

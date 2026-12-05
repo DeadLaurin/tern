@@ -482,8 +482,8 @@ pub fn git_branch(work_dir: &Path) -> Option<String> {
                 if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
                     return Some(branch.to_string());
                 }
-                if head.len() >= 7 {
-                    return Some(head[..7].to_string());
+                if head.chars().count() >= 7 {
+                    return Some(head.chars().take(7).collect());
                 }
                 return Some(head.to_string());
             }
@@ -538,6 +538,26 @@ mod tests {
         let (shell, source) = detect_shell("/bin/zsh");
         assert_eq!(shell, "/bin/zsh");
         assert_eq!(source, "configured");
+    }
+
+    #[test]
+    fn git_branch_never_panics_on_multibyte_head_content() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git").join("HEAD"), "ééééé\n").unwrap();
+        assert_eq!(git_branch(root.path()).as_deref(), Some("ééééé"));
+    }
+
+    #[test]
+    fn git_branch_reads_branch_refs() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(
+            root.path().join(".git").join("HEAD"),
+            "ref: refs/heads/feature/test\n",
+        )
+        .unwrap();
+        assert_eq!(git_branch(root.path()).as_deref(), Some("feature/test"));
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub mod server;
 
 pub use protocol::*;
 pub use server::{
-    ModeError, Options, Server, ServerError, available_models, available_modes, build_prompt,
-    is_reasoning_effort, parse_mode_id, permission_options, stop_reason, tool_kind, tool_title,
+    ModeError, Options, Server, ServerError, available_catalogs, available_catalogs_with,
+    available_models, available_modes, build_prompt, is_reasoning_effort, parse_mode_id,
+    permission_options, stop_reason, tool_kind, tool_title,
 };

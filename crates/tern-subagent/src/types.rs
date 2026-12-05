@@ -6,12 +6,14 @@
 //! same type send byte-identical prefixes to the model. Task-specific text only
 //! ever appears in the first user message, after that shared prefix.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use tern_config::{DEFAULT_MAX_AGENT_DEPTH, DEFAULT_MAX_AGENTS, DEFAULT_MAX_STEPS, DEFAULT_MODEL};
@@ -301,6 +303,10 @@ pub struct AgentReport {
     /// Failure or limit reason, when any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// Retained git worktree holding unmerged edits, when worktree isolation
+    /// was requested and the agent changed files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_path: String,
 }
 
 impl AgentReport {
@@ -442,6 +448,9 @@ pub struct Task {
     pub timeout: Option<Duration>,
     /// Workspace override for this task.
     pub work_dir: String,
+    /// Optional isolation mode. `"worktree"` runs the agent in a temporary
+    /// git worktree so edits never touch the parent checkout.
+    pub isolation: String,
 }
 
 impl Task {
@@ -516,6 +525,13 @@ impl Task {
         self.work_dir = work_dir.into();
         self
     }
+
+    /// Sets the isolation mode (`"worktree"` runs in a temporary git
+    /// worktree).
+    pub fn with_isolation(mut self, isolation: impl Into<String>) -> Self {
+        self.isolation = isolation.into();
+        self
+    }
 }
 
 /// Returned by [`Manager::run`](crate::Manager::run) and by the task tool.
@@ -523,6 +539,9 @@ impl Task {
 pub struct TaskResult {
     /// The agent's report.
     pub report: AgentReport,
+    /// Retained git worktree holding the agent's edits, when any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_path: String,
 }
 
 /// A concurrency-safe shared cost budget.
@@ -609,6 +628,9 @@ pub struct AgentStatus {
     /// Final summary, when the run finished.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    /// Retained git worktree holding unmerged edits, when any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_path: String,
 }
 
 impl Default for AgentStatus {
@@ -625,7 +647,67 @@ impl Default for AgentStatus {
             cost_usd: 0.0,
             error: String::new(),
             summary: String::new(),
+            worktree_path: String::new(),
         }
+    }
+}
+
+/// A thread-safe queue of user steering messages for one running agent.
+///
+/// The runner drains it before each model step, so a message sent while a
+/// tool or model turn is in flight is appended to the child conversation at
+/// the next safe boundary. The [`Notify`] lets callers wake a runner that is
+/// waiting rather than polling.
+#[derive(Debug, Default)]
+pub struct SteeringQueue {
+    messages: Mutex<VecDeque<String>>,
+    notify: Notify,
+}
+
+impl SteeringQueue {
+    /// Creates an empty queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues a non-empty steering message and wakes any waiter.
+    ///
+    /// Returns `false` when `message` is empty after trimming.
+    pub fn push(&self, message: impl AsRef<str>) -> bool {
+        let message = message.as_ref().trim();
+        if message.is_empty() {
+            return false;
+        }
+        let mut messages = self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        messages.push_back(message.to_string());
+        drop(messages);
+        self.notify.notify_waiters();
+        true
+    }
+
+    /// Removes and returns every queued message in arrival order.
+    pub fn drain(&self) -> Vec<String> {
+        let mut messages = self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        messages.drain(..).collect()
+    }
+
+    /// Reports whether the queue is currently empty.
+    pub fn is_empty(&self) -> bool {
+        self.messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Resolves the next time a message is pushed.
+    pub async fn wait(&self) {
+        self.notify.notified().await;
     }
 }
 
@@ -863,6 +945,7 @@ mod tests {
             cost_usd: 0.25,
             error: "boom".to_string(),
             summary: "done".to_string(),
+            worktree_path: "/tmp/tern-wt-agent-1".to_string(),
         };
         let value = serde_json::to_value(&status).unwrap();
         let map = value.as_object().unwrap();
@@ -878,12 +961,25 @@ mod tests {
             "cost_usd",
             "error",
             "summary",
+            "worktree_path",
         ] {
             assert!(map.contains_key(key), "missing JSON key {key}: {value}");
         }
         for key in ["ID", "AgentType", "CostUSD", "StartedAt"] {
             assert!(!map.contains_key(key), "unexpected key {key}");
         }
+    }
+
+    #[test]
+    fn steering_queue_trims_and_drains_in_order() {
+        let queue = SteeringQueue::new();
+        assert!(queue.is_empty());
+        assert!(!queue.push("   "));
+        assert!(queue.push(" first "));
+        assert!(queue.push("second"));
+        assert!(!queue.is_empty());
+        assert_eq!(queue.drain(), vec!["first", "second"]);
+        assert!(queue.is_empty());
     }
 
     #[test]

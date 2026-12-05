@@ -589,11 +589,26 @@ async fn session_stats() {
     assert!(result["cacheHitRate"].as_f64().expect("cacheHitRate") > 0.0);
     assert!(result["contextTokens"].as_u64().expect("contextTokens") > 0);
     assert_eq!(result["contextWindow"], DEFAULT_CONTEXT_WINDOW);
+    assert_eq!(result["provider"], "deepseek");
+    assert_eq!(result["model"], "deepseek-flash");
+    let breakdown = &result["sessionBreakdown"];
+    assert_eq!(breakdown["session_id"], session_id);
+    assert!(breakdown["tools"].is_array());
+    assert!(breakdown["subagents"].is_array());
 
     let store = &result["store"];
     assert!(store.is_object(), "stats store missing: {result}");
     assert!(store["SessionCount"].as_u64().expect("SessionCount") >= 1);
     assert!(store["TurnCount"].as_u64().expect("TurnCount") >= 1);
+    assert!(store["EstimatedCacheSavingsUSD"].is_number());
+    assert!(store["Daily"].is_array());
+    assert!(store["Providers"].is_array());
+    assert!(store["TopTools"].is_array());
+    let session = store["Sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.first())
+        .expect("session row");
+    assert_eq!(session["Provider"], "deepseek");
 }
 
 // ---------------------------------------------------------------------------

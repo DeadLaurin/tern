@@ -202,15 +202,15 @@
       ██████████████████████▀▀▀█▄▄
        ██████▀▀▀▀████▀▀▀▀▀</pre>
       <h1>tern</h1>
-      <p class="tagline">A small, fast, minimalist terminal coding agent built for DeepSeek — also supporting OpenRouter, other cloud providers, local LLMs, and ACP agents.</p>
+      <p class="tagline">A fast, minimalist terminal coding agent in pure Rust — crafted for DeepSeek with native Anthropic Claude, OpenRouter, multi-account failover, visual /stats, Whisper voice input, and T3 Code ACP support.</p>
       <div class="meta">
-        <a href="https://github.com/DeadLaurin/tern/releases/latest" id="latestBadge" style="color:var(--sage);text-decoration:none;">v0.9.4</a>
+        <a href="https://github.com/DeadLaurin/tern/releases/latest" id="latestBadge" style="color:var(--sage);text-decoration:none;">v1.0.0</a>
         <span>·</span>
         <span>pure Rust</span>
         <span>·</span>
-        <span>single native binary</span>
+        <span>12.2 MiB binary</span>
         <span>·</span>
-        <span>~4ms startup</span>
+        <span>~3.7ms startup</span>
         <span>·</span>
         <span>macOS · Linux · Windows</span>
         <span>·</span>
@@ -240,46 +240,47 @@
           <p>CLI startup — <strong>38% faster</strong> than Go with 6.2× tighter p95 latency.</p>
         </div>
         <div class="card">
+          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">12.2 MiB</h3>
+          <p>Single static binary — <strong>32% smaller</strong> than v0.9.4 with zero runtime deps.</p>
+        </div>
+        <div class="card">
           <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">8.4 MiB</h3>
-          <p>Peak RSS memory — <strong>37% less RAM</strong> with zero GC pauses.</p>
+          <p>Peak RSS memory — <strong>37% less RAM</strong> than Go with zero GC pauses.</p>
         </div>
         <div class="card">
-          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">1,015 tests</h3>
-          <p>Across <strong>18 Rust crates</strong> (+87% more test coverage than Go).</p>
-        </div>
-        <div class="card">
-          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">100% compat</h3>
-          <p>Same config, sessions, checkpoints, and <code>theme.css</code> on disk.</p>
+          <h3 style="font-family:var(--mono);font-size:1.15rem;color:var(--sage);margin-bottom:2px;">1,303 tests</h3>
+          <p>Across <strong>18 Rust crates</strong> (+140% vs Go) and <strong>0</strong> clippy warnings.</p>
         </div>
       </div>
       <div class="grid">
         <div class="card">
-          <h3>Double-buffered coastal TUI</h3>
-          <p>Flicker-free <code>ratatui</code> two-pane interface with elevated corner-glow modals, windowed <code>/</code> autocomplete, drag-to-copy, and right-click copy.</p>
+          <h3>O(1) coastal-tern TUI</h3>
+          <p>Cached Markdown rendering with 64-msg delta coalescing, interactive <code>/stats</code>, <code>/jobs</code>, <code>/memory</code>, colored <code>/diff</code>, and Edit &amp; Fork in <code>/rewind</code>.</p>
         </div>
         <div class="card">
-          <h3>Parallel sub-agents</h3>
-          <p>Explore, research, review, or edit concurrently with per-path write locks and one-click thread peeking.</p>
+          <h3>Parallel sub-agents + worktrees</h3>
+          <p>Steer running sub-agents directly from their tab, isolate edits in detached git worktrees, and keep concurrent writes conflict-free with per-path locks.</p>
         </div>
         <div class="card">
-          <h3>DeepSeek-first, multi-provider</h3>
-          <p>Built for DeepSeek prefix caching &amp; live multi-currency balance tracking, plus OpenRouter (<code>:free</code>), Gemini, Groq, OpenAI, and local Ollama/LM Studio.</p>
+          <h3>Multi-provider + auto-failover</h3>
+          <p>DeepSeek prefix caching, native Anthropic Claude, OpenRouter (<code>:free</code>), OpenAI, Gemini, xAI, Ollama/LM Studio, plus automatic 429/quota account failover.</p>
         </div>
         <div class="card">
-          <h3>60fps Web UI &amp; ACP</h3>
-          <p>Run <code>tern serve</code> for an <code>axum</code> coastal-tern web UI with sticky smart scroll and one-click copy, or <code>tern acp</code> for ACP editor hosts.</p>
+          <h3>Visual /stats &amp; Whisper voice UI</h3>
+          <p>Run <code>tern serve</code> for 3-tab SVG session &amp; 14-day environment charts, built-in Whisper voice transcription (<code>/api/transcribe</code>), and <code>tern acp</code> for T3 Code.</p>
         </div>
         <div class="card">
-          <h3>Native search, undo &amp; plugins</h3>
-          <p>Built-in <code>ignore</code>/<code>similar</code> search &amp; diffs, shadow-copy checkpoints (<code>/undo</code>), GitHub/Cloudflare commands (<code>/gh</code>, <code>/cf</code>), skills, plugins, and MCP servers.</p>
+          <h3>Hardened security &amp; completions</h3>
+          <p>OS-level bash sandbox, POSIX shell parser, DNS-pinned SSRF guards, workspace trust manifests, shadow checkpoints (<code>/undo</code>), and <code>tern completions</code>.</p>
         </div>
       </div>
     </section>
 
     <section class="section" id="changelog">
-      <h2>What's New <span id="clVer" style="color:var(--sage);font-family:var(--mono);font-size:0.85em;font-weight:500;">v0.9.4</span></h2>
+      <h2>What's New <span id="clVer" style="color:var(--sage);font-family:var(--mono);font-size:0.85em;font-weight:500;">v1.0.0</span></h2>
       <div id="clBody" class="card" style="padding:18px 20px;line-height:1.65;">
-        <p style="margin:0 0 8px;color:var(--text);"><strong>v0.9.4</strong> — Built-in LSP tool &amp; auto-diagnostics after edits, OS-level <code>bash</code> sandboxing (<code>sandbox-exec</code> / <code>bwrap</code>) with hidden <code>/super-yolo</code>, persistent project memory, full-text session search, clickable background shell jobs panel, Web UI voice input, TUI <code>@file</code> picker &amp; image attachments, symbol maps in <code>&lt;repo-map&gt;</code>, <code>/ext</code> &amp; <code>/diff</code> views, cached update banner, and budget alerts + per-tool/sub-agent cost breakdowns.</p>
+        <p style="margin:0 0 8px;color:var(--text);"><strong>v1.0.0</strong> — 32% smaller release binary (<code>12.2 MiB</code>), O(1) cached TUI streaming, visual 3-tab SVG &amp; TUI <code>/stats</code> dashboards (session + 14-day environment analytics &amp; cache savings), categorized API + Local providers with native Anthropic Claude Messages API, multi-account automatic rate-limit failover &amp; in-UI logout, built-in Whisper voice input (<code>POST /api/transcribe</code>), direct sub-agent tab steering &amp; git worktree isolation, Turn Edit &amp; Fork, delete-all in <code>/sessions</code>, enriched T3 Code ACP stats &amp; catalogs, <code>tern completions</code>, and a full 18-crate security &amp; reliability audit (<code>1,303</code> tests, <code>0</code> clippy warnings).</p>
+        <p style="margin:0 0 8px;color:var(--muted);"><strong>v0.9.4</strong> — Built-in LSP tool &amp; auto-diagnostics after edits, OS-level <code>bash</code> sandboxing (<code>sandbox-exec</code> / <code>bwrap</code>) with hidden <code>/super-yolo</code>, persistent project memory, full-text session search, clickable background shell jobs panel, Web UI voice input, TUI <code>@file</code> picker &amp; image attachments, symbol maps in <code>&lt;repo-map&gt;</code>, <code>/ext</code> &amp; <code>/diff</code> views, cached update banner, and budget alerts + per-tool/sub-agent cost breakdowns.</p>
         <p style="margin:0 0 8px;color:var(--muted);"><strong>v0.9.1</strong> — Native pure-Rust <code>.zip</code> &amp; <code>.tar.gz</code> extraction in <code>tern update</code> (no external <code>unzip</code>/<code>tar</code> required on Windows) and safe Windows running-binary replacement.</p>
         <p style="margin:0 0 8px;color:var(--muted);"><strong>v0.9.0</strong> <span style="color:var(--sage);font-family:var(--mono);font-size:0.8em;">[pure rust]</span> — Pure-Rust 18-crate rewrite graduated to <code>main</code>: 20–38% faster startup (~3.7 ms), 33–37% lower memory (~9 MiB RSS, zero GC pauses), double-buffered <code>ratatui</code> TUI with coastal-tern palette, corner-glow elevated modals, windowed slash menu, full <code>/gh</code> &amp; <code>/cf</code> parity, automatic balance polling, and 60fps coastal-tern Web UI. Legacy Go version archived on <code>archive/go-legacy</code>.</p>
         <p style="margin:0;color:var(--muted);"><strong>v0.8.1</strong> — Added <code>tern experimental update</code> channel support for SHA-256 verified Rust preview builds.</p>

@@ -38,8 +38,10 @@
 //! # }
 //! ```
 
+pub mod anthropic;
 pub mod balance;
 pub mod deepseek;
+pub mod failover;
 pub mod mock;
 pub mod models;
 pub mod serialize;
@@ -50,22 +52,29 @@ mod sha256;
 #[cfg(test)]
 mod test_support;
 
+pub use anthropic::{AnthropicClient, DEFAULT_ANTHROPIC_BASE_URL, build_messages_body};
 pub use balance::{
     BalanceChecker, BalanceInfo, CurrencyBalance, fetch_balance, format_currency_amount,
     is_loopback_url,
 };
 pub use deepseek::{
     AggregatedEvents, AggregatedToolCall, DEFAULT_BASE_BACKOFF, DEFAULT_DEEPSEEK_BASE_URL,
-    DEFAULT_MAX_RETRIES, DebugLogger, DeepSeekClient, MAX_RETRY_AFTER, MAX_SSE_LINE_BYTES,
-    MAX_TOOL_CALL_INDEX, SseOutcome, SseParser, aggregate_events, build_http_client,
-    is_context_too_long, parse_retry_after, parse_sse,
+    DEFAULT_MAX_RETRIES, DebugLogger, DeepSeekClient, MAX_BACKOFF, MAX_RETRY_AFTER,
+    MAX_SSE_LINE_BYTES, MAX_TOOL_CALL_INDEX, MAX_TRANSIENT_RETRIES, SseOutcome, SseParser,
+    aggregate_events, build_http_client, is_context_too_long, is_retryable_status,
+    parse_retry_after, parse_sse,
+};
+pub use failover::{
+    FailoverCallback, FailoverCandidate, FailoverEvent, FailoverProvider,
+    is_quota_or_rate_limit_error,
 };
 pub use mock::MockProvider;
 pub use models::{
     ModelLister, RemoteModel, fallback_models_for_provider, fetch_models, sanitize_header_token,
 };
 pub use serialize::{
-    marshal_canonical_request, marshal_request_for_provider, prefix_hash,
+    ANTHROPIC_PROMPT_CACHE_BETA, apply_anthropic_prompt_cache, is_anthropic_endpoint,
+    is_anthropic_provider, marshal_canonical_request, marshal_request_for_provider, prefix_hash,
     prepare_messages_for_request, system_tools_hash,
 };
 pub use types::{

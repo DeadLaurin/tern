@@ -5,11 +5,11 @@
 //! parent row, and derives cache-hit rates and completion throughput from the
 //! recorded usage and duration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use tern_provider::{Role, Usage};
 
@@ -25,8 +25,46 @@ use crate::session::{
 /// duration.
 pub const MAX_GAP_ESTIMATE: Duration = Duration::from_secs(5 * 60);
 
+/// Number of days in the trailing activity timeline reported by
+/// [`AggregateStats::daily`].
+pub const DAILY_WINDOW_DAYS: usize = 14;
+
+/// Number of tools in [`AggregateStats::top_tools`].
+pub const TOP_TOOLS_LIMIT: usize = 12;
+
+/// Share of a cached prompt token that prompt caching saves relative to a
+/// cache miss.
+///
+/// DeepSeek bills cache hits at roughly a tenth of the miss price, so the
+/// reported [`AggregateStats::estimated_cache_savings_usd`] assumes 90%.
+const CACHE_HIT_DISCOUNT: f64 = 0.9;
+
+/// Fallback prompt price used to value cache hits when a transcript recorded
+/// no cost (subscription CLIs and local providers).
+const DEFAULT_CACHE_MISS_PRICE_USD_PER_MILLION_TOKENS: f64 = 0.27;
+
+/// Serde adapter that renders [`Duration`] as whole milliseconds.
+mod duration_millis {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(u64::try_from(value.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        Ok(Duration::from_millis(u64::deserialize(deserializer)?))
+    }
+}
+
 /// Usage aggregated for one model across all transcripts.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelStats {
     /// Model name.
     pub model: String,
@@ -38,7 +76,8 @@ pub struct ModelStats {
     pub usage: Usage,
     /// Aggregated estimated cost in US dollars.
     pub cost_usd: f64,
-    /// Aggregated active duration.
+    /// Aggregated active duration, serialized as milliseconds.
+    #[serde(with = "duration_millis")]
     pub duration: Duration,
     /// Completion tokens per second of active time.
     pub avg_tokens_per_sec: f64,
@@ -48,7 +87,7 @@ pub struct ModelStats {
 ///
 /// Usage, cost and duration include the session's linked child sub-agent
 /// transcripts.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionStatRow {
     /// Session id.
     pub id: String,
@@ -56,6 +95,8 @@ pub struct SessionStatRow {
     pub name: String,
     /// Model name.
     pub model: String,
+    /// Provider that powered the session, explicit or inferred from `model`.
+    pub provider: String,
     /// Working directory.
     pub work_dir: String,
     /// Earliest timestamp across the session and its children.
@@ -74,10 +115,49 @@ pub struct SessionStatRow {
     pub cache_hit_rate: f64,
     /// Aggregated estimated cost in US dollars.
     pub cost_usd: f64,
-    /// Aggregated active duration.
+    /// Aggregated active duration, serialized as milliseconds.
+    #[serde(with = "duration_millis")]
     pub duration: Duration,
     /// Completion tokens per second of active time.
     pub avg_tokens_per_sec: f64,
+}
+
+/// One day of store-wide activity.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DailyStatRow {
+    /// Calendar day in UTC, formatted `YYYY-MM-DD`.
+    pub date: String,
+    /// Parent sessions active that day.
+    pub sessions: usize,
+    /// Usage records (turns) that day.
+    pub turns: usize,
+    /// Prompt tokens consumed that day.
+    pub prompt_tokens: usize,
+    /// Prompt tokens served from cache that day.
+    pub cached_tokens: usize,
+    /// Completion tokens produced that day.
+    pub completion_tokens: usize,
+    /// Total tokens that day.
+    pub total_tokens: usize,
+    /// Estimated cost that day in US dollars.
+    pub cost_usd: f64,
+}
+
+/// Store-wide usage attributed to one provider family.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderStatRow {
+    /// Provider name, explicit or inferred from the model.
+    pub provider: String,
+    /// Parent sessions that ran at least one turn on this provider.
+    pub sessions: usize,
+    /// Usage records (turns) on this provider.
+    pub turns: usize,
+    /// Total tokens on this provider.
+    pub tokens: usize,
+    /// Prompt tokens served from cache on this provider.
+    pub cached_tokens: usize,
+    /// Estimated cost on this provider in US dollars.
+    pub cost_usd: f64,
 }
 
 /// Per-tool call and error counts in one session.
@@ -274,12 +354,15 @@ fn tool_result_is_error(content: &str) -> bool {
 }
 
 /// Historical usage/activity rollup for a store.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AggregateStats {
     /// Number of parent sessions.
     pub session_count: usize,
     /// Number of linked child transcripts.
     pub subagent_count: usize,
+    /// Number of sub-agent transcripts, mirroring `subagent_count` for
+    /// analytics consumers.
+    pub total_subagents: usize,
     /// Usage records across every transcript.
     pub turn_count: usize,
     /// Message records across every transcript.
@@ -290,7 +373,10 @@ pub struct AggregateStats {
     pub cache_hit_rate: f64,
     /// Aggregated estimated cost in US dollars.
     pub total_cost_usd: f64,
-    /// Aggregated active duration.
+    /// Approximate US dollars saved by prompt caching across the store.
+    pub estimated_cache_savings_usd: f64,
+    /// Aggregated active duration, serialized as milliseconds.
+    #[serde(with = "duration_millis")]
     pub total_duration: Duration,
     /// Completion tokens per second of active time.
     pub avg_tokens_per_sec: f64,
@@ -302,6 +388,13 @@ pub struct AggregateStats {
     pub models: Vec<ModelStats>,
     /// Per-session rows, newest activity first.
     pub sessions: Vec<SessionStatRow>,
+    /// Trailing [`DAILY_WINDOW_DAYS`]-day activity timeline, oldest day first
+    /// and zero-filled for quiet days.
+    pub daily: Vec<DailyStatRow>,
+    /// Per-provider breakdown, highest token volume first.
+    pub providers: Vec<ProviderStatRow>,
+    /// Busiest tools across every transcript, at most [`TOP_TOOLS_LIMIT`].
+    pub top_tools: Vec<ToolStatRow>,
 }
 
 /// One parsed transcript's contribution.
@@ -318,6 +411,9 @@ struct TranscriptStats {
     messages: usize,
     created: Option<DateTime<Utc>>,
     updated: Option<DateTime<Utc>>,
+    daily: HashMap<NaiveDate, DailyTotals>,
+    tools: Vec<ToolStatRow>,
+    call_names: HashMap<String, String>,
 }
 
 impl TranscriptStats {
@@ -335,6 +431,50 @@ impl TranscriptStats {
         }
         self.meta.name.clone()
     }
+
+    fn provider(&self) -> &str {
+        self.meta.resolved_provider()
+    }
+}
+
+/// Token totals for one calendar day.
+#[derive(Debug, Clone, Default)]
+struct DailyTotals {
+    turns: usize,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+    cost_usd: f64,
+}
+
+impl DailyTotals {
+    fn add(&mut self, other: &DailyTotals) {
+        self.turns += other.turns;
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cost_usd += other.cost_usd;
+    }
+}
+
+/// Store-level day bucket that also tracks which parent sessions were active.
+#[derive(Debug, Default)]
+struct DailyAgg {
+    sessions: HashSet<String>,
+    totals: DailyTotals,
+}
+
+/// Store-level provider bucket.
+#[derive(Debug, Default)]
+struct ProviderAgg {
+    sessions: HashSet<String>,
+    turns: usize,
+    usage: Usage,
+    cost_usd: f64,
 }
 
 impl Store {
@@ -349,6 +489,9 @@ impl Store {
         };
 
         let mut models: Vec<(String, ModelAgg)> = Vec::new();
+        let mut providers: Vec<(String, ProviderAgg)> = Vec::new();
+        let mut daily: HashMap<NaiveDate, DailyAgg> = HashMap::new();
+        let mut tools: Vec<ToolStatRow> = Vec::new();
         macro_rules! add_model {
             ($model:expr, $count_session:expr, $turns:expr, $usage:expr, $cost:expr, $duration:expr) => {{
                 let model = $model.trim();
@@ -400,6 +543,7 @@ impl Store {
                 id: parent.meta.id.clone(),
                 name: parent.display_name(),
                 model: parent.meta.model.clone(),
+                provider: parent.provider().to_string(),
                 work_dir: parent.meta.work_dir.clone(),
                 created_at: parent.meta.created_at,
                 updated_at: parent.updated,
@@ -419,6 +563,16 @@ impl Store {
                 parent.cost_usd,
                 parent.duration()
             );
+            add_provider(
+                &mut providers,
+                &id,
+                parent.provider(),
+                parent.turns,
+                &parent.usage,
+                parent.cost_usd,
+            );
+            merge_daily(&mut daily, &id, &parent.daily);
+            merge_tools(&mut tools, &parent.tools);
 
             for child_id in &children {
                 let Ok(child) = parse_transcript_stats(&self.path(child_id)) else {
@@ -446,6 +600,16 @@ impl Store {
                     child.cost_usd,
                     child.duration()
                 );
+                add_provider(
+                    &mut providers,
+                    &id,
+                    child.provider(),
+                    child.turns,
+                    &child.usage,
+                    child.cost_usd,
+                );
+                merge_daily(&mut daily, &id, &child.daily);
+                merge_tools(&mut tools, &child.tools);
             }
 
             row.cache_hit_rate = cache_hit_rate(&row.usage);
@@ -456,6 +620,7 @@ impl Store {
             out.message_count += row.messages;
             out.total_usage = add_usage(&out.total_usage, &row.usage);
             out.total_cost_usd += row.cost_usd;
+            out.estimated_cache_savings_usd += cache_savings_usd(&row.usage, row.cost_usd);
             out.total_duration += row.duration;
             if row.created_at.is_some()
                 && (out.first_session_at.is_none() || row.created_at < out.first_session_at)
@@ -485,6 +650,32 @@ impl Store {
             .collect();
         out.models.sort_by(|a, b| a.model.cmp(&b.model));
 
+        out.providers = providers
+            .into_iter()
+            .map(|(provider, aggregate)| ProviderStatRow {
+                provider,
+                sessions: aggregate.sessions.len(),
+                turns: aggregate.turns,
+                tokens: aggregate.usage.total_tokens,
+                cached_tokens: aggregate.usage.prompt_cache_hit_tokens,
+                cost_usd: aggregate.cost_usd,
+            })
+            .collect();
+        out.providers.sort_by(|a, b| {
+            b.tokens
+                .cmp(&a.tokens)
+                .then_with(|| b.cost_usd.total_cmp(&a.cost_usd))
+                .then_with(|| a.provider.cmp(&b.provider))
+        });
+
+        out.daily = daily_timeline(&daily, Utc::now().date_naive());
+
+        tools.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.name.cmp(&b.name)));
+        tools.truncate(TOP_TOOLS_LIMIT);
+        out.top_tools = tools;
+
+        out.total_subagents = out.subagent_count;
+
         out.sessions.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -493,6 +684,82 @@ impl Store {
 
         Ok(out)
     }
+}
+
+/// Adds one transcript's usage to the provider bucket for `provider`.
+fn add_provider(
+    providers: &mut Vec<(String, ProviderAgg)>,
+    session_id: &str,
+    provider: &str,
+    turns: usize,
+    usage: &Usage,
+    cost_usd: f64,
+) {
+    let provider = provider.trim();
+    let provider = if provider.is_empty() {
+        "other"
+    } else {
+        provider
+    };
+    let index = match providers.iter().position(|(name, _)| name == provider) {
+        Some(index) => index,
+        None => {
+            providers.push((provider.to_string(), ProviderAgg::default()));
+            providers.len() - 1
+        }
+    };
+    let aggregate = &mut providers[index].1;
+    aggregate.sessions.insert(session_id.to_string());
+    aggregate.turns += turns;
+    aggregate.usage = add_usage(&aggregate.usage, usage);
+    aggregate.cost_usd += cost_usd;
+}
+
+/// Merges one transcript's per-day totals into the store-level buckets.
+fn merge_daily(
+    daily: &mut HashMap<NaiveDate, DailyAgg>,
+    session_id: &str,
+    source: &HashMap<NaiveDate, DailyTotals>,
+) {
+    for (date, totals) in source {
+        let bucket = daily.entry(*date).or_default();
+        bucket.sessions.insert(session_id.to_string());
+        bucket.totals.add(totals);
+    }
+}
+
+/// Merges one transcript's tool counts into the store-wide rows.
+fn merge_tools(tools: &mut Vec<ToolStatRow>, source: &[ToolStatRow]) {
+    for row in source {
+        match tools.iter_mut().find(|existing| existing.name == row.name) {
+            Some(existing) => {
+                existing.calls += row.calls;
+                existing.errors += row.errors;
+            }
+            None => tools.push(row.clone()),
+        }
+    }
+}
+
+/// Builds the chronological, zero-filled trailing timeline ending `today`.
+fn daily_timeline(daily: &HashMap<NaiveDate, DailyAgg>, today: NaiveDate) -> Vec<DailyStatRow> {
+    let mut rows = Vec::with_capacity(DAILY_WINDOW_DAYS);
+    for back in (0..DAILY_WINDOW_DAYS).rev() {
+        let date = today - chrono::Duration::days(back as i64);
+        let bucket = daily.get(&date);
+        let totals = bucket.map(|bucket| &bucket.totals);
+        rows.push(DailyStatRow {
+            date: date.format("%Y-%m-%d").to_string(),
+            sessions: bucket.map_or(0, |bucket| bucket.sessions.len()),
+            turns: totals.map_or(0, |totals| totals.turns),
+            prompt_tokens: totals.map_or(0, |totals| totals.prompt_tokens),
+            cached_tokens: totals.map_or(0, |totals| totals.cached_tokens),
+            completion_tokens: totals.map_or(0, |totals| totals.completion_tokens),
+            total_tokens: totals.map_or(0, |totals| totals.total_tokens),
+            cost_usd: totals.map_or(0.0, |totals| totals.cost_usd),
+        });
+    }
+    rows
 }
 
 #[derive(Debug, Default)]
@@ -518,6 +785,12 @@ fn parse_transcript_stats(path: &Path) -> Result<TranscriptStats, SessionError> 
 
     let mut stats = TranscriptStats::default();
     read_record_lines(&file, path, |record| {
+        let timestamp = record.timestamp;
+        if let Some(timestamp) = timestamp {
+            // Any timestamped record marks the day as active, so a day with
+            // messages but no usage still shows up on the timeline.
+            stats.daily.entry(timestamp.date_naive()).or_default();
+        }
         if record.record_type == RECORD_META
             && let Some(meta) = record.meta
         {
@@ -542,11 +815,54 @@ fn parse_transcript_stats(path: &Path) -> Result<TranscriptStats, SessionError> 
             if record.duration_ms > 0 {
                 stats.explicit += Duration::from_millis(record.duration_ms as u64);
             }
+            if let Some(timestamp) = timestamp {
+                let day = stats.daily.entry(timestamp.date_naive()).or_default();
+                day.turns += 1;
+                day.prompt_tokens = day.prompt_tokens.saturating_add(usage.prompt_tokens);
+                day.cached_tokens = day
+                    .cached_tokens
+                    .saturating_add(usage.prompt_cache_hit_tokens);
+                day.completion_tokens = day
+                    .completion_tokens
+                    .saturating_add(usage.completion_tokens);
+                day.total_tokens = day.total_tokens.saturating_add(usage.total_tokens);
+                day.cost_usd += record.cost_usd;
+            }
         }
-        if record.record_type == RECORD_MESSAGE {
+        if record.record_type == RECORD_MESSAGE
+            && let Some(message) = record.message
+        {
             stats.messages += 1;
+            match message.role {
+                Role::Assistant => {
+                    for call in &message.tool_calls {
+                        let name = call.function.name.trim();
+                        let name = if name.is_empty() { "unknown" } else { name };
+                        match stats.tools.iter_mut().find(|row| row.name == name) {
+                            Some(row) => row.calls += 1,
+                            None => stats.tools.push(ToolStatRow {
+                                name: name.to_string(),
+                                calls: 1,
+                                errors: 0,
+                            }),
+                        }
+                        if !call.id.is_empty() {
+                            stats.call_names.insert(call.id.clone(), name.to_string());
+                        }
+                    }
+                }
+                Role::Tool => {
+                    if tool_result_is_error(&message.content)
+                        && let Some(name) = stats.call_names.get(&message.tool_call_id)
+                        && let Some(row) = stats.tools.iter_mut().find(|row| row.name == *name)
+                    {
+                        row.errors += 1;
+                    }
+                }
+                _ => {}
+            }
         }
-        if let Some(timestamp) = record.timestamp {
+        if let Some(timestamp) = timestamp {
             if stats.created.is_none() || Some(timestamp) < stats.created {
                 stats.created = Some(timestamp);
             }
@@ -570,6 +886,28 @@ fn parse_transcript_stats(path: &Path) -> Result<TranscriptStats, SessionError> 
         stats.estimated = estimate_active_span(path);
     }
     Ok(stats)
+}
+
+/// Prompt-caching savings implied by one session's usage and recorded cost.
+///
+/// The estimate prices each cache hit from the session's own cost per billable
+/// token when a cost was recorded, and from a conservative fallback prompt
+/// price for subscription and local providers that report no cost.
+fn cache_savings_usd(usage: &Usage, cost_usd: f64) -> f64 {
+    let cached = usage.prompt_cache_hit_tokens;
+    if cached == 0 {
+        return 0.0;
+    }
+    let mut billable = usage.prompt_cache_miss_tokens + usage.completion_tokens;
+    if billable == 0 {
+        billable = usage.prompt_tokens + usage.completion_tokens;
+    }
+    let per_token = if cost_usd > 0.0 && billable > 0 {
+        cost_usd / billable as f64
+    } else {
+        DEFAULT_CACHE_MISS_PRICE_USD_PER_MILLION_TOKENS / 1_000_000.0
+    };
+    cached as f64 * per_token * CACHE_HIT_DISCOUNT
 }
 
 /// Re-reads timestamps and sums capped gaps between consecutive records.
@@ -599,14 +937,17 @@ fn estimate_active_span(path: &Path) -> Duration {
 /// Prompt cache hit ratio in `[0, 1]`, preferring the explicit hit/miss split
 /// and falling back to hit/prompt tokens.
 fn cache_hit_rate(usage: &Usage) -> f64 {
-    let denominator = usage.prompt_cache_hit_tokens + usage.prompt_cache_miss_tokens;
-    if denominator > 0 {
-        return usage.prompt_cache_hit_tokens as f64 / denominator as f64;
-    }
-    if usage.prompt_tokens > 0 {
-        return usage.prompt_cache_hit_tokens as f64 / usage.prompt_tokens as f64;
-    }
-    0.0
+    let denominator = usage
+        .prompt_cache_hit_tokens
+        .saturating_add(usage.prompt_cache_miss_tokens);
+    let rate = if denominator > 0 {
+        usage.prompt_cache_hit_tokens as f64 / denominator as f64
+    } else if usage.prompt_tokens > 0 {
+        usage.prompt_cache_hit_tokens as f64 / usage.prompt_tokens as f64
+    } else {
+        0.0
+    };
+    rate.clamp(0.0, 1.0)
 }
 
 /// Completion throughput over the aggregated active time.
@@ -628,7 +969,7 @@ mod tests {
 
     use super::*;
     use crate::session::{
-        ChildSpec, RECORD_USAGE, Record, SessionMeta, SubagentLink, append_record,
+        ChildSpec, RECORD_MESSAGE, RECORD_USAGE, Record, SessionMeta, SubagentLink, append_record,
     };
     use crate::test_util::{must_append, must_append_usage_with_duration, must_create, new_store};
 
@@ -1127,5 +1468,341 @@ mod tests {
                 "delete({id:?}) = {error:?}, want invalid id"
             );
         }
+    }
+
+    fn at(date: chrono::NaiveDate, hour: u32) -> DateTime<Utc> {
+        date.and_hms_opt(hour, 0, 0).expect("time").and_utc()
+    }
+
+    fn append_usage_at(session: &Session, usage: Usage, cost: f64, when: DateTime<Utc>) {
+        append_record(
+            session.path(),
+            &Record {
+                record_type: RECORD_USAGE.to_string(),
+                timestamp: Some(when),
+                usage: Some(usage),
+                cost_usd: cost,
+                ..Record::default()
+            },
+        )
+        .expect("append stamped usage");
+    }
+
+    fn append_message_at(session: &Session, message: Message, when: DateTime<Utc>) {
+        append_record(
+            session.path(),
+            &Record {
+                record_type: RECORD_MESSAGE.to_string(),
+                timestamp: Some(when),
+                message: Some(message),
+                ..Record::default()
+            },
+        )
+        .expect("append stamped message");
+    }
+
+    #[test]
+    fn stats_daily_providers_tools_and_subagents() {
+        let (_dir, store) = new_store();
+        let today = Utc::now().date_naive();
+        let day = |back: i64| today - chrono::Duration::days(back);
+
+        // Explicit provider, two usage days, and tool activity.
+        let explicit = must_create(
+            &store,
+            SessionMeta {
+                id: "session-explicit".to_string(),
+                name: "Explicit".to_string(),
+                model: "deepseek-v4-pro".to_string(),
+                provider: "deepseek-code".to_string(),
+                work_dir: "/w".to_string(),
+                created_at: Some(at(day(1), 8)),
+                ..SessionMeta::default()
+            },
+        );
+        append_usage_at(
+            &explicit,
+            Usage {
+                prompt_tokens: 80,
+                completion_tokens: 20,
+                total_tokens: 100,
+                prompt_cache_hit_tokens: 60,
+                prompt_cache_miss_tokens: 20,
+                reasoning_tokens: 0,
+            },
+            0.5,
+            at(day(1), 9),
+        );
+        append_message_at(
+            &explicit,
+            Message::assistant("").with_tool_calls(vec![
+                ToolCall::function("c1", "bash", r#"{"cmd":"ls"}"#),
+                ToolCall::function("c2", "read_file", r#"{"path":"a"}"#),
+            ]),
+            at(day(1), 9),
+        );
+        append_message_at(
+            &explicit,
+            Message::tool("c1", "Error: command failed"),
+            at(day(1), 9),
+        );
+        append_message_at(
+            &explicit,
+            Message::tool("c2", "file contents fine"),
+            at(day(1), 9),
+        );
+        append_usage_at(&explicit, usage(40, 10, 50), 0.25, at(day(0), 10));
+
+        // Inferred provider from the model name.
+        let inferred = must_create(
+            &store,
+            SessionMeta {
+                id: "session-inferred".to_string(),
+                name: "Inferred".to_string(),
+                model: "gpt-4o".to_string(),
+                work_dir: "/w".to_string(),
+                created_at: Some(at(day(2), 8)),
+                ..SessionMeta::default()
+            },
+        );
+        append_usage_at(&inferred, usage(160, 40, 200), 0.9, at(day(2), 9));
+        append_message_at(
+            &inferred,
+            Message::assistant("").with_tool_calls(vec![ToolCall::function(
+                "c3",
+                "bash",
+                r#"{"cmd":"pwd"}"#,
+            )]),
+            at(day(2), 9),
+        );
+        append_message_at(
+            &inferred,
+            Message::tool("c3", "failed to run"),
+            at(day(2), 9),
+        );
+
+        // A sub-agent with its own model/provider rolls into the parent.
+        let child = explicit
+            .create_child(ChildSpec {
+                parent_tool_call_id: "c1".to_string(),
+                agent_id: "agent-1".to_string(),
+                agent_type: "explore".to_string(),
+                description: "Scout".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                ..ChildSpec::default()
+            })
+            .expect("child");
+        append_usage_at(&child, usage(25, 5, 30), 0.1, at(day(3), 11));
+
+        // Another inferred provider, on its own day.
+        let claude = must_create(
+            &store,
+            SessionMeta {
+                id: "session-claude".to_string(),
+                name: "Claude".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                work_dir: "/w".to_string(),
+                created_at: Some(at(day(4), 8)),
+                ..SessionMeta::default()
+            },
+        );
+        append_usage_at(&claude, usage(25, 5, 30), 0.15, at(day(4), 9));
+
+        let stats = store.stats().expect("stats");
+
+        // 14 chronological, zero-filled days ending today.
+        assert_eq!(stats.daily.len(), DAILY_WINDOW_DAYS);
+        assert_eq!(
+            stats.daily.last().expect("today").date,
+            day(0).format("%Y-%m-%d").to_string()
+        );
+        assert_eq!(stats.daily[0].date, day(13).format("%Y-%m-%d").to_string());
+        for pair in stats.daily.windows(2) {
+            assert!(pair[0].date < pair[1].date, "{:?}", pair);
+        }
+        let quiet = stats
+            .daily
+            .iter()
+            .find(|row| row.date == day(10).format("%Y-%m-%d").to_string())
+            .expect("quiet day");
+        assert_eq!(quiet.total_tokens, 0);
+        assert_eq!(quiet.sessions, 0);
+
+        let row_for = |back: i64| {
+            let date = day(back).format("%Y-%m-%d").to_string();
+            stats
+                .daily
+                .iter()
+                .find(|row| row.date == date)
+                .expect("daily row")
+        };
+        let yesterday = row_for(1);
+        assert_eq!(yesterday.sessions, 1);
+        assert_eq!(yesterday.turns, 1);
+        assert_eq!(yesterday.prompt_tokens, 80);
+        assert_eq!(yesterday.cached_tokens, 60);
+        assert_eq!(yesterday.completion_tokens, 20);
+        assert_eq!(yesterday.total_tokens, 100);
+        assert_approx("yesterday cost", yesterday.cost_usd, 0.5);
+        assert_eq!(row_for(0).total_tokens, 50);
+        assert_eq!(row_for(2).total_tokens, 200);
+        assert_eq!(row_for(2).sessions, 1);
+        // The child's day counts once for its parent session.
+        assert_eq!(row_for(3).total_tokens, 30);
+        assert_eq!(row_for(3).sessions, 1);
+
+        // Providers: sorted by tokens desc, explicit and inferred.
+        assert_eq!(stats.providers.len(), 3);
+        let by_name = |name: &str| {
+            stats
+                .providers
+                .iter()
+                .find(|row| row.provider == name)
+                .unwrap_or_else(|| panic!("missing provider {name}: {:?}", stats.providers))
+        };
+        assert_eq!(
+            stats
+                .providers
+                .iter()
+                .map(|row| row.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["openai", "deepseek-code", "claude"]
+        );
+        let openai = by_name("openai");
+        assert_eq!(openai.sessions, 1);
+        assert_eq!(openai.turns, 1);
+        assert_eq!(openai.tokens, 200);
+        assert_approx("openai cost", openai.cost_usd, 0.9);
+        let deepseek = by_name("deepseek-code");
+        assert_eq!(deepseek.sessions, 1);
+        assert_eq!(deepseek.turns, 3);
+        // The child inherits the parent's explicit provider.
+        assert_eq!(deepseek.tokens, 180);
+        assert_eq!(deepseek.cached_tokens, 60);
+        assert_approx("deepseek cost", deepseek.cost_usd, 0.85);
+        let claude = by_name("claude");
+        assert_eq!(claude.sessions, 1);
+        assert_eq!(claude.tokens, 30);
+
+        // Session rows carry the resolved provider.
+        assert_eq!(
+            stats
+                .sessions
+                .iter()
+                .find(|row| row.id == explicit.id())
+                .map(|row| row.provider.as_str()),
+            Some("deepseek-code")
+        );
+        assert_eq!(
+            stats
+                .sessions
+                .iter()
+                .find(|row| row.id == inferred.id())
+                .map(|row| row.provider.as_str()),
+            Some("openai")
+        );
+
+        // Tools merge across sessions.
+        assert_eq!(stats.top_tools.len(), 2);
+        assert_eq!(
+            stats.top_tools[0],
+            ToolStatRow {
+                name: "bash".to_string(),
+                calls: 2,
+                errors: 2,
+            }
+        );
+        assert_eq!(
+            stats.top_tools[1],
+            ToolStatRow {
+                name: "read_file".to_string(),
+                calls: 1,
+                errors: 0,
+            }
+        );
+
+        assert_eq!(stats.total_subagents, 1);
+        assert_eq!(stats.subagent_count, 1);
+        assert!(stats.estimated_cache_savings_usd > 0.0);
+    }
+
+    #[test]
+    fn aggregate_stats_json_round_trips() {
+        let (_dir, store) = new_store();
+        let session = must_create(&store, meta("json", "Json", "deepseek-v4-pro", "/w"));
+        session
+            .append_usage(
+                Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                    prompt_cache_hit_tokens: 5,
+                    prompt_cache_miss_tokens: 5,
+                    reasoning_tokens: 0,
+                },
+                0.01,
+                "h",
+            )
+            .expect("usage");
+
+        let stats = store.stats().expect("stats");
+        let value = serde_json::to_value(&stats).expect("serialize stats");
+        assert_eq!(
+            value["daily"].as_array().expect("daily array").len(),
+            DAILY_WINDOW_DAYS
+        );
+        assert_eq!(value["providers"][0]["provider"], "deepseek");
+        assert_eq!(value["sessions"][0]["provider"], "deepseek");
+        assert!(value["total_duration"].is_u64());
+        assert!(value["estimated_cache_savings_usd"].as_f64().unwrap_or(0.0) > 0.0);
+
+        let decoded: AggregateStats =
+            serde_json::from_value(value.clone()).expect("deserialize stats");
+        // Durations are serialized as whole milliseconds, so compare the
+        // re-encoded view instead of the in-memory nanosecond value.
+        assert_eq!(serde_json::to_value(&decoded).expect("reserialize"), value);
+    }
+
+    #[test]
+    fn cache_hit_rate_is_clamped_to_one() {
+        let bogus = Usage {
+            prompt_tokens: 10,
+            prompt_cache_hit_tokens: 50,
+            prompt_cache_miss_tokens: 0,
+            ..Usage::default()
+        };
+        assert_eq!(cache_hit_rate(&bogus), 1.0);
+
+        let partial = Usage {
+            prompt_cache_hit_tokens: 3,
+            prompt_cache_miss_tokens: 1,
+            ..Usage::default()
+        };
+        assert_approx("partial", cache_hit_rate(&partial), 0.75);
+
+        let empty = Usage::default();
+        assert_eq!(cache_hit_rate(&empty), 0.0);
+    }
+
+    #[test]
+    fn stats_loads_legacy_headers_without_provider() {
+        let (_dir, store) = new_store();
+        let path = store.path("legacy");
+        let today = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let raw = format!(
+            "{{\"type\":\"meta\",\"timestamp\":\"{today}\",\"meta\":{{\"id\":\"legacy\",\"name\":\"Legacy\",\"model\":\"claude-sonnet-4\",\"created_at\":\"{today}\"}}}}\n\
+             {{\"type\":\"usage\",\"timestamp\":\"{today}\",\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}},\"cost_usd\":0.1}}\n"
+        );
+        fs::write(&path, raw).expect("write legacy transcript");
+
+        let stats = store.stats().expect("stats");
+        assert_eq!(stats.session_count, 1);
+        assert_eq!(stats.sessions[0].provider, "claude");
+        assert_eq!(stats.providers.len(), 1);
+        assert_eq!(stats.providers[0].provider, "claude");
+        assert_eq!(stats.providers[0].tokens, 3);
+        assert_eq!(stats.total_usage.total_tokens, 3);
+        let today_row = stats.daily.last().expect("today row");
+        assert_eq!(today_row.total_tokens, 3);
     }
 }

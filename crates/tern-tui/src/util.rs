@@ -92,6 +92,9 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
                     let mut rest = word.to_string();
                     while display_width(&rest) > width {
                         let (head, tail) = split_at_width(&rest, width);
+                        if head.is_empty() {
+                            break;
+                        }
                         lines.push(head);
                         rest = tail;
                     }
@@ -109,6 +112,9 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
                 let mut rest = word.to_string();
                 while display_width(&rest) > width {
                     let (head, tail) = split_at_width(&rest, width);
+                    if head.is_empty() {
+                        break;
+                    }
                     lines.push(head);
                     rest = tail;
                 }
@@ -282,6 +288,13 @@ mod tests {
         assert_eq!(wrap_plain("a b c", 3), vec!["a b", "c"]);
         assert_eq!(wrap_plain("abcdef", 3), vec!["abc", "def"]);
         assert_eq!(wrap_plain("a\n\nb", 10), vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn wrap_plain_wide_char_narrower_than_one_cell_terminates() {
+        // A wide glyph cannot be split into one cell; the loop must stop
+        // instead of spinning forever (or growing memory without bound).
+        assert_eq!(wrap_plain("日", 1), vec!["日"]);
     }
 
     #[test]

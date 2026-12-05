@@ -33,6 +33,7 @@ tern-web.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -48,3 +49,27 @@ flate2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[package.metadata.binstall]
+# Assets are published by .github/workflows/release.yml as
+# tern_<version>_<goos>_<goarch>.tar.gz (zip on Windows), which uses Go-style
+# OS/arch names instead of Rust target triples, so every target is overridden.
+pkg-url = "{ repo }/releases/download/v{ version }/tern_{ version }_{ target-os }_{ target-arch }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/tern_{ version }_linux_amd64.{ archive-format }"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/tern_{ version }_linux_arm64.{ archive-format }"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/tern_{ version }_darwin_amd64.{ archive-format }"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/tern_{ version }_darwin_arm64.{ archive-format }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/tern_{ version }_windows_amd64.{ archive-format }"
+pkg-fmt = "zip"

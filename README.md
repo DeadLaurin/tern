@@ -17,13 +17,33 @@
 
 # tern
 
-A fast, minimalist terminal coding agent written in **pure Rust**, crafted for **DeepSeek** with first-class support for **OpenRouter**, major cloud providers, local models, and multi-agent / ACP workflows.
+A fast, minimalist coding agent written in **pure Rust**, crafted for **DeepSeek** with first-class support for **native Anthropic Claude**, **OpenRouter**, **OpenAI**, **Google Gemini**, **xAI**, **local LLMs**, **multi-account failover**, **visual `/stats` dashboards**, and **T3 Code / ACP** workflows.
 
-**`v0.9.0`** · **Pure Rust** · **~3.7 ms startup** · **~8.4 MiB RAM** · **1,015 tests** · **MIT**
+**`v1.0.0`** · **Pure Rust** · **`3.7 ms` startup** · **`12.2 MiB` binary** · **`8.4 MiB` RAM** · **`1,303` tests** · **`0` warnings** · **MIT**
 
-Type `tern` in any repo and get straight to work — single native binary, zero garbage-collection pauses, calm two-pane coastal-tern TUI, parallel sub-agents, and plain-file state.
+Type `tern` in any repo and get straight to work — single self-contained native binary, zero GC pauses, O(1)-cached two-pane coastal-tern TUI, parallel worktree-isolated sub-agents, built-in Whisper voice Web UI, and plain-file state.
 
-Website & installer: **[tern.disgusting.work](https://tern.disgusting.work)**
+Website & installer: **[tern.disgusting.work](https://tern.disgusting.work)** · Full integration playbook (including T3 Code + stats): **[docs/USE_CASES.md](docs/USE_CASES.md)**
+
+---
+
+## Performance & Footprint (`v1.0.0`)
+
+<p align="center">
+  <img src="assets/benchmarks-v1.svg" alt="tern v1.0.0 speed, binary size, memory, and test coverage benchmarks" width="920" />
+</p>
+
+*Measured on Apple Silicon (`darwin/arm64`), stripped release builds, repeated-run medians:*
+
+| Metric | Go `v0.8.1` | Rust `v0.9.4` | **Rust `v1.0.0`** | Improvement |
+| --- | ---: | ---: | ---: | --- |
+| `tern --version` median *(p95)* | 6.02 ms *(24.83 ms)* | 3.71 ms *(3.99 ms)* | **3.71 ms** *(3.99 ms)* | **38% faster** · 6.2× tighter p95 |
+| `tern --help` median | 5.18 ms | 3.81 ms | **3.66 ms** | **29% faster** |
+| Workspace repo-map index (209 files) | — | 3.5 ms | **1.0 ms** | **~3.5× faster** *(nested `.gitignore`)* |
+| Peak resident memory (RSS) | 13.41 – 13.91 MiB | 8.43 – 9.38 MiB | **8.43 MiB** | **37% less RAM** · zero GC pauses |
+| Stripped release binary | 13.80 MiB | 17.99 MiB | **12.21 MiB** | **-32.2% vs v0.9.4** · smaller than Go |
+| TUI streaming render cost | O(N) / token | O(N) / token | **O(1) cached** | Only active tail re-renders |
+| Automated test suite | 543 tests | 1,069 tests | **1,303 tests** | **+140% vs Go** · `0` clippy warnings |
 
 ---
 
@@ -41,47 +61,16 @@ curl -fsSL https://tern.disgusting.work/install.sh | sh
 irm https://tern.disgusting.work/install.ps1 | iex
 ```
 
-**From source (Rust 1.85+ / Edition 2024)**
+**Cargo / `cargo-binstall` (Rust 1.85+ / Edition 2024)**
 
 ```sh
+cargo binstall tern-cli
+# or build from source:
 git clone https://github.com/DeadLaurin/tern.git
 cd tern && cargo install --path crates/tern-cli
 ```
 
-Release binaries are SHA-256 verified from [GitHub Releases](https://github.com/DeadLaurin/tern/releases).
-Update anytime with `tern update` (Go `v0.8.x` installs upgrade seamlessly to Rust `v0.9.0+`) or remove with `tern uninstall`.
-
----
-
-## Faster & Cleaner in Pure Rust (`v0.9.0+`)
-
-In **`v0.9.0`**, `tern` graduated from Go to a **pure-Rust 18-crate workspace** on `main`.
-The legacy Go implementation (`v0.8.1`) is preserved on [`archive/go-legacy`](https://github.com/DeadLaurin/tern/tree/archive/go-legacy). Every existing config, credential file, session, checkpoint, trust manifest, and `theme.css` continues to work unchanged.
-
-### Measured Speedups vs. Go `v0.8.1`
-
-*Apple Silicon (`darwin/arm64`), stripped release builds, 40-run median:*
-
-| Metric | Go `v0.8.1` | Rust `v0.9.0` | Improvement |
-| --- | ---: | ---: | --- |
-| `tern --version` | 6.02 ms *(p95 24.83 ms)* | **3.71 ms** *(p95 3.99 ms)* | **38% faster** · 6.2× tighter p95 |
-| `tern --help` | 5.18 ms *(p95 5.76 ms)* | **3.81 ms** *(p95 4.15 ms)* | **26% faster** |
-| `tern config` | 5.60 ms *(p95 8.83 ms)* | **4.11 ms** *(p95 4.72 ms)* | **27% faster** · 47% tighter p95 |
-| `tern policy` | 5.53 ms *(p95 7.27 ms)* | **4.13 ms** *(p95 4.65 ms)* | **25% faster** · 36% tighter p95 |
-| `tern providers` | 5.21 ms *(p95 8.17 ms)* | **4.19 ms** *(p95 4.88 ms)* | **20% faster** · 40% tighter p95 |
-| Peak memory (RSS) | 13.41 – 13.91 MiB | **8.43 – 9.38 MiB** | **33–37% less RAM** · zero GC pauses |
-| Automated test suite | 543 tests *(17 pkgs)* | **1,015 tests** *(18 crates)* | **+87% coverage** |
-| Stripped binary (`.tar.gz`) | **13.80 MiB** *(5.20 MiB)* | 17.99 MiB *(7.68 MiB)* | +4.2 MiB *(bundled `rustls`, `ratatui`, `axum`, `ignore`)* |
-
-### What Improved
-
-- **Snappier everywhere, zero GC jitter** — 20–38% faster CLI startup, up to 6× tighter tail latency, ~35% lower resident memory, and deterministic latency during fast streaming and parallel sub-agent runs.
-- **Flicker-free coastal-tern TUI (`ratatui` + `crossterm`)** — Double-buffered cell-grid renderer with a sky-cyan → teal → seafoam emblem gradient, elevated modals with dimmed backdrop scrims and subtle corner glow (never clipping the right sidebar), windowed `/` command autocomplete with descriptions, wrapped Markdown `/changelog` with hairline scrollbar, and exact wrapped/multiline mouse drag-to-copy and right-click copy.
-- **60fps coastal-tern Web UI (`tern serve`)** — Built on `axum` + `tokio` with `requestAnimationFrame`-coalesced streaming, sticky smart auto-scroll, one-click & right-click copy, live multi-currency balance polling, and full token-for-token `theme.css` parity with the TUI.
-- **Native Rust search & diff engine** — Uses `ignore` (ripgrep's `.gitignore`-aware walker), `globset`, `regex`, and `similar` in-process, guarded by `tern-safepath` containment and symlink checks.
-- **Compile-time concurrency & safety** — Ownership, `Send`/`Sync`, and typed state machines eliminate data races and lock-ordering bugs across the agent loop, sub-agents, MCP clients, ACP server, and Web UI.
-
-> **Honest trade-off:** The stripped release binary is ~4 MiB larger than the Go build (with `lto = "thin"` and `strip = "symbols"`) because `rustls`, `ratatui`, `axum`, `ignore`, and `regex` are compiled statically into one self-contained binary with zero runtime dependencies.
+Release binaries are SHA-256 verified from [GitHub Releases](https://github.com/DeadLaurin/tern/releases). Update anytime with `tern update` or remove cleanly with `tern uninstall`.
 
 ---
 
@@ -92,35 +81,37 @@ cd your-project
 tern
 ```
 
-On first launch, `tern` opens straight into the TUI and walks you through picking a provider — recommending **DeepSeek** first while supporting **OpenRouter**, OpenAI, Groq, xAI, Mistral, Together, **Ollama**, **LM Studio**, and custom OpenAI-compatible servers. Credentials are stored per provider (`0600`), and `AGENTS.md`, `TERN.md`, and `.claude/skills` / `.agents/skills` are picked up automatically.
-
-Switch providers anytime via `/provider` or CLI flags:
+On first launch, `tern` opens straight into the TUI and walks you through choosing a provider — cleanly grouped into:
+- **API Providers**: **DeepSeek** (recommended default with prefix caching & balance tracking), **OpenRouter** (`:free` filter & live model list), **OpenAI**, native **Anthropic Claude** (`/v1/messages` + ephemeral prompt caching), **Google Gemini**, **xAI (Grok)**, **Groq**, **Mistral**, **Together**
+- **Local LLMs & Custom**: **Ollama**, **LM Studio**, and any custom OpenAI-compatible endpoint
 
 ```sh
 tern providers
+tern --provider claude --model claude-sonnet-4-5
 tern --provider openrouter --model anthropic/claude-sonnet-4
-tern --local
+tern --local                                       # Ollama at http://localhost:11434/v1
 ```
 
-Non-interactive & scripted workflows:
+### Multi-Account Automatic Failover
+Add backup API keys for any provider and `tern` automatically puts rate-limited (`429`/`529`/quota) keys into cooldown and hands off transparently to the next healthy account:
 
 ```sh
-tern -p "summarize crates/tern-agent/src/agent.rs"
-git diff | tern -p "review this diff for subtle bugs"
-tern --json -p "find all TODOs"
-tern --rpc
+tern accounts add openai "Primary" --api-key "$OPENAI_KEY_1"
+tern accounts add openai "Backup"  --api-key "$OPENAI_KEY_2"
+tern accounts                                      # keys always masked as ••••1234
 ```
+
+Manage accounts, switch active keys, toggle failover, or log out from the CLI (`tern accounts`, `tern providers logout`), TUI (`/accounts`, `/logout`, `x`/`Ctrl+X` in `/provider`), or Web UI.
 
 ---
 
 ## Highlights
 
-- **DeepSeek-first prefix caching** — Defaults to `deepseek-flash` (1M context, vision) with `deepseek-v4-pro` one keypress away. Append-only history, deterministic tool schemas, and `reasoning_content` passback keep automatic prefix caching warm.
-- **Calm two-pane TUI** — Chat on the left; live inspector on the right with context & cache gauges, auto-polled multi-currency balance, clickable GitHub/Cloudflare status, sub-agent tabs, and to-dos (`Ctrl+B` toggles; respects `NO_COLOR`).
-- **Parallel sub-agents** — Delegate exploration, research, review, or edits concurrently (`--max-agents`) with per-path write locks and live thread peeking (`Ctrl+O`).
-- **Queueing & mid-turn steering** — Press `Enter` while a turn runs to queue follow-ups, or `Ctrl+S` to steer mid-flight without losing context.
-- **Instant undo without git** — Shadow-copy file checkpoints before every edit turn so `/undo`, `/rewind`, or `tern undo` cleanly restore any directory.
-- **Transparent & extensible** — Append-only JSONL sessions (`/sessions`, `/fork`, `/export`), skills, lifecycle hooks, MCP servers (stdio & HTTP), and plugins (`/plugins`, `/ext`).
+- **Visual 3-Tab `/stats` Dashboard (Session + Entire Environment)** — Interactive inline SVG charts in `tern serve` and Unicode sparklines/bar charts in TUI `/stats` & `tern stats`: 14-day activity timeline, cache hit ring, estimated prompt-cache savings, per-provider & per-model spend, top tools with error rates, and sub-agent breakdowns.
+- **T3 Code & ACP Native Integration (`tern acp`)** — Full Agent Client Protocol server over stdio with streaming tool updates, multi-provider model catalogs, live per-turn usage `_meta`, and enriched `session/stats` (including 14-day daily series, cache savings, and `sessionBreakdown`). See **[docs/USE_CASES.md](docs/USE_CASES.md#1-bringing-everything-into-t3-code-acp--full-statistics--web-dashboard)**.
+- **60fps Coastal-Tern Web UI + Whisper Voice Input (`tern serve`)** — `axum` + `tokio` web workbench with sticky auto-scroll, SVG `/stats`, syntax-colored diffs, hover `✎ Edit & fork`, direct sub-agent tab steering, and built-in server-side Whisper transcription (`POST /api/transcribe` via `GROQ_API_KEY`, `OPENAI_API_KEY`, or local `TERN_STT_URL`) so voice input works in every browser without `"Voice input: network"` errors.
+- **O(1) Cached TUI + Parallel Worktree Sub-Agents** — Per-entry cached Markdown rendering with 64-msg delta coalescing, interactive `/jobs`, `/memory`, `/diff`, `/sessions` (with `D` delete-all), `/rewind` (`e` Edit & Fork), direct mid-run sub-agent steering from dedicated tabs, and `isolation: "worktree"` detached git worktrees.
+- **Built-In LSP, OS Sandbox & Hardened Security** — Zero-dependency LSP tool & auto-diagnostics (`rust-analyzer`, `tsserver`, `pyright`/`ruff`, `gopls`), macOS Seatbelt / Linux `bwrap` sandboxing, POSIX shell parser deny engine (blocking nested `${...}`/`$((...))` substitutions and `git grep -O`), DNS-pinned SSRF protection, workspace trust manifests (`tern trust`), and shadow-copy checkpoints (`tern undo`).
 
 ---
 
@@ -128,21 +119,22 @@ tern --rpc
 
 | Command | Purpose |
 | --- | --- |
-| `tern` | Launch the interactive TUI in the current directory |
-| `tern -p "..."` | Run a single non-interactive prompt (supports piped stdin) |
+| `tern` | Launch the interactive coastal-tern TUI in the current directory |
+| `tern -p "..."` | Run a single non-interactive prompt (supports piped stdin & `--max-cost`) |
 | `tern --continue` / `--resume <id>` | Continue the latest session or resume a specific one |
-| `tern --json` / `--rpc` | Stream structured JSONL events or run as a JSON-RPC server |
-| `tern providers` / `--provider <name>` | List or select DeepSeek, OpenRouter, OpenAI, Groq, xAI, Ollama, LM Studio, etc. |
-| `tern --local` | Connect to a local Ollama / OpenAI-compatible server |
-| `tern serve` | Start the coastal-tern web UI (`127.0.0.1:7433` default, `--password`, `--bind`) |
-| `tern acp` | Serve Agent Client Protocol (ACP) over stdio for editor hosts |
-| `tern plugin` / `tern skill` | Scaffold, install, list, or remove plugins and Claude / Agent Skills |
-| `tern theme` | Manage your local CSS design system (`~/.config/tern/theme.css`) |
-| `tern trust` / `tern untrust` | Trust or revoke workspace manifests for project MCP servers, hooks, and plugins |
-| `tern stats` / `tern balance` | Inspect token usage, cache hit rate, estimated cost, or live provider balance |
-| `tern config` / `tern policy` / `tern doctor` | Inspect layered config (redacted), permission rules, or environment health |
-| `tern undo` / `tern log` | Restore edit checkpoints or view recent session activity |
-| `tern version` / `tern update` / `tern uninstall` | Check version, self-update (SHA-256 verified), or cleanly uninstall |
+| `tern --output-format json\|stream-json` | Emit structured JSON summary or real-time NDJSON events |
+| `tern serve` | Start the coastal-tern web UI (`127.0.0.1:7433`, SVG `/stats`, Whisper STT, `--password`, `--bind`) |
+| `tern acp` | Serve Agent Client Protocol (ACP) over stdio for T3 Code, Zed, and editor hosts |
+| `tern providers` / `providers logout` | List grouped API & Local providers or forget stored credentials |
+| `tern accounts` | Manage multiple API accounts per provider with automatic 429/quota failover |
+| `tern stats [--json]` | View 14-day activity sparkline, provider/model/tool stats, and cache savings |
+| `tern completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`) |
+| `tern sessions` / `tern memory` | Search/manage saved sessions or persistent `.tern/memory/*.md` notes |
+| `tern plugin` / `tern skill` / `tern theme` | Manage plugins, Claude/Agent Skills, or `~/.config/tern/theme.css` |
+| `tern trust` / `tern untrust` | Trust or revoke out-of-repo SHA-256 workspace manifests |
+| `tern balance` / `tern doctor` / `tern config` / `tern policy` | Check balance, environment health, redacted config, or permission rules |
+| `tern undo` / `tern log` / `tern rpc` | Restore file checkpoints, inspect history, or run JSON-RPC sidecar |
+| `tern version` / `tern update` / `tern uninstall` | Check version, self-update (SHA-256 verified), or uninstall cleanly |
 
 ---
 
@@ -150,23 +142,19 @@ tern --rpc
 
 | Shortcut / Command | What it does |
 | --- | --- |
-| `Ctrl+P` / `/model` | Switch model (`deepseek-flash`, `deepseek-v4-pro`) & reasoning level |
+| `Ctrl+P` / `/model` / `/models` | Switch model (live `GET /models`, `f` free, `s` sort, `r` refresh) & reasoning effort |
+| `/provider` / `/logout` / `/accounts` | Switch provider, log out (`x`/`Ctrl+X`), or manage multi-account failover |
+| `/stats` / `/balance` | Interactive 3-tab usage/cache/provider dashboard & live multi-currency balance |
 | `Shift+Tab` / `/effort` | Cycle reasoning effort (`none`, `low`, `high`, `max`) |
-| `Ctrl+T` | Cycle thinking display (`collapsed` → `expanded` → `hidden`) |
-| `Ctrl+S` / `/steer` | Steer an active turn mid-flight or promote a queued message |
-| `Ctrl+Y` / `/yolo` | Toggle allow-all mode (restores previous mode on toggle off) |
-| `Ctrl+B` | Toggle the right inspector sidebar |
-| `Ctrl+O` / `/agents` | Inspect sub-agents and peek into live threads |
-| `Alt+C` / drag / right-click | Copy editor selection, draft prompt, or transcript entry |
-| `↑` / `↓` & `Ctrl+R` | Persistent shell-style input history & reverse search |
-| `Ctrl+G` | Compose a longer prompt in `$EDITOR` |
-| `Ctrl+C` | Copy active selection, or cancel the current turn (twice to quit) |
+| `Ctrl+T` / `Ctrl+B` | Toggle thinking visibility / toggle right inspector sidebar |
+| `Enter` (running) / `Ctrl+Enter` / `Ctrl+S` | Steer active turn mid-flight / queue follow-up / promote queued prompt |
+| `Ctrl+O` / `/agents` | Open sub-agent tabs & steer running sub-agents directly from the composer |
+| `Ctrl+Y` / `/yolo` / `/plan` | Toggle allow-all mode or read-only plan mode |
+| `/sessions` (`d` / `D` / `f` / `r` / `search`) | Switch, search, fork, rename, delete, or delete all (`D`) sessions |
+| `/rewind` (`e` Edit & Fork) / `/undo` | Restore file checkpoints or fork & edit an earlier turn's prompt |
+| `/jobs` · `/memory` · `/diff` · `/ext` | Interactive background shell jobs, project memory, colored diff, and extensions |
 | `/gh` · `/cf` · `/git` | GitHub PR/CI/issues/releases, Cloudflare Pages/Workers, and interactive Git panel |
-| `/balance` · `/stats` | Live multi-currency balance readout and usage/cache dashboard |
-| `/sessions` · `/undo` · `/rewind` | Switch/fork sessions or restore earlier file checkpoints |
-| `/skills` · `/plugins` · `/mcp` | Inspect loaded skills, plugins, and connected MCP servers |
-| `/compact` · `/plan` | Compact context manually or switch to read-only plan mode |
-| `/changelog` · `/version` · `/help` | Open What's New modal, version info, or command browser |
+| `Alt+C` / drag / right-click / `Ctrl+G` | Copy selection/entries or compose long prompts in `$EDITOR` |
 
 ---
 
@@ -174,12 +162,10 @@ tern --rpc
 
 Configuration merges in order: **`defaults < global < project < env < flags`**.
 
-- **Global config & pricing**: `~/.config/tern/config.toml`, `pricing.toml` (`%APPDATA%\tern` on Windows)
-- **Project overrides**: `./.tern/config.toml`
-- **Trust store**: `~/.config/tern/trusted_workspaces.json` (out-of-repo SHA-256 manifest gating project MCP, hooks, and plugins)
-- **Sessions**: `~/.local/share/tern/sessions/` (append-only JSONL, including sub-agent transcripts)
-
-By default `tern` runs in `ask` mode, shows unified diffs before editing, and enforces built-in POSIX shell parser deny rules against destructive commands and sensitive paths (`~/.ssh`, credentials). Web pages, MCP outputs, and sub-agent reports are treated as untrusted data and can never escalate permissions.
+- **Global config, credentials & accounts**: `~/.config/tern/config.toml`, `pricing.toml`, `credentials.toml` (`0600`), `accounts.toml` (`0600`)
+- **Project overrides**: `./.tern/config.toml`, `./.tern/memory/*.md`
+- **Trust store**: `~/.config/tern/trusted_workspaces.json` (out-of-repo SHA-256 manifest covering `config.toml`, `mcp.toml`, `hooks.toml`, `plugins/`, `extensions/`, `agents/`)
+- **Sessions**: `~/.local/share/tern/sessions/` (append-only JSONL, shared across TUI, Web UI, CLI, and T3 Code ACP)
 
 ---
 
@@ -187,7 +173,7 @@ By default `tern` runs in `ask` mode, shows unified diffs before editing, and en
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --no-deps -- -D clippy::correctness
+cargo clippy --workspace --all-targets --no-deps -- -D warnings
 cargo test --workspace
 cargo build --release --bin tern
 ```

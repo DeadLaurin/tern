@@ -18,6 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use url::{Host, Url};
 
 use crate::error::WebError;
+use crate::net::canonicalize_host;
 
 /// Performs cheap, non-DNS validation of a URL before it is used for a network
 /// request.
@@ -27,7 +28,7 @@ use crate::error::WebError;
 /// hostnames. DNS names are fully resolved and validated by
 /// [`resolve_public_addrs`] before any connection is made.
 pub fn check_safe_url(raw: &str) -> Result<Url, WebError> {
-    let url = Url::parse(raw.trim()).map_err(|err| WebError::InvalidUrl {
+    let mut url = Url::parse(raw.trim()).map_err(|err| WebError::InvalidUrl {
         url: raw.to_string(),
         reason: err.to_string(),
     })?;
@@ -41,6 +42,11 @@ pub fn check_safe_url(raw: &str) -> Result<Url, WebError> {
             });
         }
     }
+
+    // Strip trailing dots before any host validation or DNS pinning. The URL
+    // is rewritten too, so the host reqwest pins and the host hyper looks up
+    // are always identical (`example.com.` cannot dodge the pin).
+    canonicalize_host(&mut url)?;
 
     match url.host() {
         Some(Host::Ipv4(ip)) => {
@@ -334,6 +340,21 @@ mod tests {
                 check_safe_url(raw).is_ok(),
                 "check_safe_url({raw:?}) should be allowed: {:?}",
                 check_safe_url(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn check_safe_url_canonicalizes_trailing_dot_hosts() {
+        // `example.com.` resolves to the same addresses as `example.com`, but
+        // the pinned reqwest resolver keys on the literal URL host. The URL
+        // must be rewritten to the dot-stripped form so the pin still applies.
+        for raw in ["http://example.com./", "https://example.com.:8443/x"] {
+            let url = check_safe_url(raw).unwrap();
+            assert_eq!(url.host_str(), Some("example.com"), "{raw}");
+            assert!(
+                !url.host_str().unwrap_or_default().ends_with('.'),
+                "{raw} kept a trailing dot: {url}"
             );
         }
     }

@@ -303,6 +303,7 @@
   /* entries */
   .entry { margin: 0 0 14px; word-break: break-word; overflow-wrap: anywhere; }
   .entry-user {
+    position: relative;
     display: flex;
     gap: 0;
     white-space: pre-wrap;
@@ -311,6 +312,36 @@
   .entry-user .u-bar { color: var(--sage); flex: none; margin-right: 6px; }
   .entry-user.steer .u-bar { color: var(--amber); }
   .entry-user .u-text { color: var(--text); flex: 1; min-width: 0; }
+  .entry-user .u-actions {
+    position: absolute;
+    top: -10px;
+    right: 0;
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }
+  .entry-user:hover .u-actions, .entry-user .u-actions:focus-within { opacity: 1; }
+  @media (hover: none) {
+    .entry-user .u-actions { opacity: 1; }
+  }
+  .u-fork {
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--dim);
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 0.76em;
+    cursor: pointer;
+  }
+  .u-fork:hover, .u-fork:focus-visible { border-color: var(--accent); color: var(--accent); }
+  .sa-notice {
+    margin: 8px 0 0;
+    padding: 5px 9px;
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    border-radius: 5px;
+    color: var(--accent);
+    font-size: 0.82em;
+  }
 
   .entry-assistant { position: relative; }
   .entry-assistant p { margin: 0 0 8px; }
@@ -874,6 +905,7 @@
     #jumpBtn { bottom: 84px; }
     #toast { bottom: 14px; }
     .msg-copy, .copy-btn { opacity: 1; }
+    .entry-user .u-actions { opacity: 1; }
   }
   @media (max-width: 420px) {
     .emblem { font-size: 6.5px; }
@@ -1369,7 +1401,7 @@
   .diff-line { display: block; }
   .diff-add { color: var(--sage); background: color-mix(in srgb, var(--sage) 9%, transparent); }
   .diff-del { color: var(--red); background: color-mix(in srgb, var(--red) 9%, transparent); }
-  .diff-hunk { color: var(--blue); }
+  .diff-hunk { color: var(--accent); }
   .diff-meta { color: var(--dim); }
 
   /* voice input, update banner, jobs, budget & super-yolo badges */
@@ -1408,6 +1440,266 @@
   .job-out { max-height: 44vh; overflow: auto; margin: 0; padding: 9px; border: 1px solid var(--border); border-radius: 5px; background: var(--code-bg, rgba(0,0,0,0.16)); white-space: pre-wrap; word-break: break-word; }
   .mem-body { white-space: pre-wrap; font-family: var(--mono); font-size: 0.82em; color: var(--muted); }
   mark.match { background: color-mix(in srgb, var(--amber) 38%, transparent); color: var(--text); border-radius: 2px; }
+
+  /* ---------- stats dashboard (/stats) ---------- */
+  .modal-box.stats-wide { max-width: 920px; }
+  .stats-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 2px 0 4px;
+  }
+  .stats-tab {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font: inherit;
+    font-size: 0.86em;
+    padding: 6px 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  }
+  .stats-tab:hover { color: var(--text); border-color: var(--accent); }
+  .stats-tab.on {
+    color: var(--bg);
+    background: var(--accent);
+    border-color: var(--accent);
+    font-weight: 700;
+  }
+  .stats-headline {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    color: var(--muted);
+    font-size: 0.86em;
+  }
+  .stats-headline b { color: var(--text); font-weight: 600; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+    gap: 8px;
+  }
+  .kpi-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-height: 62px;
+  }
+  .kpi-label {
+    color: var(--dim);
+    font-size: 0.72em;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+  }
+  .kpi-value {
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 1.16em;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+  .kpi-value.accent { color: var(--accent); }
+  .kpi-value.sage { color: var(--sage); }
+  .kpi-value.amber { color: var(--amber); }
+  .kpi-value.blue { color: var(--blue); }
+  .kpi-sub { color: var(--dim); font-size: 0.76em; }
+  .kpi-ring { align-items: center; justify-content: center; text-align: center; }
+  .kpi-ring .ring-wrap { position: relative; width: 72px; height: 72px; margin: 0 auto; }
+  .kpi-ring .ring-wrap svg { display: block; }
+  .kpi-ring .ring-label {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 0.86em;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .stats-block {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--surface) 60%, transparent);
+    padding: 10px 12px;
+  }
+  .stats-block-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--accent);
+    font-size: 0.76em;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+  }
+  .stats-block-head span { color: var(--dim); letter-spacing: 0; text-transform: none; }
+  .hbar { display: flex; flex-direction: column; gap: 7px; }
+  .hbar-row { display: grid; grid-template-columns: minmax(70px, 140px) 1fr auto; gap: 8px; align-items: center; }
+  .hbar-name {
+    color: var(--muted);
+    font-size: 0.84em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hbar-track {
+    height: 9px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--border) 70%, transparent);
+    overflow: hidden;
+  }
+  .hbar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--blue), var(--accent));
+    min-width: 2px;
+    transition: width 0.25s ease;
+  }
+  .hbar-fill.sage { background: linear-gradient(90deg, var(--sage), var(--blue)); }
+  .hbar-fill.amber { background: linear-gradient(90deg, var(--amber), var(--red)); }
+  .hbar-fill.reasoning { background: linear-gradient(90deg, var(--reasoning), var(--accent)); }
+  .hbar-meta { color: var(--dim); font-family: var(--mono); font-size: 0.78em; white-space: nowrap; }
+  .hbar-meta .err { color: var(--red); }
+  .chart-wrap { width: 100%; overflow: hidden; }
+  .chart-wrap svg { display: block; width: 100%; height: auto; }
+  .chart-legend {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+    color: var(--dim);
+    font-size: 0.78em;
+  }
+  .chart-legend i {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    margin-right: 5px;
+    vertical-align: -1px;
+  }
+  .chart-empty { color: var(--dim); font-size: 0.86em; padding: 14px 2px; text-align: center; }
+  .quota-bar {
+    height: 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--border) 70%, transparent);
+    overflow: hidden;
+  }
+  .quota-bar span { display: block; height: 100%; border-radius: 999px; }
+  .quota-meta { display: flex; justify-content: space-between; gap: 8px; color: var(--dim); font-size: 0.78em; }
+  .cli-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .prov-group-head {
+    color: var(--dim);
+    font-size: 0.72em;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    padding: 8px 2px 2px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .prov-group-head::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+  .prov-badge-quota { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, transparent); }
+  .prov-badge-ready { color: var(--sage); border-color: color-mix(in srgb, var(--sage) 55%, transparent); }
+  .prov-badge-off { color: var(--dim); }
+  .prov-install-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font: inherit;
+    font-size: 0.78em;
+    padding: 3px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .prov-install-btn:hover { color: var(--text); border-color: var(--accent); }
+  .prov-install-btn:disabled { opacity: 0.6; cursor: progress; }
+  .acct-list { display: flex; flex-direction: column; gap: 8px; }
+  .acct-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--surface) 62%, transparent);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .acct-card.active { border-color: color-mix(in srgb, var(--accent) 60%, var(--border)); }
+  .acct-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .acct-title { font-weight: 700; color: var(--text); }
+  .acct-provider { color: var(--dim); font-family: var(--mono); font-size: 0.78em; }
+  .acct-key {
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 0.78em;
+    word-break: break-all;
+  }
+  .acct-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .acct-form {
+    border-top: 1px solid var(--border);
+    margin-top: 2px;
+    padding-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .acct-toggle {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+    background: color-mix(in srgb, var(--surface) 45%, transparent);
+  }
+  .acct-toggle b { font-size: 0.9em; color: var(--text); }
+  .acct-toggle-note { color: var(--dim); font-size: 0.78em; margin-top: 2px; }
+  .acct-switch {
+    position: relative;
+    display: inline-block;
+    width: 34px;
+    height: 19px;
+    flex: none;
+    margin-top: 1px;
+  }
+  .acct-switch input { opacity: 0; width: 0; height: 0; }
+  .acct-switch span {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--border) 80%, transparent);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: background 0.16s ease, border-color 0.16s ease;
+  }
+  .acct-switch span::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 2px;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: transform 0.16s ease, background 0.16s ease;
+  }
+  .acct-switch input:checked + span { background: color-mix(in srgb, var(--sage) 28%, transparent); border-color: var(--sage); }
+  .acct-switch input:checked + span::after { transform: translateX(15px); background: var(--sage); }
 </style>
 <link rel="stylesheet" href="/theme.css">
 </head>
@@ -1527,7 +1819,7 @@
   <aside class="pane-sidebar">
     <button class="sb-close" id="sbClose" type="button">✕ close</button>
     <div>
-      <div class="sb-head">CONTEXT &amp; STATS</div>
+      <div class="sb-head">CONTEXT &amp; STATS<button class="sb-head-btn" id="statsBtn" type="button" title="Open the stats dashboard">📊 Stats</button></div>
       <div class="sb-model" id="sbModel">deepseek-flash · high</div>
       <div class="sb-dim" id="sbVer"></div>
       <div class="sb-dim" id="sbDir"></div>
@@ -1623,7 +1915,7 @@
 </div>
 
 <div class="modal-backdrop hidden" id="modalBackdrop">
-  <div class="modal-box" role="dialog" aria-modal="true">
+  <div class="modal-box" id="modalBox" role="dialog" aria-modal="true">
     <div class="modal-head">
       <div class="modal-title" id="modalTitle">Modal</div>
       <button class="modal-close" id="modalClose" type="button">Esc</button>
@@ -1643,6 +1935,7 @@
   var MODELS = ["deepseek-flash", "deepseek-v4-pro"];
   var EFFORTS = ["none", "low", "high", "max"];
   var SLASH_COMMANDS = [
+    { name: "accounts",  desc: "Multi-key API accounts & auto-failover" },
     { name: "agents",    desc: "Inspect & manage sub-agents (Ctrl+O)" },
     { name: "balance",   desc: "Check remaining provider credit balance" },
     { name: "cf",        desc: "Cloudflare Pages/Workers status & deploy" },
@@ -1660,6 +1953,7 @@
     { name: "gh",        desc: "GitHub status, PRs, issues & releases" },
     { name: "git",       desc: "Git diff, stage, commit & push" },
     { name: "help",      desc: "Show commands & keyboard shortcuts" },
+    { name: "logout",    desc: "Log out of the active provider" },
     { name: "mcp",       desc: "Inspect connected MCP servers" },
     { name: "memory",    desc: "Manage project & global memory notes" },
     { name: "mode",      desc: "Set permission mode (/mode ask|auto-edit|plan|yolo)" },
@@ -1744,6 +2038,7 @@
     sbCache: document.getElementById("sbCache"),
     sbStats: document.getElementById("sbStats"),
     sbBalance: document.getElementById("sbBalance"),
+    statsBtn: document.getElementById("statsBtn"),
     providerBtn: document.getElementById("providerBtn"),
     model: document.getElementById("model"),
     effort: document.getElementById("effort"),
@@ -1755,6 +2050,7 @@
     drawerBackdrop: document.getElementById("drawerBackdrop"),
     sbClose: document.getElementById("sbClose"),
     modalBackdrop: document.getElementById("modalBackdrop"),
+    modalBox: document.getElementById("modalBox"),
     modalTitle: document.getElementById("modalTitle"),
     modalBody: document.getElementById("modalBody"),
     modalFoot: document.getElementById("modalFoot"),
@@ -1820,6 +2116,7 @@
     gitData: null,
     toastTimer: null,
     modalCloseTimer: null,
+    modalGen: 0,
     stickToBottom: true,
     streamText: "",
     streamReasoning: "",
@@ -1853,8 +2150,49 @@
 
   /* ---------------- login ---------------- */
 
+  function stopOAuthTimers() {
+    // The OAuth login flow was removed; keep a single teardown hook for any
+    // auth-related timer that a future flow might install.
+    if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
+  }
+
   function showLogin() {
+    stopOAuthTimers();
     stopPollers();
+    // Drop every trace of the previous session so it can never flash for the
+    // next login.
+    if (state.es) {
+      try { state.es.close(); } catch (e) {}
+      state.es = null;
+    }
+    state.modalGen = (state.modalGen || 0) + 1;
+    if (state.modalCloseTimer) { clearTimeout(state.modalCloseTimer); state.modalCloseTimer = null; }
+    el.modalBackdrop.classList.add("hidden");
+    el.modalBackdrop.classList.remove("closing");
+    el.modalBody.innerHTML = "";
+    el.modalFoot.innerHTML = "";
+    Object.keys(state.subagentLiveTimers || {}).forEach(function (id) {
+      clearTimeout(state.subagentLiveTimers[id]);
+    });
+    state.subagentLiveTimers = {};
+    state.subagentFingerprints = {};
+    state.openTabs = [];
+    state.activeTab = "main";
+    state.statsData = null;
+    state.statsBreakdown = null;
+    state.running = false;
+    state.attachments = [];
+    state.streamText = "";
+    state.streamReasoning = "";
+    if (el.transcript) { el.transcript.innerHTML = ""; }
+    if (el.subagentView) {
+      el.subagentView.innerHTML = "";
+      el.subagentView.classList.add("hidden");
+    }
+    if (el.input) { el.input.value = ""; }
+    hideApproval();
+    hideAsk();
+    renderViewTabs();
     el.app.classList.add("hidden");
     el.login.classList.remove("hidden");
     setTimeout(function () { el.password.focus(); }, 0);
@@ -2009,6 +2347,7 @@
   function applyStatus(st) {
     if (!st) { return; }
     state.status = st;
+    updateVoiceButtonVisibility();
     var ver = st.version || "dev";
     var effort = st.effort || "";
     var model = st.model || "deepseek-flash";
@@ -2069,6 +2408,7 @@
 
   state.openTabs = [];
   state.activeTab = "main";
+  state.userTurn = 0;
   state.subagentPoll = null;
   state.subagentFingerprints = {};
   state.subagentLiveTimers = {};
@@ -2095,6 +2435,10 @@
     if (status === "done") { return "✓"; }
     if (status === "failed" || status === "cancelled" || status === "limit_reached") { return "✗"; }
     return "·";
+  }
+
+  function isActiveSubagentStatus(status) {
+    return status === "running" || status === "queued" || status === "waiting_approval";
   }
 
   function subagentTabLabel(a) {
@@ -2146,6 +2490,7 @@
 
     renderSidebarAgentsAndTodos(state.status);
     renderViewTabs();
+    updateComposerState();
 
     if (state.activeTab === ev.agent_id) {
       var id = ev.agent_id;
@@ -2210,6 +2555,7 @@
     el.transcript.classList.toggle("hidden", !isMain);
     el.subagentView.classList.toggle("hidden", isMain);
     renderViewTabs();
+    updateComposerState();
     if (state.status) { renderSidebarAgentsAndTodos(state.status); }
     if (!isMain) {
       delete state.subagentFingerprints[id];
@@ -2258,7 +2604,7 @@
       var st = data.status || findSubagent(id) || {};
       var msgs = data.messages || [];
       var status = st.status || "";
-      var isActive = status === "running" || status === "queued" || status === "waiting_approval";
+      var isActive = isActiveSubagentStatus(status);
       var metrics = [];
       if (st.step) { metrics.push("step " + st.step); }
       if (st.usage && st.usage.total_tokens) { metrics.push(compactTokens(st.usage.total_tokens) + " tok"); }
@@ -2611,6 +2957,14 @@
     var mode = (state.status && state.status.permission) || "ask";
     el.composerBox.classList.toggle("streaming", !!state.running);
     el.composerBox.classList.toggle("yolo", mode === "yolo");
+    var placeholder = "Ask tern anything… (Enter steers while running · Ctrl/Cmd+Enter queues)";
+    if (state.activeTab !== "main") {
+      var agent = findSubagent(state.activeTab);
+      if (agent && isActiveSubagentStatus(agent.status)) {
+        placeholder = "Steer this sub-agent… (Esc returns to Main)";
+      }
+    }
+    if (el.input.placeholder !== placeholder) { el.input.placeholder = placeholder; }
   }
 
   function setRunning(running) {
@@ -2762,6 +3116,7 @@
       el.transcript.appendChild(el.welcome);
       state.turn = null;
       state.toolCards = {};
+      state.userTurn = 0;
       var messages = (h.messages || []).filter(function (m) { return m.role !== "system"; });
       if (messages.length === 0) {
         el.welcome.classList.remove("hidden");
@@ -2936,15 +3291,70 @@
     return state.turn;
   }
 
-  function addUser(text, steer) {
+  function addUser(text, steer, turnIndex) {
     hideWelcome();
+    var idx = 0;
+    if (!steer) {
+      if (turnIndex && turnIndex > 0) {
+        state.userTurn = Math.max(state.userTurn || 0, turnIndex);
+        idx = turnIndex;
+      } else {
+        state.userTurn = (state.userTurn || 0) + 1;
+        idx = state.userTurn;
+      }
+    }
     var div = document.createElement("div");
     div.className = "entry entry-user" + (steer ? " steer" : "");
     div.innerHTML = '<span class="u-prompt">❯ </span><span class="u-bar">┃</span><span class="u-text"></span>';
     div.querySelector(".u-text").textContent = text;
+    if (idx > 0) {
+      div.setAttribute("data-turn", String(idx));
+      var actions = document.createElement("span");
+      actions.className = "u-actions";
+      var forkBtn = document.createElement("button");
+      forkBtn.type = "button";
+      forkBtn.className = "u-fork";
+      forkBtn.textContent = "✎ Edit & fork";
+      forkBtn.title = "Load this message into the composer and rewind to turn #" + idx;
+      forkBtn.addEventListener("click", function (ev) {
+        if (ev) { ev.stopPropagation(); }
+        editAndFork(idx, text);
+      });
+      actions.appendChild(forkBtn);
+      div.appendChild(actions);
+    }
     el.transcript.appendChild(div);
     scrollBottom(true);
     return div;
+  }
+
+  function editAndFork(turnIndex, text) {
+    if (state.activeTab !== "main") { switchTab("main"); }
+    el.input.value = text || "";
+    autosize();
+    el.input.focus();
+    api("/api/checkpoints").then(function (r) {
+      var list = r.checkpoints || [];
+      var target = null;
+      list.forEach(function (cp) {
+        var turn = cp.turn_id || cp.TurnID;
+        if (typeof turn === "number" && turn > 0 && turn <= turnIndex && (target === null || turn > target)) {
+          target = turn;
+        }
+      });
+      if (target === null) {
+        addInfo("Editing turn #" + turnIndex + " in the composer · no file checkpoint recorded, workspace left unchanged.");
+        return;
+      }
+      var ok = window.confirm("Rewind the workspace to turn #" + target + " before re-running this message?");
+      if (!ok) { return; }
+      api("/api/rewind", { method: "POST", body: { turn_id: target } }).then(function (res) {
+        var restored = (res.restored || []).length;
+        var deleted = (res.deleted || []).length;
+        addInfo("Rewound to turn #" + target + " (" + restored + " restored, " + deleted + " deleted). Edit the message and re-run.");
+        refreshGit(false);
+      }).catch(function (err) { addError(err.message); });
+    }).catch(function (err) { addError(err.message); });
   }
 
   function addReasoning(turn, text, open) {
@@ -3203,7 +3613,7 @@
   }
 
   function escapeHTML(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
   // safeExternalURL only returns URLs using an explicit http(s) scheme, so
@@ -3311,7 +3721,7 @@
     el.apprDetail.textContent = detail;
     el.apprReason.textContent = req.reason || "";
     if (req.diff) {
-      el.apprDiff.textContent = req.diff;
+      el.apprDiff.innerHTML = renderColoredDiff(req.diff);
       el.apprDiff.classList.remove("hidden");
     } else {
       el.apprDiff.classList.add("hidden");
@@ -3339,6 +3749,7 @@
   el.denyBtn.addEventListener("click", function () { answerApproval("deny"); });
 
   function showAsk(req) {
+    var sameAsk = !!(state.pendingAsk && state.pendingAsk.id === req.id);
     state.pendingAsk = req;
     el.askQuestion.textContent = req.question || "";
     el.askOptions.innerHTML = "";
@@ -3350,9 +3761,11 @@
       btn.addEventListener("click", function () { answerAsk(opt); });
       el.askOptions.appendChild(btn);
     });
-    el.askInput.value = "";
+    // Periodic status polls re-emit the same ask_user event. Keep whatever the
+    // user has already typed instead of wiping it on every poll.
+    if (!sameAsk) { el.askInput.value = ""; }
     el.askCard.classList.remove("hidden");
-    el.askInput.focus();
+    if (!sameAsk) { el.askInput.focus(); }
   }
   function hideAsk() {
     state.pendingAsk = null;
@@ -3397,7 +3810,7 @@
     var items = (ev.clipboardData && ev.clipboardData.items) || [];
     for (var i = 0; i < items.length; i++) {
       if (items[i].type && items[i].type.indexOf("image/") === 0) {
-        var file = items[i].getAsFile();
+        let file = items[i].getAsFile();
         if (!file) { continue; }
         ev.preventDefault();
         var reader = new FileReader();
@@ -3481,24 +3894,31 @@
 
   /* ---------------- modals (Provider -> Model wizard & Changelog) ---------------- */
 
-  function openModal(title, bodyHTML, footHTML) {
+  function openModal(title, bodyHTML, footHTML, wide) {
+    state.modalGen = (state.modalGen || 0) + 1;
     if (state.modalCloseTimer) {
       clearTimeout(state.modalCloseTimer);
       state.modalCloseTimer = null;
     }
     el.modalBackdrop.classList.remove("closing");
+    if (el.modalBox) {
+      if (wide) { el.modalBox.classList.add("stats-wide"); }
+      else { el.modalBox.classList.remove("stats-wide"); }
+    }
     el.modalTitle.textContent = title;
     el.modalBody.innerHTML = bodyHTML;
     el.modalFoot.innerHTML = footHTML || "";
     el.modalBackdrop.classList.remove("hidden");
   }
   function closeModal() {
+    state.modalGen = (state.modalGen || 0) + 1;
     if (el.modalBackdrop.classList.contains("hidden")) { return; }
     el.modalBackdrop.classList.add("closing");
     state.modalCloseTimer = setTimeout(function () {
       state.modalCloseTimer = null;
       el.modalBackdrop.classList.add("hidden");
       el.modalBackdrop.classList.remove("closing");
+      if (el.modalBox) { el.modalBox.classList.remove("stats-wide"); }
       el.modalBody.innerHTML = "";
       el.modalFoot.innerHTML = "";
       el.input.focus();
@@ -3508,6 +3928,9 @@
   el.modalBackdrop.addEventListener("click", function (ev) {
     if (ev.target === el.modalBackdrop) { closeModal(); }
   });
+  if (el.statsBtn) {
+    el.statsBtn.addEventListener("click", function () { closeDrawer(); openStatsModal(); });
+  }
   if (el.providerBtn) {
     el.providerBtn.addEventListener("click", function () { closeDrawer(); openProviderModal(); });
   }
@@ -3523,29 +3946,119 @@
       '<span class="' + cls(3) + '">' + s3 + '</span></div>';
   }
 
+  var PROVIDER_GROUPS = [
+    { kind: "api", label: "API PROVIDERS" },
+    { kind: "local", label: "LOCAL LLMS & CUSTOM" }
+  ];
+
+  function currentProviderName() {
+    return String((state.status && state.status.provider) || "deepseek").toLowerCase();
+  }
+
+  function providerModalFoot(text) {
+    return '<button class="chip-btn" id="provAccountsBtn" type="button">👤 Accounts &amp; Failover</button><span>' + text + '</span>';
+  }
+
+  function bindProviderModalFoot() {
+    var btn = document.getElementById("provAccountsBtn");
+    if (btn) { btn.addEventListener("click", function () { openAccountsModal(); }); }
+  }
+
+  function logoutProvider(provider, accountId, onDone) {
+    provider = String(provider || currentProviderName()).toLowerCase();
+    var body = { provider: provider };
+    if (accountId) { body.account_id = accountId; }
+    api("/api/provider/logout", { method: "POST", body: body })
+      .then(function (r) {
+        if (r && r.status) { applyStatus(r.status); }
+        refreshBalance(false);
+        addInfo((r && r.message) || ("Logged out of " + provider + "."));
+        if (onDone) { onDone(r); } else { openProviderModal(); }
+      })
+      .catch(function (err) { addError("Logout failed: " + err.message); });
+  }
+
+  function providerRow(p) {
+    var row = document.createElement("div");
+    row.className = "modal-row" + (p.active ? " active" : "");
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
+    var badges = "";
+    if (p.recommended) { badges += '<span class="badge badge-rec">★ recommended</span>'; }
+    if (p.local) {
+      badges += '<span class="badge">local · private</span>';
+    } else if (p.has_key) {
+      badges += '<span class="badge badge-saved">key saved</span>';
+    }
+    if (p.free_tier) { badges += '<span class="badge badge-free">free tier</span>'; }
+    var meta = escapeHTML(p.custom ? "any OpenAI-compatible endpoint" : (p.default_model || ""));
+    var logoutBtn = (!p.local && p.has_key)
+      ? '<button class="prov-install-btn prov-logout-btn" type="button" title="Log out of this provider">Log out</button>'
+      : "";
+    var actions = '<span class="cli-actions">' + logoutBtn + '<span class="modal-row-meta">' + meta + '</span></span>';
+    row.innerHTML =
+      '<span class="modal-row-main"><span class="modal-row-name">' + escapeHTML(p.display_name) + '</span>' +
+      badges + '</span>' + actions;
+    row.addEventListener("click", function (ev) {
+      if (ev.target && ev.target.classList && ev.target.classList.contains("prov-install-btn")) { return; }
+      openProviderConnectModal(p);
+    });
+    row.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " " && ev.key !== "Spacebar") { return; }
+      if (ev.target && ev.target.tagName === "BUTTON") { return; }
+      ev.preventDefault();
+      openProviderConnectModal(p);
+    });
+    var logout = row.querySelector(".prov-logout-btn");
+    if (logout) {
+      logout.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        logoutProvider(p.name, "", function () { openProviderModal(); });
+      });
+    }
+    return row;
+  }
+
   function openProviderModal() {
-    openModal("Choose AI Provider", stepperHTML(1, "") + '<div class="sb-dim">Loading providers…</div>', "Select a provider to configure it, then choose a model.");
+    openModal("Choose AI Provider", stepperHTML(1, "") + '<div class="sb-dim">Loading providers…</div>', providerModalFoot("Step 1 of 3 · Pick a provider"));
+    bindProviderModalFoot();
+    var gen = state.modalGen;
     api("/api/providers").then(function (data) {
+      if (gen !== state.modalGen) { return; }
       var list = data.providers || [];
       var body = stepperHTML(1, "") + '<div class="modal-list" id="provList"></div>';
-      openModal("Choose AI Provider", body, "Step 1 of 3 · Pick a provider");
+      openModal("Choose AI Provider", body, providerModalFoot("Step 1 of 3 · Pick a provider"));
+      bindProviderModalFoot();
       var box = document.getElementById("provList");
-      list.forEach(function (p) {
-        var btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "modal-row" + (p.active ? " active" : "");
-        var badges = "";
-        if (p.recommended) { badges += '<span class="badge badge-rec">★ recommended</span>'; }
-        if (p.free_tier) { badges += '<span class="badge badge-free">free tier</span>'; }
-        if (p.local) { badges += '<span class="badge">local · private</span>'; }
-        else if (p.has_key) { badges += '<span class="badge badge-saved">key saved</span>'; }
-        btn.innerHTML =
-          '<span class="modal-row-main"><span class="modal-row-name">' + escapeHTML(p.display_name) + '</span>' + badges + '</span>' +
-          '<span class="modal-row-meta">' + escapeHTML(p.default_model) + '</span>';
-        btn.addEventListener("click", function () { openProviderConnectModal(p); });
-        box.appendChild(btn);
+      PROVIDER_GROUPS.forEach(function (group) {
+        var rows = list.filter(function (p) {
+          var kind = p.kind || (p.local ? "local" : "api");
+          return kind === group.kind;
+        });
+        if (!rows.length && group.kind !== "local") { return; }
+        var head = document.createElement("div");
+        head.className = "prov-group-head";
+        head.textContent = group.label;
+        box.appendChild(head);
+        rows.forEach(function (p) { box.appendChild(providerRow(p)); });
+        if (group.kind === "local") {
+          box.appendChild(providerRow({
+            name: "custom",
+            display_name: "Custom OpenAI-compatible",
+            base_url: "",
+            default_model: "",
+            env_var: "",
+            local: false,
+            custom: true,
+            kind: "api",
+            has_key: false,
+            requires_key: true,
+            active: false
+          }));
+        }
       });
     }).catch(function (err) {
+      if (gen !== state.modalGen) { return; }
       openModal("Choose AI Provider", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
     });
   }
@@ -3601,52 +4114,309 @@
   }
 
   function openProviderConnectModal(p) {
+    var isCustom = !!p.custom;
     var html = stepperHTML(2, p.display_name);
     if (p.local) {
       html += '<div class="sb-dim">Local server — no API key needed. Prompts stay on your machine.</div>' +
         '<div class="modal-field"><label>Base URL</label><input class="modal-input" id="provBaseURL" type="text" value="' + escapeHTML(p.base_url) + '"></div>';
+      if (!isCustom && p.data_notice) { html += '<div class="modal-err">' + escapeHTML(p.data_notice) + '</div>'; }
     } else {
-      var ph = p.has_key ? "Key already saved — leave empty to keep, or paste a new key" : ("Paste your " + p.display_name + " API key");
-      html += '<div class="sb-dim">Endpoint: ' + escapeHTML(p.base_url) + (p.env_var ? ' (' + escapeHTML(p.env_var) + ')' : '') + '</div>';
+      var ph = p.has_key ? "Key already saved — leave empty to keep, or paste a new key" : ("Paste your " + (p.display_name || "provider") + " API key");
+      if (isCustom) {
+        html += '<div class="sb-dim">Any OpenAI-compatible endpoint. Provide its base URL, key and model id.</div>' +
+          '<div class="modal-field"><label>Base URL</label><input class="modal-input" id="provBaseURL" type="text" placeholder="https://api.example.com/v1" value="' + escapeHTML(p.base_url || "") + '"></div>' +
+          '<div class="modal-field"><label>Model ID</label><input class="modal-input" id="provModelID" type="text" placeholder="e.g. llama-3.3-70b" value=""></div>';
+      } else {
+        html += '<div class="sb-dim">Endpoint: ' + escapeHTML(p.base_url) + (p.env_var ? ' (' + escapeHTML(p.env_var) + ')' : '') + '</div>';
+      }
       if (p.data_notice) { html += '<div class="modal-err">' + escapeHTML(p.data_notice) + '</div>'; }
       html += '<div class="modal-field"><label>' + escapeHTML(p.display_name) + ' API Key</label><input class="modal-input" id="provAPIKey" type="text" autocomplete="off" spellcheck="false" placeholder="' + escapeHTML(ph) + '"></div>';
     }
     html += '<div class="modal-err" id="provErr"></div>';
-    var foot = '<button class="chip-btn" id="provBack" type="button">← Back</button>' +
-      '<button class="cli-btn ok" id="provNext" type="button">Connect &amp; pick model →</button>';
+    var foot = '<button class="chip-btn" id="provBack" type="button">← Back</button>';
+    foot += '<button class="chip-btn" id="provAccountsBtn" type="button">👤 Accounts &amp; Failover</button>';
+    if (!p.local && p.has_key) {
+      foot += '<button class="chip-btn" id="provLogout" type="button">Log out</button>';
+    }
+    foot += '<button class="cli-btn ok" id="provNext" type="button">Connect &amp; pick model →</button>';
     openModal("Connect to " + p.display_name, html, foot);
     var keyEl = document.getElementById("provAPIKey");
     var urlEl = document.getElementById("provBaseURL");
+    var modelEl = document.getElementById("provModelID");
     var errEl = document.getElementById("provErr");
     if (keyEl) { keyEl.focus(); } else if (urlEl) { urlEl.focus(); }
 
     function submitConnect() {
       var payload = {
         provider: p.name,
-        base_url: urlEl ? urlEl.value.trim() : p.base_url,
+        base_url: urlEl ? urlEl.value.trim() : (p.base_url || ""),
         api_key: keyEl ? keyEl.value.trim() : "",
-        model: p.default_model
+        model: modelEl ? modelEl.value.trim() : (p.default_model || "")
       };
+      if (!p.local) {
+        if (!payload.base_url) { errEl.textContent = "Base URL is required."; return; }
+        if (!payload.api_key && !p.has_key) { errEl.textContent = "API key is required."; return; }
+      }
+      if (isCustom && !payload.model) { errEl.textContent = "Model ID is required."; return; }
       errEl.textContent = "";
+      var next = document.getElementById("provNext");
+      if (next) { next.disabled = true; next.textContent = "Connecting…"; }
       api("/api/provider", { method: "POST", body: payload })
-        .then(function (st) {
-          applyStatus(st);
+        .then(function (status) {
+          applyStatus(status);
           refreshBalance(false);
+          addInfo("Connected " + (p.display_name || p.name) + ".");
+          if (isCustom) { return; }
           openModelModal(false, true);
         })
-        .catch(function (err) { errEl.textContent = err.message; });
+        .catch(function (err) {
+          errEl.textContent = err.message;
+          if (next) { next.disabled = false; next.textContent = "Connect & pick model →"; }
+        });
     }
     document.getElementById("provBack").addEventListener("click", openProviderModal);
+    bindProviderModalFoot();
+    var logoutBtn = document.getElementById("provLogout");
+    if (logoutBtn) {
+      logoutBtn.addEventListener("click", function () {
+        logoutProvider(p.name, "", function () { openProviderModal(); });
+      });
+    }
     document.getElementById("provNext").addEventListener("click", submitConnect);
     if (keyEl) { keyEl.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); submitConnect(); } }); }
     if (urlEl) { urlEl.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); submitConnect(); } }); }
+  }
+
+  function accountStatusBadge(a, cooling, until) {
+    if (cooling) {
+      return '<span class="badge prov-badge-quota">Exhausted · resets ' + escapeHTML(new Date(until).toLocaleTimeString()) + '</span>';
+    }
+    return (a.has_key || a.masked_key)
+      ? '<span class="badge prov-badge-ready">Ready</span>'
+      : '<span class="badge prov-badge-off">No key</span>';
+  }
+
+  function accountCardHTML(a) {
+    var until = a.cooldown_until ? Date.parse(a.cooldown_until) : NaN;
+    var cooling = !isNaN(until) && until > Date.now();
+    var badges = '<span class="acct-provider">' + escapeHTML(a.provider) + '</span>';
+    if (a.active) { badges += '<span class="badge badge-rec">Active</span>'; }
+    badges += accountStatusBadge(a, cooling, until);
+    var detail = "";
+    if (a.masked_key) {
+      detail += '<div class="acct-key">' + escapeHTML(a.masked_key) + '</div>';
+    }
+    if (a.cooldown_reason) { detail += '<div class="sb-dim">' + escapeHTML(a.cooldown_reason) + '</div>'; }
+    var actions = "";
+    if (!a.active) {
+      actions += '<button class="chip-btn" type="button" data-account-use="' + escapeHTML(a.id) + '" data-account-provider="' + escapeHTML(a.provider) + '">Use</button>';
+    }
+    actions += '<button class="chip-btn" type="button" data-account-logout="' + escapeHTML(a.id) + '" data-account-provider="' + escapeHTML(a.provider) + '">Log out</button>';
+    if (cooling) {
+      actions += '<button class="chip-btn" type="button" data-account-reset="' + escapeHTML(a.id) + '" data-account-provider="' + escapeHTML(a.provider) + '">Reset cooldown</button>';
+    }
+    actions += '<button class="chip-btn" type="button" data-account-remove="' + escapeHTML(a.id) + '" data-account-provider="' + escapeHTML(a.provider) + '">Remove</button>';
+    return '<div class="acct-card' + (a.active ? " active" : "") + '">' +
+      '<div class="acct-head"><span class="acct-title">' + escapeHTML(a.label || a.id) + '</span>' + badges + '</div>' +
+      detail +
+      '<div class="acct-actions">' + actions + '</div></div>';
+  }
+
+  function accountFailoverHTML(provider, enabled) {
+    return '<div class="acct-toggle"><label class="acct-switch"><input type="checkbox" data-account-failover="' + escapeHTML(provider) + '"' + (enabled ? " checked" : "") + '><span></span></label>' +
+      '<div><b>Auto-failover when usage runs out</b><div class="acct-toggle-note">Automatically switches to the next account on 429 / quota limit.</div></div></div>';
+  }
+
+  function openAccountsModal(provider) {
+    if (provider !== undefined && provider !== null) {
+      state.accountsProvider = String(provider || "").toLowerCase();
+    }
+    if (!state.accountsProvider) { state.accountsProvider = currentProviderName(); }
+    loadAccountsModal();
+  }
+
+  function loadAccountsModal() {
+    openModal("Accounts & Failover", '<div class="sb-dim">Loading accounts…</div>', "", true);
+    var gen = state.modalGen;
+    Promise.all([api("/api/accounts"), api("/api/providers")]).then(function (results) {
+      if (gen !== state.modalGen) { return; }
+      renderAccountsModal(results[0] || {}, results[1] || {});
+    }).catch(function (err) {
+      if (gen !== state.modalGen) { return; }
+      openModal("Accounts & Failover", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "", true);
+    });
+  }
+
+  function renderAccountsModal(accountData, providerData) {
+    var accounts = accountData.accounts || [];
+    var autoFailover = accountData.auto_failover || {};
+    var providers = providerData.providers || [];
+    var meta = {};
+    providers.forEach(function (p) {
+      meta[String(p.name || "").toLowerCase()] = {
+        display_name: p.display_name || p.name,
+        kind: p.kind || (p.local ? "local" : "api"),
+        local: !!p.local
+      };
+    });
+    accounts.forEach(function (a) {
+      var key = String(a.provider || "").toLowerCase();
+      if (!meta[key]) {
+        meta[key] = { display_name: key, kind: "api", local: false };
+      }
+    });
+    var selected = state.accountsProvider || currentProviderName();
+    if (!selected) { selected = "all"; }
+    var formProvider = selected !== "all" ? selected : currentProviderName();
+    var names = Object.keys(meta).filter(Boolean);
+    if (formProvider && names.indexOf(formProvider) === -1) { names.push(formProvider); }
+    names.sort();
+    var shown = accounts.filter(function (a) {
+      return selected === "all" || String(a.provider).toLowerCase() === selected;
+    });
+    var filterOptions = '<option value="all"' + (selected === "all" ? " selected" : "") + '>All providers</option>' +
+      names.map(function (name) {
+        var label = (meta[name] && meta[name].display_name) || name;
+        return '<option value="' + escapeHTML(name) + '"' + (selected === name ? " selected" : "") + '>' + escapeHTML(label) + '</option>';
+      }).join("");
+    var formOptions = names.map(function (name) {
+      var label = (meta[name] && meta[name].display_name) || name;
+      return '<option value="' + escapeHTML(name) + '"' + (formProvider === name ? " selected" : "") + '>' + escapeHTML(label) + '</option>';
+    }).join("");
+    var failoverProviders = [];
+    shown.forEach(function (a) {
+      if (failoverProviders.indexOf(a.provider) === -1) { failoverProviders.push(a.provider); }
+    });
+    if (!failoverProviders.length && selected !== "all") { failoverProviders.push(selected); }
+    var failoverHTML = failoverProviders.map(function (provider) {
+      return accountFailoverHTML(provider, autoFailover[provider] !== false);
+    }).join("");
+    var body = '<div class="filter-bar"><select class="sb-select" id="acctFilter">' + filterOptions + '</select>' +
+      '<span class="sb-dim">' + shown.length + ' account(s)</span></div>' +
+      '<div class="acct-list">' + (shown.length
+        ? shown.map(accountCardHTML).join("")
+        : '<div class="chart-empty">No accounts saved for this provider yet.</div>') + '</div>' +
+      failoverHTML +
+      '<div class="acct-form"><div class="stats-block-head">Add API account</div>' +
+      '<div class="filter-bar"><select class="sb-select" id="acctProvider">' + formOptions + '</select>' +
+      '<input class="modal-input" id="acctLabel" type="text" autocomplete="off" placeholder="Label (e.g. Work key, Backup key)"></div>' +
+      '<div class="modal-field" id="acctKeyWrap"><label>API key</label>' +
+      '<input class="modal-input" id="acctKey" type="text" autocomplete="off" spellcheck="false" placeholder="Paste the key for this account"></div>' +
+      '<div><button class="cli-btn ok" id="acctAddBtn" type="button">+ Add account</button></div></div>';
+    var foot = '<span>Keys stay local · only masked values are shown here</span>' +
+      '<button class="chip-btn" id="acctRefreshBtn" type="button">↻ Refresh</button>';
+    openModal("Accounts & Failover", body, foot, true);
+
+    function refresh() { loadAccountsModal(); }
+    function providerOf(el) { return String(el.getAttribute("data-account-provider") || "").toLowerCase(); }
+
+    var filterEl = document.getElementById("acctFilter");
+    if (filterEl) {
+      filterEl.addEventListener("change", function () {
+        state.accountsProvider = filterEl.value;
+        refresh();
+      });
+    }
+    var refreshBtn = document.getElementById("acctRefreshBtn");
+    if (refreshBtn) { refreshBtn.addEventListener("click", refresh); }
+
+    Array.prototype.forEach.call(document.querySelectorAll("[data-account-failover]"), function (input) {
+      input.addEventListener("change", function () {
+        var provider = input.getAttribute("data-account-failover");
+        var enabled = !!input.checked;
+        api("/api/accounts/failover", { method: "POST", body: { provider: provider, enabled: enabled } })
+          .then(function () {
+            autoFailover[provider] = enabled;
+            addInfo("Auto-failover " + (enabled ? "enabled" : "disabled") + " for " + provider + ".");
+          })
+          .catch(function (err) {
+            input.checked = !enabled;
+            addError("Failover update failed: " + err.message);
+          });
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-account-use]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var provider = providerOf(btn);
+        var id = btn.getAttribute("data-account-use");
+        api("/api/accounts/select", { method: "POST", body: { provider: provider, account_id: id } })
+          .then(function (r) {
+            if (r && r.status) { applyStatus(r.status); }
+            addInfo("Switched " + provider + " to " + id + ".");
+            refresh();
+          })
+          .catch(function (err) { addError("Account switch failed: " + err.message); });
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-account-logout]"), function (btn) {
+      btn.addEventListener("click", function () {
+        logoutProvider(providerOf(btn), btn.getAttribute("data-account-logout"), function () { refresh(); });
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-account-reset]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var provider = providerOf(btn);
+        var id = btn.getAttribute("data-account-reset");
+        api("/api/accounts/failover", { method: "POST", body: { provider: provider, clear_cooldown_account_id: id } })
+          .then(function () {
+            addInfo("Reset cooldown for " + id + ".");
+            refresh();
+          })
+          .catch(function (err) { addError("Could not reset cooldown: " + err.message); });
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-account-remove]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var provider = providerOf(btn);
+        var id = btn.getAttribute("data-account-remove");
+        if (!window.confirm("Remove account " + id + " for " + provider + "?")) { return; }
+        api("/api/accounts/delete", { method: "POST", body: { provider: provider, account_id: id } })
+          .then(function () {
+            addInfo("Removed account " + id + ".");
+            refresh();
+          })
+          .catch(function (err) { addError("Remove failed: " + err.message); });
+      });
+    });
+
+    var providerEl = document.getElementById("acctProvider");
+    var addBtn = document.getElementById("acctAddBtn");
+    if (addBtn) {
+      addBtn.addEventListener("click", function () {
+        var provider = providerEl ? providerEl.value : formProvider;
+        var labelEl = document.getElementById("acctLabel");
+        var keyEl = document.getElementById("acctKey");
+        var label = labelEl ? labelEl.value.trim() : "";
+        var info = meta[provider] || {};
+        var needsKey = info.kind === "api" && !info.local;
+        var key = keyEl ? keyEl.value.trim() : "";
+        if (!label) { addError("Account label is required."); return; }
+        if (needsKey && !key) { addError("API key is required for this provider."); return; }
+        addBtn.disabled = true;
+        addBtn.textContent = "Adding…";
+        api("/api/accounts", { method: "POST", body: { provider: provider, label: label, api_key: key } })
+          .then(function (r) {
+            var created = (r && r.account) || {};
+            addInfo("Added " + (created.label || label) + " for " + provider + ".");
+            state.accountsProvider = provider;
+            refresh();
+          })
+          .catch(function (err) {
+            addError("Add account failed: " + err.message);
+            addBtn.disabled = false;
+            addBtn.textContent = "+ Add account";
+          });
+      });
+    }
   }
 
   function openModelModal(freeOnly, fromSetup) {
     var prov = (state.status && state.status.provider) || "deepseek";
     var header = (fromSetup ? stepperHTML(3, prov) : "") + '<div class="sb-dim">Fetching models from ' + escapeHTML(prov) + '…</div>';
     openModal("Choose Model · " + prov, header, "");
+    var gen = state.modalGen;
     api("/api/models").then(function (data) {
+      if (gen !== state.modalGen) { return; }
       var all = data.models || [];
       var provName = data.provider || prov;
       var curModel = (state.status && state.status.model) || "";
@@ -3735,13 +4505,16 @@
       renderList();
       searchEl.focus();
     }).catch(function (err) {
+      if (gen !== state.modalGen) { return; }
       openModal("Choose Model", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
     });
   }
 
   function openSessionsModal() {
     openModal("Sessions", '<div class="sb-dim">Loading sessions…</div>', "");
+    var gen = state.modalGen;
     api("/api/sessions").then(function (r) {
+      if (gen !== state.modalGen) { return; }
       var list = r.sessions || [];
       var body = '<div class="filter-bar"><input class="modal-input" id="sessSearch" type="text" placeholder="Search sessions by name, model, or preview…"></div>' +
         '<div class="modal-list" id="sessList"></div>' +
@@ -3793,7 +4566,7 @@
             return '<button type="button" class="modal-row" data-hit-id="' + escapeHTML(hit.session_id) + '">' +
               '<span class="modal-row-main"><span class="modal-row-name">' + escapeHTML(hit.name || hit.session_id) + '</span>' +
               '<span class="badge">' + escapeHTML(hit.role || "match") + '</span>' +
-              '<span class="badge">' + (hit.match_count || 0) + ' match(es)</span></span>' +
+              '<span class="badge">' + escapeHTML(hit.match_count || 0) + ' match(es)</span></span>' +
               '<span class="modal-row-meta">' + highlightSnippet(hit.snippet || "", q) + '</span></button>';
           }).join("") + '</div>';
         hitsBox.innerHTML = html;
@@ -3858,6 +4631,7 @@
             del.title = "Delete session";
             del.addEventListener("click", function (ev) {
               ev.stopPropagation();
+              if (!window.confirm("Delete session \"" + (s.name || s.id) + "\"? This cannot be undone.")) { return; }
               api("/api/sessions/delete", { method: "POST", body: { id: s.id } }).then(function () {
                 openSessionsModal();
               }).catch(function (err) { addError(err.message); });
@@ -4056,50 +4830,352 @@
     });
   }
 
+  /* ---------------- gorgeous stats dashboard (/stats) ---------------- */
+
+  function statsMoney(v) {
+    v = Number(v) || 0;
+    if (v >= 100) { return "$" + v.toFixed(2); }
+    if (v >= 1) { return "$" + v.toFixed(3); }
+    return "$" + v.toFixed(4);
+  }
+
+  function statsRing(percent, colorVar, size) {
+    size = size || 64;
+    var pct = Math.max(0, Math.min(100, Number(percent) || 0));
+    var r = size / 2 - 5;
+    var c = 2 * Math.PI * r;
+    var dash = (pct / 100) * c;
+    var cx = size / 2;
+    return '<div class="ring-wrap" style="width:' + size + 'px;height:' + size + 'px;">' +
+      '<svg width="' + size + '" height="' + size + '" viewBox="0 0 ' + size + ' ' + size + '">' +
+      '<circle cx="' + cx + '" cy="' + cx + '" r="' + r + '" fill="none" stroke="var(--border)" stroke-width="6"/>' +
+      '<circle cx="' + cx + '" cy="' + cx + '" r="' + r + '" fill="none" stroke="var(' + colorVar + ')" stroke-width="6" stroke-linecap="round" stroke-dasharray="' + dash.toFixed(2) + ' ' + (c - dash).toFixed(2) + '" transform="rotate(-90 ' + cx + ' ' + cx + ')"/>' +
+      '</svg><div class="ring-label">' + Math.round(pct) + '%</div></div>';
+  }
+
+  function statsHBar(label, value, max, meta, cls) {
+    var pct = max > 0 ? Math.max(1.5, (value / max) * 100) : 0;
+    return '<div class="hbar-row">' +
+      '<span class="hbar-name" title="' + escapeHTML(label) + '">' + escapeHTML(label) + '</span>' +
+      '<span class="hbar-track"><span class="hbar-fill ' + (cls || "") + '" style="width:' + pct.toFixed(1) + '%"></span></span>' +
+      '<span class="hbar-meta">' + escapeHTML(meta) + '</span></div>';
+  }
+
+  function statsKpi(label, value, cls, sub) {
+    return '<div class="kpi-card"><span class="kpi-label">' + escapeHTML(label) + '</span>' +
+      '<span class="kpi-value ' + (cls || "") + '">' + escapeHTML(String(value)) + '</span>' +
+      (sub ? '<span class="kpi-sub">' + escapeHTML(sub) + '</span>' : "") + '</div>';
+  }
+
+  function statsRingKpi(label, percent, colorVar, sub) {
+    return '<div class="kpi-card kpi-ring"><span class="kpi-label">' + escapeHTML(label) + '</span>' +
+      statsRing(percent, colorVar, 66) +
+      (sub ? '<span class="kpi-sub">' + escapeHTML(sub) + '</span>' : "") + '</div>';
+  }
+
+  function statsBlock(title, note, inner) {
+    return '<div class="stats-block"><div class="stats-block-head">' + escapeHTML(title) +
+      (note ? '<span>' + escapeHTML(note) + '</span>' : "") + '</div>' + inner + '</div>';
+  }
+
+  function statsDateLabel(date) {
+    var parts = String(date || "").split("-");
+    if (parts.length !== 3) { return String(date || ""); }
+    return parts[1] + "/" + parts[2];
+  }
+
+  function statsDailyChart(daily) {
+    var rows = daily || [];
+    if (!rows.length) { return '<div class="chart-empty">No activity recorded yet.</div>'; }
+    var vals = rows.map(function (d) {
+      var prompt = Math.max(0, Number(d.prompt_tokens || 0) - Number(d.cached_tokens || 0));
+      var cached = Number(d.cached_tokens || 0);
+      var completion = Number(d.completion_tokens || 0);
+      return {
+        date: String(d.date || ""),
+        prompt: prompt,
+        cached: cached,
+        completion: completion,
+        turns: Number(d.turns || 0),
+        total: prompt + cached + completion
+      };
+    });
+    if (!vals.some(function (v) { return v.total > 0; })) {
+      return '<div class="chart-empty">No activity in the last 14 days</div>';
+    }
+    var max = 1;
+    vals.forEach(function (v) { if (v.total > max) { max = v.total; } });
+    var W = 700;
+    var H = 220;
+    var padL = 46;
+    var padR = 8;
+    var padT = 10;
+    var padB = 26;
+    var innerW = W - padL - padR;
+    var innerH = H - padT - padB;
+    var slot = innerW / vals.length;
+    var barW = Math.max(5, Math.min(32, slot * 0.62));
+    var out = [];
+    for (var g = 0; g <= 2; g += 1) {
+      var gy = padT + innerH - (innerH * g) / 2;
+      var gv = (max * g) / 2;
+      out.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--border)" stroke-width="1" opacity="0.6"/>');
+      out.push('<text x="' + (padL - 6) + '" y="' + (gy + 3).toFixed(1) + '" text-anchor="end" font-size="9" fill="var(--dim)">' + compactTokens(Math.round(gv)) + '</text>');
+    }
+    vals.forEach(function (v, i) {
+      var x = padL + slot * i + (slot - barW) / 2;
+      var y = padT + innerH;
+      var tip = v.date + " · prompt " + compactTokens(v.prompt) + " · cached " + compactTokens(v.cached) +
+        " · completion " + compactTokens(v.completion) + " · " + v.turns + " turns";
+      function seg(val, varName) {
+        if (val <= 0) { return; }
+        var h = (val / max) * innerH;
+        y -= h;
+        out.push('<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="1.5" fill="var(' + varName + ')"><title>' + escapeHTML(tip) + '</title></rect>');
+      }
+      seg(v.prompt, "--blue");
+      seg(v.cached, "--reasoning");
+      seg(v.completion, "--sage");
+      if (i % 2 === 0 || vals.length <= 8) {
+        out.push('<text x="' + (x + barW / 2).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" font-size="9" fill="var(--dim)">' + escapeHTML(statsDateLabel(v.date)) + '</text>');
+      }
+    });
+    return '<div class="chart-wrap"><svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="14-day token activity">' + out.join("") + '</svg></div>' +
+      '<div class="chart-legend">' +
+      '<span><i style="background:var(--blue)"></i>prompt</span>' +
+      '<span><i style="background:var(--reasoning)"></i>cached</span>' +
+      '<span><i style="background:var(--sage)"></i>completion</span></div>';
+  }
+
+  function statsProviderKind(name) {
+    var id = String(name || "").toLowerCase();
+    if (id === "ollama" || id === "lmstudio" || id === "local" || id === "llamacpp") {
+      return { label: "Local", cls: "sage" };
+    }
+    return { label: "API", cls: "" };
+  }
+
+  function statsScopeSession(data) {
+    var s = data.session || {};
+    var b = state.statsBreakdown || s;
+    var cache = Number(s.cache_hit_rate || 0) * 100;
+    var speed = Number(s.tokens_per_sec || 0);
+    var tools = b.tools || s.tools || [];
+    var subs = b.subagents || s.subagents || [];
+    var maxCalls = 0;
+    tools.forEach(function (t) { if ((t.calls || 0) > maxCalls) { maxCalls = t.calls || 0; } });
+    var maxCost = 0;
+    var maxTokens = 0;
+    subs.forEach(function (a) {
+      if ((a.cost_usd || 0) > maxCost) { maxCost = a.cost_usd || 0; }
+      if ((a.tokens || 0) > maxTokens) { maxTokens = a.tokens || 0; }
+    });
+    var toolRows = tools.length ? tools.slice(0, 12).map(function (t) {
+      var errs = t.errors || 0;
+      var meta = (t.calls || 0) + " calls" + (errs ? " · " + errs + " err" : "");
+      return statsHBar(t.name || "tool", t.calls || 0, maxCalls, meta, errs ? "amber" : "");
+    }).join("") : '<div class="chart-empty">No tool calls recorded yet.</div>';
+    var subRows = subs.length ? subs.slice(0, 10).map(function (a) {
+      var label = (a.agent_type || "agent") + " · " + (a.description || a.agent_id || "");
+      var meta = compactTokens(a.tokens || 0) + " tok · " + statsMoney(a.cost_usd || 0);
+      var value = maxCost > 0 ? Number(a.cost_usd || 0) : Number(a.tokens || 0);
+      var maxVal = maxCost > 0 ? maxCost : Math.max(1, maxTokens);
+      return statsHBar(label, value, maxVal, meta, "reasoning");
+    }).join("") : '<div class="chart-empty">No sub-agent usage in this session.</div>';
+    return '<div class="stats-headline"><span>Session <b>' + escapeHTML(b.name || s.name || s.session_id || "current") + '</b></span>' +
+      '<span>' + escapeHTML(s.model || (state.status && state.status.model) || "") + ' · ' + escapeHTML(s.provider || (state.status && state.status.provider) || "") + '</span></div>' +
+      '<div class="kpi-grid">' +
+      statsKpi("Tokens", compactTokens(b.total_tokens || s.total_tokens || 0), "accent", "session + sub-agents") +
+      statsKpi("Est. Cost", statsMoney(b.total_cost_usd || s.total_cost_usd || 0), "sage", "this session") +
+      statsRingKpi("Cache Hit", cache, "--blue", "prompt tokens served from cache") +
+      statsKpi("Throughput", (speed > 0 ? formatSpeed(speed) : "—"), "blue", "completion speed") +
+      statsKpi("Turns", b.turns || s.turns || 0, "", "user messages") +
+      statsKpi("Sub-agents", subs.length, "amber", "dispatched this session") +
+      '</div>' +
+      statsBlock("Per-tool activity", (tools.length ? tools.length + " tools" : ""), '<div class="hbar">' + toolRows + '</div>') +
+      statsBlock("Sub-agents", (subs.length ? subs.length + " agents" : ""), '<div class="hbar">' + subRows + '</div>');
+  }
+
+  function statsScopeEnvironment(data) {
+    var env = data.environment || {};
+    var usage = env.total_usage || {};
+    var providers = (env.providers || []).slice();
+    var maxProvider = 0;
+    providers.forEach(function (p) { if ((p.tokens || 0) > maxProvider) { maxProvider = p.tokens || 0; } });
+    var providerRows = providers.length ? providers.map(function (p) {
+      var kind = statsProviderKind(p.provider);
+      return statsHBar((p.provider || "unknown") + " · " + kind.label, p.tokens || 0, maxProvider,
+        compactTokens(p.tokens || 0) + " · " + statsMoney(p.cost_usd || 0), kind.cls);
+    }).join("") : '<div class="chart-empty">No provider usage recorded yet.</div>';
+    var models = (env.models || []).slice().sort(function (a, b) {
+      return ((b.usage && b.usage.total_tokens) || 0) - ((a.usage && a.usage.total_tokens) || 0);
+    }).slice(0, 8);
+    var maxModel = 0;
+    models.forEach(function (m) {
+      var tokens = (m.usage && m.usage.total_tokens) || 0;
+      if (tokens > maxModel) { maxModel = tokens; }
+    });
+    var modelRows = models.length ? models.map(function (m) {
+      var tokens = (m.usage && m.usage.total_tokens) || 0;
+      return statsHBar(m.model || "unknown", tokens, maxModel,
+        compactTokens(tokens) + " · " + statsMoney(m.cost_usd || 0), "sage");
+    }).join("") : '<div class="chart-empty">No model usage recorded yet.</div>';
+    var tools = (env.top_tools || []).slice(0, 10);
+    var maxCalls = 0;
+    tools.forEach(function (t) { if ((t.calls || 0) > maxCalls) { maxCalls = t.calls || 0; } });
+    var toolRows = tools.length ? tools.map(function (t) {
+      var errs = t.errors || 0;
+      return statsHBar(t.name || "tool", t.calls || 0, maxCalls,
+        (t.calls || 0) + " calls" + (errs ? " · " + errs + " err" : ""), errs ? "amber" : "");
+    }).join("") : '<div class="chart-empty">No tool usage recorded yet.</div>';
+    var cache = Number(env.cache_hit_rate || 0) * 100;
+    return '<div class="stats-headline"><span>Entire environment <b>' + (env.session_count || 0) + '</b> sessions</span>' +
+      '<span>' + (env.turn_count || 0) + ' turns · ' + (env.message_count || 0) + ' messages</span></div>' +
+      '<div class="kpi-grid">' +
+      statsKpi("Sessions", env.session_count || 0, "accent", "stored transcripts") +
+      statsKpi("Total Tokens", compactTokens((usage && usage.total_tokens) || 0), "blue", "prompt + completion") +
+      statsKpi("Total Spend", statsMoney(env.total_cost_usd || 0), "sage", "estimated USD") +
+      statsKpi("Cache Savings", statsMoney(env.estimated_cache_savings_usd || 0), "amber", "vs cache-miss pricing") +
+      statsRingKpi("Cache Hit", cache, "--blue", "all sessions") +
+      statsKpi("Avg Speed", (Number(env.avg_tokens_per_sec || 0) > 0 ? formatSpeed(Number(env.avg_tokens_per_sec || 0)) : "—"), "blue", "completion tok/s") +
+      statsKpi("Sub-agents", env.total_subagents || 0, "reasoning", "child transcripts") +
+      '</div>' +
+      statsBlock("14-Day Activity & Tokens", "stacked daily totals", statsDailyChart(env.daily)) +
+      statsBlock("Provider Breakdown", (providers.length ? providers.length + " providers" : ""), '<div class="hbar">' + providerRows + '</div>') +
+      statsBlock("Model Breakdown", (models.length ? "top " + models.length : ""), '<div class="hbar">' + modelRows + '</div>') +
+      statsBlock("Top Tools", (tools.length ? "across environment" : ""), '<div class="hbar">' + toolRows + '</div>');
+  }
+
+  function statsAccountRows(data) {
+    var accounts = data.accounts || [];
+    var autoFailover = data.auto_failover || {};
+    if (!accounts.length) {
+      return '<div class="chart-empty">No API accounts configured yet. Add multiple keys per provider to enable automatic failover.</div>';
+    }
+    return '<div class="acct-list">' + accounts.map(function (a) {
+      var until = a.cooldown_until ? Date.parse(a.cooldown_until) : NaN;
+      var cooling = !isNaN(until) && until > Date.now();
+      var badges = '<span class="acct-provider">' + escapeHTML(a.provider) + '</span>';
+      if (a.active) { badges += '<span class="badge badge-rec">Active</span>'; }
+      if (cooling) {
+        badges += '<span class="badge prov-badge-quota">Cooldown</span>';
+      } else {
+        badges += (a.has_key || a.masked_key)
+          ? '<span class="badge prov-badge-ready">Ready</span>'
+          : '<span class="badge prov-badge-off">No key</span>';
+      }
+      var enabled = autoFailover[a.provider] !== false;
+      return '<div class="acct-card' + (a.active ? " active" : "") + '">' +
+        '<div class="acct-head"><span class="acct-title">' + escapeHTML(a.label || a.id) + '</span>' + badges + '</div>' +
+        (a.masked_key ? '<div class="acct-key">' + escapeHTML(a.masked_key) + '</div>' : "") +
+        (a.cooldown_reason ? '<div class="sb-dim">' + escapeHTML(a.cooldown_reason) + '</div>' : "") +
+        '<div class="acct-toggle"><label class="acct-switch"><input type="checkbox" data-stats-failover="' + escapeHTML(a.provider) + '"' + (enabled ? " checked" : "") + '><span></span></label>' +
+        '<div><b>Auto-failover</b><div class="acct-toggle-note">Switch to the next key on 429 / quota limit.</div></div></div></div>';
+    }).join("") + '</div>';
+  }
+
+  function statsScopeProviders(data) {
+    var env = data.environment || {};
+    var providers = (env.providers || []).slice();
+    var maxProvider = 0;
+    providers.forEach(function (p) { if ((p.tokens || 0) > maxProvider) { maxProvider = p.tokens || 0; } });
+    var providerRows = providers.length ? providers.map(function (p) {
+      var kind = statsProviderKind(p.provider);
+      return statsHBar((p.provider || "unknown") + " · " + kind.label, p.tokens || 0, maxProvider,
+        compactTokens(p.tokens || 0) + " · " + statsMoney(p.cost_usd || 0), kind.cls);
+    }).join("") : '<div class="chart-empty">No provider usage recorded yet.</div>';
+    var accounts = data.accounts || [];
+    var autoProviders = Object.keys(data.auto_failover || {});
+    return '<div class="stats-headline"><span>Providers &amp; Accounts</span><span>' + providers.length + ' providers · ' +
+      accounts.length + ' saved key(s) · ' + autoProviders.length + ' failover group(s)' +
+      ' <button class="chip-btn" id="statsAccountsBtn" type="button">👤 Manage Accounts</button></span></div>' +
+      statsBlock("Per-provider usage", (providers.length ? "entire environment" : ""), '<div class="hbar">' + providerRows + '</div>') +
+      statsBlock("Configured API accounts", (accounts.length ? "masked keys only" : ""), statsAccountRows(data)) +
+      '<div class="sb-dim">Keys are stored locally and only masked values ever leave the server. Automatic failover switches to the next key on 429 / quota limits.</div>';
+  }
+
+  function renderStatsModal() {
+    var data = state.statsData || {};
+    var scope = state.statsScope || "session";
+    var tabs = [
+      { id: "session", label: "This Session" },
+      { id: "environment", label: "Entire Environment" },
+      { id: "providers", label: "Providers & Accounts" }
+    ];
+    var html = '<div class="stats-tabs">' + tabs.map(function (t) {
+      return '<button class="stats-tab' + (t.id === scope ? " on" : "") + '" type="button" data-stats-scope="' + t.id + '">' + escapeHTML(t.label) + '</button>';
+    }).join("") + '</div>';
+    if (scope === "environment") { html += statsScopeEnvironment(data); }
+    else if (scope === "providers") { html += statsScopeProviders(data); }
+    else { html += statsScopeSession(data); }
+    var foot = '<span>' + (scope === "providers" ? "Masked keys · cooldowns · auto-failover" : "Live figures · updated " + escapeHTML(state.statsUpdated || "just now")) + '</span>' +
+      '<button class="chip-btn" id="statsRefreshBtn" type="button">↻ Refresh</button>';
+    openModal("📊 Stats", html, foot, true);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-stats-scope]"), function (btn) {
+      btn.addEventListener("click", function () {
+        state.statsScope = btn.getAttribute("data-stats-scope");
+        renderStatsModal();
+      });
+    });
+    var refresh = document.getElementById("statsRefreshBtn");
+    if (refresh) {
+      refresh.addEventListener("click", function () {
+        state.statsData = null;
+        state.statsBreakdown = null;
+        openStatsModal();
+      });
+    }
+    var accountsBtn = document.getElementById("statsAccountsBtn");
+    if (accountsBtn) {
+      accountsBtn.addEventListener("click", function () { openAccountsModal(); });
+    }
+    Array.prototype.forEach.call(document.querySelectorAll("[data-stats-failover]"), function (input) {
+      input.addEventListener("change", function () {
+        var provider = input.getAttribute("data-stats-failover");
+        var enabled = !!input.checked;
+        api("/api/accounts/failover", { method: "POST", body: { provider: provider, enabled: enabled } })
+          .then(function () {
+            if (!state.statsData.auto_failover) { state.statsData.auto_failover = {}; }
+            state.statsData.auto_failover[provider] = enabled;
+            addInfo("Auto-failover " + (enabled ? "enabled" : "disabled") + " for " + provider + ".");
+            renderStatsModal();
+          })
+          .catch(function (err) {
+            input.checked = !enabled;
+            addError("Failover update failed: " + err.message);
+          });
+      });
+    });
+  }
+
   function openStatsModal() {
-    openModal("Session Breakdown", '<div class="sb-dim">Loading usage breakdown…</div>', "");
-    api("/api/breakdown").then(function (b) {
-      var u = (state.status && state.status.usage) || {};
-      var summary = '<div class="sa-thought" style="margin-bottom:8px;">' +
-        '<div class="sa-thought-head">' + escapeHTML(b.name || b.session_id || "session") + '</div>' +
-        'Turns: ' + (b.turns || 0) + ' · Tokens: ' + compactTokens(b.total_tokens || 0) +
-        ' · Cost: $' + (b.total_cost_usd || 0).toFixed(4) +
-        '<br>Prompt: ' + (u.prompt_tokens || 0) + ' · Completion: ' + (u.completion_tokens || 0) +
-        ' · Cache: ' + Math.round((state.status.cache_hit_rate || 0) * 100) + '%' +
-        ' · uptime ' + compactDuration(state.status.uptime_sec || 0) +
-        '</div>';
-      var tools = b.tools || [];
-      var toolsHTML = tools.length
-        ? '<div class="modal-list">' + tools.map(function (t) {
-            var errs = t.errors || 0;
-            return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
-              escapeHTML(t.name || "tool") + '</span></span><span class="modal-row-meta">' +
-              (t.calls || 0) + ' call(s)' + (errs ? (' · <span style="color:var(--red)">' + errs + ' error(s)</span>') : '') +
-              '</span></div>';
-          }).join("") + '</div>'
-        : '<div class="sb-dim">No tool calls recorded yet.</div>';
-      var subs = b.subagents || [];
-      var subsHTML = subs.length
-        ? '<div class="modal-list">' + subs.map(function (a) {
-            return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
-              escapeHTML((a.agent_type || "agent") + " · " + (a.description || a.agent_id)) + '</span>' +
-              '<span class="badge">' + escapeHTML(a.status || "") + '</span></span>' +
-              '<span class="modal-row-meta">' + compactTokens(a.tokens || 0) + ' tok · $' +
-              (a.cost_usd || 0).toFixed(4) + '</span></div>';
-          }).join("") + '</div>'
-        : '<div class="sb-dim">No sub-agent usage in this session.</div>';
-      openModal("Session Breakdown", summary +
-        '<div class="sb-head">TOOLS</div>' + toolsHTML +
-        '<div class="sb-head" style="margin-top:12px;">SUB-AGENTS</div>' + subsHTML,
-        "Live figures from the current transcript");
+    if (state.statsData) { renderStatsModal(); return; }
+    openModal("📊 Stats", '<div class="sb-dim">Crunching sessions, tokens &amp; quotas…</div>', "", true);
+    var gen = state.modalGen;
+    api("/api/stats/full").then(function (d) {
+      if (gen !== state.modalGen) { return; }
+      state.statsData = d;
+      state.statsUpdated = new Date().toLocaleTimeString();
+      return api("/api/breakdown").then(function (b) {
+        if (gen === state.modalGen) { state.statsBreakdown = b; }
+      }, function () {
+        if (gen === state.modalGen) { state.statsBreakdown = null; }
+      });
+    }).then(function () {
+      if (gen !== state.modalGen) { return; }
+      if (!state.statsScope) { state.statsScope = "session"; }
+      renderStatsModal();
     }).catch(function (err) {
-      openModal("Session Breakdown", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
+      if (gen !== state.modalGen) { return; }
+      openModal("📊 Stats", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "", true);
     });
   }
 
   function openMemoryModal() {
     openModal("Project Memory", '<div class="sb-dim">Loading memories…</div>', "");
+    var gen = state.modalGen;
     api("/api/memory").then(function (r) {
+      if (gen !== state.modalGen) { return; }
       var list = r.memories || [];
       var rows = list.length ? '<div class="modal-list">' + list.map(function (m) {
         return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
@@ -4132,6 +5208,7 @@
         btn.addEventListener("click", function () {
           var name = btn.getAttribute("data-mem-del");
           var scope = btn.getAttribute("data-mem-scope");
+          if (!window.confirm("Delete memory \"" + name + "\"?")) { return; }
           api("/api/memory/delete", { method: "POST", body: { name: name, scope: scope } })
             .then(function (res) {
               addInfo(res.deleted ? ("Deleted memory: " + name) : ("Memory not found: " + name));
@@ -4141,6 +5218,7 @@
         });
       });
     }).catch(function (err) {
+      if (gen !== state.modalGen) { return; }
       openModal("Project Memory", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
     });
   }
@@ -4208,6 +5286,12 @@
     switch (cmd) {
       case "help":
         openHelpModal();
+        return true;
+      case "accounts":
+        openAccountsModal(arg.trim());
+        return true;
+      case "logout":
+        logoutProvider(arg.trim() || currentProviderName(), "", function () {});
         return true;
       case "agents":
         if (arg) { openSubagentTab(arg.trim(), arg.trim()); }
@@ -4279,6 +5363,7 @@
         }
         return true;
       case "model":
+      case "models":
         if (!arg) { openModelModal(false, false); }
         else if (arg.toLowerCase() === "free") { openModelModal(true, false); }
         else { setModel(arg, state.status.effort); }
@@ -4595,13 +5680,17 @@
     }
   }
 
-  function formatDiffHTML(raw) {
+  function renderColoredDiff(raw) {
     if (!raw || !raw.trim()) {
       return '<span class="sb-dim">No diff output.</span>';
     }
     return raw.split("\n").map(function (line) {
       var cls = "diff-line";
-      if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ")) {
+      if (line.startsWith("diff --git") || line.startsWith("index ") ||
+          line.startsWith("new file ") || line.startsWith("deleted file ") ||
+          line.startsWith("old mode ") || line.startsWith("new mode ") ||
+          line.startsWith("similarity index ") || line.startsWith("rename ") ||
+          line.startsWith("+++") || line.startsWith("---")) {
         cls += " diff-meta";
       } else if (line.startsWith("@@")) {
         cls += " diff-hunk";
@@ -4619,7 +5708,7 @@
     openModal(title, '<div class="sb-dim">Loading diff…</div>', "");
     var qs = "?path=" + encodeURIComponent(path || "") + "&staged=" + (staged ? "1" : "0");
     api("/api/git/diff" + qs).then(function (r) {
-      var body = '<pre class="diff-view">' + formatDiffHTML(r.diff || "") + '</pre>';
+      var body = '<pre class="diff-view">' + renderColoredDiff(r.diff || "") + '</pre>';
       var foot = "";
       if (path) {
         foot = '<button class="cli-btn ' + (staged ? "" : "ok") + '" id="diffStageBtn" type="button">' +
@@ -4817,64 +5906,245 @@
 
   var SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
   var voiceRec = null;
+  var voiceRecorder = null;
   var voiceListening = false;
+  var voiceStarting = false;
+  var voiceBusy = false;
+  var voiceTranscribing = false;
 
-  function setVoiceListening(on) {
-    voiceListening = !!on;
-    if (!el.voiceBtn) { return; }
-    el.voiceBtn.classList.toggle("listening", voiceListening);
-    el.voiceBtn.setAttribute("aria-pressed", voiceListening ? "true" : "false");
-    el.voiceBtn.title = voiceListening ? "Stop voice input" : "Voice input";
+  function serverVoiceAvailable() {
+    return !!(state.status && state.status.voice_stt_available &&
+      navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
   }
 
-  function toggleVoice() {
-    if (!SpeechRecognitionCtor) { return; }
-    if (voiceListening) {
-      if (voiceRec) { try { voiceRec.stop(); } catch (e) {} }
-      setVoiceListening(false);
-      return;
+  function browserVoiceAvailable() {
+    return !!SpeechRecognitionCtor;
+  }
+
+  function voiceAvailable() {
+    return serverVoiceAvailable() || browserVoiceAvailable();
+  }
+
+  function updateVoiceButtonVisibility() {
+    if (!el.voiceBtn) { return; }
+    if (voiceAvailable()) {
+      el.voiceBtn.classList.remove("hidden");
+    } else {
+      el.voiceBtn.classList.add("hidden");
     }
+  }
+
+  function setVoiceListening(on, label) {
+    voiceListening = !!on;
+    if (!el.voiceBtn) { return; }
+    var working = voiceStarting || voiceTranscribing || voiceBusy;
+    el.voiceBtn.classList.toggle("listening", voiceListening || voiceTranscribing);
+    el.voiceBtn.classList.toggle("busy", working);
+    el.voiceBtn.disabled = !!working;
+    el.voiceBtn.setAttribute("aria-pressed", voiceListening ? "true" : "false");
+    el.voiceBtn.setAttribute("aria-busy", working ? "true" : "false");
+    if (voiceStarting) {
+      el.voiceBtn.title = "Starting microphone…";
+    } else if (voiceTranscribing) {
+      el.voiceBtn.title = "Transcribing…";
+    } else if (voiceListening) {
+      el.voiceBtn.title = label || (voiceRecorder ? "Click to stop & transcribe" : "Stop voice input");
+    } else {
+      el.voiceBtn.title = "Voice input";
+    }
+  }
+
+  function stopMediaStream(stream) {
+    if (!stream || !stream.getTracks) { return; }
+    stream.getTracks().forEach(function (track) { try { track.stop(); } catch (e) {} });
+  }
+
+  function insertTranscript(text) {
+    text = String(text || "").trim();
+    if (!text) { return; }
+    var current = el.input.value || "";
+    el.input.value = current + (current && !/\s$/.test(current) ? " " : "") + text;
+    autosize();
+    el.input.focus();
+  }
+
+  function transcribeBlob(blob) {
+    voiceTranscribing = true;
+    voiceBusy = true;
+    setVoiceListening(false);
+    var lang = String(navigator.language || "en-US").split("-")[0] || "en";
+    fetch("/api/transcribe?lang=" + encodeURIComponent(lang), {
+      method: "POST",
+      headers: { "Content-Type": blob.type || "audio/webm" },
+      body: blob,
+      credentials: "same-origin"
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) { throw new Error(data.error || ("HTTP " + res.status)); }
+        return data;
+      });
+    }).then(function (data) {
+      insertTranscript(data.text);
+      addInfo("Transcribed with " + (data.provider || "Whisper") + ".");
+    }).catch(function (err) {
+      addError("Voice transcription failed: " + err.message);
+    }).then(function () {
+      voiceTranscribing = false;
+      voiceBusy = false;
+      setVoiceListening(false);
+    });
+  }
+
+  function startServerVoice() {
+    if (voiceStarting || voiceBusy) { return; }
+    voiceStarting = true;
+    voiceBusy = true;
+    setVoiceListening(false);
+    var stream = null;
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (incoming) {
+      stream = incoming;
+      var options = {};
+      var candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+      if (window.MediaRecorder && window.MediaRecorder.isTypeSupported) {
+        for (var i = 0; i < candidates.length; i += 1) {
+          if (window.MediaRecorder.isTypeSupported(candidates[i])) { options.mimeType = candidates[i]; break; }
+        }
+      }
+      var recorder;
+      try {
+        recorder = new MediaRecorder(stream, options);
+      } catch (err) {
+        recorder = new MediaRecorder(stream);
+      }
+      voiceRecorder = recorder;
+      var chunks = [];
+      recorder.ondataavailable = function (event) {
+        if (event.data && event.data.size > 0) { chunks.push(event.data); }
+      };
+      recorder.onstop = function () {
+        var type = recorder.mimeType || options.mimeType || "audio/webm";
+        var blob = new Blob(chunks, { type: type });
+        chunks = [];
+        if (voiceRecorder === recorder) { voiceRecorder = null; }
+        stopMediaStream(stream);
+        stream = null;
+        voiceStarting = false;
+        voiceBusy = false;
+        if (!blob.size) {
+          addError("No audio was captured. Try again and speak after the mic turns on.");
+          setVoiceListening(false);
+          return;
+        }
+        transcribeBlob(blob);
+      };
+      recorder.onerror = function () {
+        chunks = [];
+        if (voiceRecorder === recorder) { voiceRecorder = null; }
+        stopMediaStream(stream);
+        stream = null;
+        voiceStarting = false;
+        voiceBusy = false;
+        setVoiceListening(false);
+        addError("Voice recording failed. Check the microphone and try again.");
+      };
+      try {
+        recorder.start();
+      } catch (err) {
+        if (voiceRecorder === recorder) { voiceRecorder = null; }
+        stopMediaStream(stream);
+        stream = null;
+        voiceStarting = false;
+        voiceBusy = false;
+        setVoiceListening(false);
+        addError("Could not start voice recording.");
+        return;
+      }
+      voiceStarting = false;
+      voiceBusy = false;
+      setVoiceListening(true, "Click to stop & transcribe");
+    }).catch(function (err) {
+      stopMediaStream(stream);
+      stream = null;
+      voiceStarting = false;
+      voiceBusy = false;
+      setVoiceListening(false);
+      if (err && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+        addError("Microphone permission denied. Allow microphone access in your browser settings.");
+      } else if (err && err.name === "NotFoundError") {
+        addError("No microphone detected.");
+      } else {
+        addError("Could not start the microphone" + (err && err.message ? ": " + err.message : "."));
+      }
+    });
+  }
+
+  function startBrowserVoice() {
+    if (!SpeechRecognitionCtor) { return; }
     if (!voiceRec) {
       voiceRec = new SpeechRecognitionCtor();
       voiceRec.lang = navigator.language || "en-US";
-      voiceRec.interimResults = false;
+      voiceRec.interimResults = true;
       voiceRec.continuous = false;
       voiceRec.onresult = function (event) {
-        var heard = "";
+        var finalText = "";
+        var interim = "";
         for (var i = event.resultIndex; i < event.results.length; i += 1) {
-          heard += event.results[i][0].transcript || "";
+          var transcript = event.results[i][0].transcript || "";
+          if (event.results[i].isFinal) { finalText += transcript; } else { interim += transcript; }
         }
-        heard = heard.trim();
-        if (!heard) { return; }
-        var current = el.input.value || "";
-        el.input.value = current + (current && !/\s$/.test(current) ? " " : "") + heard;
-        autosize();
-        el.input.focus();
+        if (interim.trim() && el.voiceBtn) { el.voiceBtn.title = "Listening: " + interim.trim(); }
+        insertTranscript(finalText);
       };
       voiceRec.onend = function () { setVoiceListening(false); };
       voiceRec.onerror = function (event) {
+        voiceRec = null;
         setVoiceListening(false);
-        if (event && event.error && event.error !== "aborted" && event.error !== "no-speech") {
-          addError("Voice input: " + event.error);
+        var code = event && event.error ? event.error : "";
+        if (code === "network") {
+          addInfo("Browser speech recognition needs Chrome/Safari with cloud speech services (Brave, Arc, Electron & non-HTTPS LAN block it). Tip: use macOS Dictation (press Fn twice), or set GROQ_API_KEY, OPENAI_API_KEY, or TERN_STT_URL for built-in Whisper voice input.");
+        } else if (code === "not-allowed" || code === "service-not-allowed") {
+          addError("Microphone permission denied. Allow microphone access in your browser settings.");
+        } else if (code === "audio-capture") {
+          addError("No microphone detected.");
+        } else if (code && code !== "aborted" && code !== "no-speech") {
+          addError("Voice input: " + code);
         }
       };
     }
     try {
       voiceRec.start();
-      setVoiceListening(true);
+      setVoiceListening(true, "Stop voice input");
     } catch (err) {
+      voiceRec = null;
       setVoiceListening(false);
       addError("Voice input could not start.");
     }
   }
 
-  if (el.voiceBtn) {
-    if (SpeechRecognitionCtor) {
-      el.voiceBtn.classList.remove("hidden");
-      el.voiceBtn.addEventListener("click", toggleVoice);
-    } else {
-      el.voiceBtn.classList.add("hidden");
+  function toggleVoice() {
+    if (voiceTranscribing || voiceStarting) { return; }
+    if (voiceListening) {
+      if (voiceRecorder && voiceRecorder.state !== "inactive") {
+        voiceRecorder.stop();
+      } else if (voiceRec) {
+        try { voiceRec.stop(); } catch (e) {}
+      }
+      setVoiceListening(false);
+      return;
     }
+    if (voiceBusy) { return; }
+    if (serverVoiceAvailable()) {
+      startServerVoice();
+    } else if (browserVoiceAvailable()) {
+      startBrowserVoice();
+    } else {
+      addInfo("Voice input is unavailable. Set GROQ_API_KEY, OPENAI_API_KEY, or TERN_STT_URL to enable built-in Whisper transcription.");
+    }
+  }
+
+  if (el.voiceBtn) {
+    el.voiceBtn.addEventListener("click", toggleVoice);
+    updateVoiceButtonVisibility();
   }
 
   function renderQueue(items) {
@@ -4922,6 +6192,34 @@
     el.input.focus();
   }
 
+  function flashSubagentNotice(text) {
+    if (!el.subagentView) { return; }
+    var notice = document.createElement("div");
+    notice.className = "sa-notice";
+    notice.textContent = text;
+    el.subagentView.appendChild(notice);
+    el.subagentView.scrollTop = el.subagentView.scrollHeight;
+    setTimeout(function () {
+      if (notice.parentNode) { notice.parentNode.removeChild(notice); }
+    }, 2600);
+  }
+
+  function steerSubagent(agent, text) {
+    var id = agent.id || state.activeTab;
+    api("/api/subagents/steer", { method: "POST", body: { id: id, text: text } })
+      .then(function (res) {
+        if (res && res.steered) {
+          el.liveStatus.textContent = "⚡ Steering sub-agent…";
+          flashSubagentNotice("↳ Steered " + (agent.agent_type || id) + " · " + text);
+        } else {
+          el.liveStatus.textContent = "Sub-agent is not accepting steering";
+          flashSubagentNotice("⚠ This sub-agent is not accepting steering right now.");
+        }
+        loadSubagentTranscript(id, true);
+      })
+      .catch(function (err) { addError(err.message); });
+  }
+
   function send(forceQueue) {
     var shouldQueue = forceQueue === true;
     var text = el.input.value.trim();
@@ -4943,6 +6241,15 @@
       expandCustomCommand(slash[1], slash[2] || "", state.running && shouldQueue);
       el.input.focus();
       return;
+    }
+
+    if (state.activeTab !== "main" && !imgs.length && !text.startsWith("/")) {
+      var viewed = findSubagent(state.activeTab);
+      if (viewed && isActiveSubagentStatus(viewed.status)) {
+        steerSubagent(viewed, text);
+        el.input.focus();
+        return;
+      }
     }
 
     if (state.activeTab !== "main") {
@@ -5087,6 +6394,7 @@
       }
       if (ev.key === "Escape") {
         ev.preventDefault();
+        ev.stopPropagation();
         state.slashDismissed = el.input.value;
         clearSlashMenu(true);
         return;

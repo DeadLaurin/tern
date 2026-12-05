@@ -28,6 +28,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+pub mod accounts;
 pub mod config;
 pub mod cost;
 pub mod credentials;
@@ -38,6 +39,11 @@ pub mod paths;
 pub mod providers;
 pub mod trust;
 
+pub use accounts::{
+    ACCOUNTS_FILE, AccountStore, ProviderAccount, accounts_path, clear_account_cooldown,
+    load_account_store, mark_account_cooldown, mask_api_key, remove_account, save_account_store,
+    set_active_account, set_auto_failover, slugify_account_id, upsert_account,
+};
 pub use config::{
     Config, DEFAULT_AUTO_COMPACT_THRESHOLD, DEFAULT_BASE_URL, DEFAULT_BUDGET_WARN_RATIO,
     DEFAULT_DEBUG_CACHE, DEFAULT_MAX_AGENT_DEPTH, DEFAULT_MAX_AGENTS, DEFAULT_MAX_COST_USD,
@@ -53,9 +59,9 @@ pub use config::{
 };
 pub use cost::is_peak_utc;
 pub use credentials::{
-    CREDENTIALS_FILE, credentials_path, load_api_key, load_api_key_for_provider,
-    load_api_key_for_provider_with, load_api_key_with, sanitize_api_key, save_api_key,
-    save_api_key_for_provider, save_global_provider_selection,
+    CREDENTIALS_FILE, credentials_path, delete_api_key_for_provider, load_api_key,
+    load_api_key_for_provider, load_api_key_for_provider_with, load_api_key_with, sanitize_api_key,
+    save_api_key, save_api_key_for_provider, save_global_provider_selection,
 };
 pub use env::{Environment, MapEnvironment, ProcessEnvironment};
 pub use format::format_effective;
@@ -64,8 +70,9 @@ pub use paths::{
     sessions_dir, sessions_dir_with,
 };
 pub use providers::{
-    ProviderPreset, base_url_matches_preset, builtin_providers, infer_provider_from_base_url,
-    is_canonical_preset_base_url, is_loopback_host, lookup_provider,
+    ProviderKind, ProviderPreset, base_url_matches_preset, builtin_providers,
+    infer_provider_from_base_url, is_canonical_preset_base_url, is_loopback_host, lookup_provider,
+    providers_by_kind,
 };
 pub use trust::{
     TRUSTED_WORKSPACES_FILE, TrustedWorkspace, has_project_extensions, is_workspace_trusted,

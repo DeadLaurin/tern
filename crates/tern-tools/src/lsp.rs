@@ -27,6 +27,8 @@ use tokio::io::{
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
+use tern_safepath::resolve_workspace_path;
+
 use crate::error::ToolError;
 use crate::registry::{TOOL_LSP, Tool, ToolContext, ToolResult};
 use crate::sandbox::find_in_path;
@@ -35,6 +37,9 @@ use crate::sandbox::find_in_path;
 pub const DEFAULT_DIAGNOSTICS_TIMEOUT_MS: u64 = 1_500;
 /// Timeout used for `initialize` and other code-navigation requests.
 const REQUEST_TIMEOUT_MS: u64 = 3_000;
+/// Largest accepted `Content-Length` for an incoming message. Anything bigger
+/// is rejected before allocating the body buffer.
+pub const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // language detection
@@ -228,6 +233,14 @@ where
             "JSON-RPC message without a Content-Length header",
         )
     })?;
+    if length > MAX_LSP_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "JSON-RPC message of {length} bytes exceeds the {MAX_LSP_MESSAGE_BYTES} byte limit"
+            ),
+        ));
+    }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).await?;
     let value = serde_json::from_slice(&body)
@@ -729,13 +742,18 @@ impl LspManager {
         Ok(Some(cell))
     }
 
-    fn resolve(&self, rel_path: &str) -> String {
-        let path = Path::new(rel_path);
-        if path.is_absolute() {
-            display_path(&self.work_dir, path)
-        } else {
-            rel_path.trim().replace('\\', "/")
-        }
+    /// Resolves a tool-supplied path and guarantees it stays inside the
+    /// workspace. `lsp` is read-only, so it must never open `../..` or
+    /// absolute paths outside `work_dir`.
+    fn resolve(&self, rel_path: &str) -> Result<(String, PathBuf), ToolError> {
+        let trimmed = rel_path.trim();
+        let absolute = resolve_workspace_path(&self.work_dir, trimmed).map_err(|err| {
+            ToolError::new(
+                TOOL_LSP,
+                format!("path {trimmed:?} is not inside the workspace: {err}"),
+            )
+        })?;
+        Ok((display_path(&self.work_dir, &absolute), absolute))
     }
 
     /// Collects diagnostics for `rel_path` from the matching language server.
@@ -748,11 +766,10 @@ impl LspManager {
         rel_path: &str,
         timeout: Duration,
     ) -> Result<Vec<LspDiagnostic>, ToolError> {
-        let rel = self.resolve(rel_path);
+        let (rel, absolute) = self.resolve(rel_path)?;
         let Some(spec) = choose_spec(&rel) else {
             return Ok(Vec::new());
         };
-        let absolute = self.work_dir.join(&rel);
         let Ok(text) = std::fs::read_to_string(&absolute) else {
             return Ok(Vec::new());
         };
@@ -777,11 +794,10 @@ impl LspManager {
         character: u32,
         method: &str,
     ) -> Result<Value, String> {
-        let rel = self.resolve(rel_path);
+        let (rel, absolute) = self.resolve(rel_path).map_err(|err| err.to_string())?;
         if choose_spec(&rel).is_none() {
             return Err(format!("no language server available for {rel}"));
         }
-        let absolute = self.work_dir.join(&rel);
         let spec = choose_spec(&rel).ok_or_else(|| format!("no language server for {rel}"))?;
         let cell = self
             .server_for(spec)
@@ -817,7 +833,7 @@ impl LspManager {
         line: u32,
         character: u32,
     ) -> Result<String, ToolError> {
-        let rel = self.resolve(rel_path);
+        let (rel, _) = self.resolve(rel_path)?;
         match self
             .position_request(&rel, line, character, "textDocument/definition")
             .await
@@ -842,7 +858,7 @@ impl LspManager {
         line: u32,
         character: u32,
     ) -> Result<String, ToolError> {
-        let rel = self.resolve(rel_path);
+        let (rel, _) = self.resolve(rel_path)?;
         match self
             .position_request(&rel, line, character, "textDocument/references")
             .await
@@ -867,7 +883,7 @@ impl LspManager {
         line: u32,
         character: u32,
     ) -> Result<String, ToolError> {
-        let rel = self.resolve(rel_path);
+        let (rel, _) = self.resolve(rel_path)?;
         match self
             .position_request(&rel, line, character, "textDocument/hover")
             .await
@@ -1203,6 +1219,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn framing_rejects_oversized_content_length() {
+        let raw = format!("Content-Length: {}\r\n\r\n", MAX_LSP_MESSAGE_BYTES + 1);
+        let mut reader = BufReader::new(Cursor::new(raw.into_bytes()));
+        let err = read_message(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("byte limit"), "{err}");
+
+        // A length far beyond any plausible message must not be allocated.
+        let raw = format!("Content-Length: {}\r\n\r\n", usize::MAX);
+        let mut reader = BufReader::new(Cursor::new(raw.into_bytes()));
+        let err = read_message(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn framing_accepts_messages_at_the_limit_header_stage() {
+        // The header alone is accepted; the body read then hits EOF instead of
+        // being rejected as oversized.
+        let raw = format!("Content-Length: {MAX_LSP_MESSAGE_BYTES}\r\n\r\n");
+        let mut reader = BufReader::new(Cursor::new(raw.into_bytes()));
+        let err = read_message(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
     async fn framing_rejects_malformed_body() {
         let raw = b"Content-Length: 3\r\n\r\nnope";
         let mut reader = BufReader::new(Cursor::new(raw.to_vec()));
@@ -1468,6 +1509,37 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn lsp_tool_rejects_paths_outside_the_workspace() {
+        let dir = workspace();
+        write_file(&dir.path().join("main.rs"), "fn main() {}");
+        let ctx = ctx_for(dir.path());
+        let manager = Arc::new(LspManager::new(dir.path()));
+        let tool = LspTool::new(manager);
+
+        for path in ["../../../etc/passwd", "/etc/passwd"] {
+            let err = run_tool(&tool, &ctx, json!({"action": "diagnostics", "path": path}))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("not inside the workspace"),
+                "{path}: {err}"
+            );
+
+            let err = run_tool(
+                &tool,
+                &ctx,
+                json!({"action": "definition", "path": path, "line": 1}),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("not inside the workspace"),
+                "{path}: {err}"
+            );
+        }
     }
 
     #[test]

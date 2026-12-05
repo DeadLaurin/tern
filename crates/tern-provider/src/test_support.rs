@@ -39,6 +39,7 @@ pub struct TestResponse {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub chunked: bool,
+    pub delay_before_headers: Option<Duration>,
     pub delay_after_body: Option<Duration>,
 }
 
@@ -49,6 +50,7 @@ impl TestResponse {
             headers: Vec::new(),
             body: body.into(),
             chunked: false,
+            delay_before_headers: None,
             delay_after_body: None,
         }
     }
@@ -73,6 +75,12 @@ impl TestResponse {
     /// Sends the body using `Transfer-Encoding: chunked`.
     pub fn chunked(mut self) -> Self {
         self.chunked = true;
+        self
+    }
+
+    /// Waits for `delay` before sending any response headers.
+    pub fn delay_before_headers(mut self, delay: Duration) -> Self {
+        self.delay_before_headers = Some(delay);
         self
     }
 
@@ -192,6 +200,9 @@ async fn read_request(socket: &mut TcpStream) -> io::Result<Option<TestRequest>>
 }
 
 async fn write_response(socket: &mut TcpStream, response: TestResponse) -> io::Result<()> {
+    if let Some(delay) = response.delay_before_headers {
+        tokio::time::sleep(delay).await;
+    }
     let reason = status_reason(response.status);
     let mut head = if reason.is_empty() {
         format!("HTTP/1.1 {}\r\n", response.status)

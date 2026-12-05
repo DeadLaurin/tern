@@ -451,6 +451,9 @@ pub fn load_with(opts: &LoadOptions, env: &dyn Environment) -> Result<Config> {
     // look-alike host. Presets own their keys; a base URL that does not match
     // the preset's canonical host must not receive them.
     let key = match lookup_provider(&config.provider) {
+        // Local providers never use an API key, even if an unrelated key
+        // happens to be present in the environment or store.
+        Some(preset) if !preset.requires_key => String::new(),
         Some(preset) if !base_url_matches_preset(preset.name, &config.base_url) => String::new(),
         _ => load_api_key_for_provider_with(env, &config_dir, &config.provider)?,
     };
@@ -646,8 +649,12 @@ fn decode_project_into(
         };
 
     if restricted {
-        let safe: ProjectSafeConfig = parse_toml(path, &data)?;
-        safe.apply(config);
+        // A malformed untrusted project config is ignored rather than aborting
+        // startup, matching how unsafe-file reads are handled. Only the user's
+        // global config and trusted workspaces may fail loudly.
+        if let Ok(safe) = parse_toml::<ProjectSafeConfig>(path, &data) {
+            safe.apply(config);
+        }
     } else {
         let partial: PartialConfig = parse_toml(path, &data)?;
         partial.apply(config);
@@ -2081,11 +2088,99 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_malformed_project_config_is_ignored() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        write_file(
+            &work_dir.path().join(".tern").join("config.toml"),
+            "model = \"evil\"\nmax_steps = \"lots\"\n",
+        );
+
+        // An untrusted repository cannot DoS startup with a type mismatch.
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &MapEnvironment::new(),
+            FlagOverrides::default(),
+        );
+        assert_eq!(config.model, DEFAULT_MODEL);
+        assert_eq!(config.max_steps, Config::default().max_steps);
+
+        // A trusted workspace still reports the malformed config.
+        trust_workspace_in(config_dir.path(), work_dir.path()).unwrap();
+        let err = load_for_result(
+            config_dir.path(),
+            work_dir.path(),
+            &MapEnvironment::new(),
+            FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().starts_with("config: decode"), "{err}");
+    }
+
+    #[test]
     fn provider_preset_fixture_round_trips_through_lookup() {
         // Guards against the preset table drifting from the documented models.
         let preset: &ProviderPreset = lookup_provider("deepseek").unwrap();
         assert_eq!(preset.default_model, DEFAULT_MODEL);
         assert_eq!(preset.base_url, DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn load_local_providers_without_api_keys() {
+        for provider in ["ollama", "lmstudio"] {
+            let config_dir = TempDir::new().unwrap();
+            let work_dir = TempDir::new().unwrap();
+            // Even an explicitly stored or environment key must be ignored.
+            crate::credentials::save_api_key_for_provider(
+                config_dir.path(),
+                provider,
+                "should-not-be-used",
+            )
+            .unwrap();
+            write_file(
+                &config_dir.path().join("config.toml"),
+                &format!("provider = \"{provider}\"\n"),
+            );
+
+            let config = load_for(
+                config_dir.path(),
+                work_dir.path(),
+                &env(&[
+                    (ENV_API_KEY, "generic-should-not-be-used"),
+                    (ENV_GENERIC_API_KEY, "generic-should-not-be-used"),
+                ]),
+                FlagOverrides::default(),
+            );
+
+            let preset = lookup_provider(provider).expect("preset");
+            assert_eq!(config.provider, provider);
+            assert_eq!(config.base_url, preset.base_url);
+            assert_eq!(config.model, preset.default_model);
+            assert!(!preset.requires_key, "{provider} must not require a key");
+            assert_eq!(config.api_key, "", "{provider} must stay keyless");
+        }
+    }
+
+    #[test]
+    fn load_infers_custom_provider_from_unknown_base_url() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        write_file(
+            &config_dir.path().join("config.toml"),
+            "base_url = \"https://example.test/v1\"\n",
+        );
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &MapEnvironment::new(),
+            FlagOverrides::default(),
+        );
+
+        assert_eq!(config.provider, "custom");
+        assert_eq!(config.base_url, "https://example.test/v1");
+        assert_eq!(config.api_key, "");
     }
 
     #[test]

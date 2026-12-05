@@ -182,6 +182,15 @@ pub struct SessionMeta {
     /// Model used for the conversation.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Provider that powered the conversation (`deepseek`, `openai`,
+    /// `claude-code`, `ollama`, …).
+    ///
+    /// Older transcripts predate this field, so it defaults to the empty
+    /// string and is only serialized when set. Use
+    /// [`SessionMeta::resolved_provider`] to fall back to
+    /// [`infer_provider_from_model`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     /// Working directory the session was started in.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub work_dir: String,
@@ -206,6 +215,73 @@ impl SessionMeta {
     /// Whether the header describes a sub-agent transcript.
     pub fn is_child(&self) -> bool {
         !self.parent_session_id.is_empty()
+    }
+
+    /// Records the provider that powers this session.
+    pub fn set_provider(&mut self, provider: impl Into<String>) {
+        self.provider = provider.into();
+    }
+
+    /// Builder-style [`SessionMeta::set_provider`].
+    #[must_use]
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.set_provider(provider);
+        self
+    }
+
+    /// The explicitly recorded provider, or one inferred from the model name
+    /// for transcripts that predate the `provider` field.
+    pub fn resolved_provider(&self) -> &str {
+        if self.provider.trim().is_empty() {
+            infer_provider_from_model(&self.model)
+        } else {
+            self.provider.trim()
+        }
+    }
+}
+
+/// Infers the provider family from a model name.
+///
+/// Older transcripts and sub-agent headers only carry a model, so analytics
+/// group them by this best-effort family. Vendor prefixes (`openai/gpt-4o`,
+/// `deepseek-ai/DeepSeek-V3`) are ignored by matching on the last path
+/// segment.
+///
+/// ```
+/// use tern_session::infer_provider_from_model;
+/// assert_eq!(infer_provider_from_model("deepseek-v4-pro"), "deepseek");
+/// assert_eq!(infer_provider_from_model("openai/gpt-4o"), "openai");
+/// assert_eq!(infer_provider_from_model("claude-sonnet-4"), "claude");
+/// assert_eq!(infer_provider_from_model("qwen2.5-coder"), "local");
+/// assert_eq!(infer_provider_from_model("mystery-model"), "other");
+/// ```
+pub fn infer_provider_from_model(model: &str) -> &'static str {
+    let model = model.trim().to_lowercase();
+    if model.is_empty() {
+        return "other";
+    }
+    // Drop a vendor/namespace prefix such as `anthropic/` or `openai/`.
+    let name = model.rsplit('/').next().unwrap_or(model.as_str()).trim();
+    if name.starts_with("deepseek") {
+        "deepseek"
+    } else if name.starts_with("claude") || name.starts_with("anthropic") {
+        "claude"
+    } else if name.starts_with("gpt-")
+        || name.starts_with("gpt4")
+        || name.starts_with("chatgpt")
+        || name.starts_with("o1")
+        || name.starts_with("o3")
+        || name.starts_with("o4")
+    {
+        "openai"
+    } else if name.starts_with("gemini") {
+        "gemini"
+    } else if name.starts_with("grok") {
+        "xai"
+    } else if name.starts_with("qwen") || name.starts_with("llama") {
+        "local"
+    } else {
+        "other"
     }
 }
 
@@ -486,6 +562,7 @@ impl Store {
             path,
             state: Mutex::new(SessionState {
                 name: meta.name.clone(),
+                provider: meta.provider.clone(),
                 updated: meta.created_at,
                 ..SessionState::default()
             }),
@@ -509,6 +586,7 @@ impl Store {
             store: self.clone(),
             state: Mutex::new(SessionState {
                 name,
+                provider: parsed.meta.provider.clone(),
                 updated: parsed.updated,
                 active: parsed.active,
                 active_flags: parsed.active_flags,
@@ -896,6 +974,7 @@ pub struct ChildSpec {
 #[derive(Debug, Default)]
 struct SessionState {
     name: String,
+    provider: String,
     updated: Option<DateTime<Utc>>,
     active: Vec<Message>,
     active_flags: Vec<bool>,
@@ -937,6 +1016,45 @@ impl Session {
     /// The current display name (including rename records).
     pub fn name(&self) -> String {
         self.lock_state().name.clone()
+    }
+
+    /// The provider currently recorded for this session (possibly empty for
+    /// older transcripts; see [`SessionMeta::resolved_provider`]).
+    pub fn provider(&self) -> String {
+        let state = self.lock_state();
+        if state.provider.trim().is_empty() {
+            self.meta.provider.clone()
+        } else {
+            state.provider.clone()
+        }
+    }
+
+    /// Appends an updated header record carrying `provider` and updates the
+    /// in-memory value.
+    ///
+    /// The original header line stays on disk; replay uses the newest meta
+    /// record, so the provider survives reopening and forking. [`Session::meta`]
+    /// keeps describing the original header for the lifetime of this handle.
+    pub fn set_provider(&self, provider: impl Into<String>) -> Result<(), SessionError> {
+        let provider = provider.into();
+        let mut state = self.lock_state();
+        let metadata = SessionMeta {
+            provider: provider.clone(),
+            ..self.meta.clone()
+        };
+        let now = Utc::now();
+        append_record(
+            &self.path,
+            &Record {
+                record_type: RECORD_META.to_string(),
+                timestamp: Some(now),
+                meta: Some(metadata),
+                ..Record::default()
+            },
+        )?;
+        state.provider = provider;
+        state.updated = Some(now);
+        Ok(())
     }
 
     /// The parent session id for child transcripts.
@@ -1108,6 +1226,7 @@ impl Session {
             id: format!("{parent_id}{SUB_MARKER}{agent_id}"),
             name: spec.description.clone(),
             model,
+            provider: self.meta.provider.clone(),
             work_dir: self.meta.work_dir.clone(),
             created_at: Some(Utc::now()),
             parent_session_id: parent_id,
@@ -1249,7 +1368,7 @@ impl Session {
         let mut kept: Vec<&[u8]> = Vec::with_capacity(line_count);
         let mut dropped = 0usize;
         for (index, line) in data.split_inclusive(|byte| *byte == b'\n').enumerate() {
-            if index < boundary || line_is_rename(line) {
+            if index < boundary || line_is_metadata(line) {
                 kept.push(line);
             } else {
                 dropped += 1;
@@ -1286,13 +1405,16 @@ fn line_is_user_message(line: &[u8]) -> bool {
             .is_some_and(|message| message.role == Role::User)
 }
 
-fn line_is_rename(line: &[u8]) -> bool {
+/// Header updates and renames are metadata, not conversation content, so a
+/// rewind preserves them.
+fn line_is_metadata(line: &[u8]) -> bool {
     let trimmed = trim_ascii(line);
     if trimmed.is_empty() {
         return false;
     }
-    serde_json::from_slice::<Record>(trimmed)
-        .is_ok_and(|record| record.record_type == RECORD_RENAME)
+    serde_json::from_slice::<Record>(trimmed).is_ok_and(|record| {
+        record.record_type == RECORD_RENAME || record.record_type == RECORD_META
+    })
 }
 
 fn reload_state(path: &Path, state: &mut SessionState) -> Result<(), SessionError> {
@@ -1302,6 +1424,7 @@ fn reload_state(path: &Path, state: &mut SessionState) -> Result<(), SessionErro
     } else {
         parsed.name
     };
+    state.provider = parsed.meta.provider.clone();
     state.updated = parsed.updated;
     state.active = parsed.active;
     state.active_flags = parsed.active_flags;
@@ -1502,12 +1625,18 @@ fn apply_compaction_flags(active_flags: &[bool], event: &CompactionEvent) -> Vec
 
 pub(crate) fn add_usage(left: &Usage, right: &Usage) -> Usage {
     Usage {
-        prompt_tokens: left.prompt_tokens + right.prompt_tokens,
-        completion_tokens: left.completion_tokens + right.completion_tokens,
-        total_tokens: left.total_tokens + right.total_tokens,
-        prompt_cache_hit_tokens: left.prompt_cache_hit_tokens + right.prompt_cache_hit_tokens,
-        prompt_cache_miss_tokens: left.prompt_cache_miss_tokens + right.prompt_cache_miss_tokens,
-        reasoning_tokens: left.reasoning_tokens + right.reasoning_tokens,
+        prompt_tokens: left.prompt_tokens.saturating_add(right.prompt_tokens),
+        completion_tokens: left
+            .completion_tokens
+            .saturating_add(right.completion_tokens),
+        total_tokens: left.total_tokens.saturating_add(right.total_tokens),
+        prompt_cache_hit_tokens: left
+            .prompt_cache_hit_tokens
+            .saturating_add(right.prompt_cache_hit_tokens),
+        prompt_cache_miss_tokens: left
+            .prompt_cache_miss_tokens
+            .saturating_add(right.prompt_cache_miss_tokens),
+        reasoning_tokens: left.reasoning_tokens.saturating_add(right.reasoning_tokens),
     }
 }
 
@@ -2783,5 +2912,109 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "renamed");
         drop(directory);
+    }
+
+    #[test]
+    fn provider_field_is_backwards_compatible() {
+        let legacy: SessionMeta =
+            serde_json::from_str(r#"{"id":"old","model":"deepseek-v4-pro"}"#).expect("legacy meta");
+        assert!(legacy.provider.is_empty());
+        assert_eq!(legacy.resolved_provider(), "deepseek");
+
+        // An unset provider is omitted so existing JSONL headers are stable.
+        let value = serde_json::to_value(SessionMeta::default()).expect("serialize meta");
+        assert!(value.get("provider").is_none(), "{value}");
+
+        let meta = legacy.with_provider("deepseek");
+        assert_eq!(meta.provider, "deepseek");
+        let value = serde_json::to_value(&meta).expect("serialize meta");
+        assert_eq!(value["provider"], "deepseek");
+
+        let mut meta = SessionMeta::default();
+        meta.set_provider("ollama");
+        assert_eq!(meta.resolved_provider(), "ollama");
+    }
+
+    #[test]
+    fn infer_provider_from_model_table() {
+        for (model, want) in [
+            ("deepseek-v4-pro", "deepseek"),
+            ("DeepSeek-V3", "deepseek"),
+            ("deepseek-ai/DeepSeek-V3", "deepseek"),
+            ("claude-sonnet-4", "claude"),
+            ("anthropic/claude-opus-4", "claude"),
+            ("gpt-4o", "openai"),
+            ("openai/gpt-4o-mini", "openai"),
+            ("o1-preview", "openai"),
+            ("o3-mini", "openai"),
+            ("o4-mini", "openai"),
+            ("gemini-2.5-pro", "gemini"),
+            ("grok-3", "xai"),
+            ("qwen2.5-coder", "local"),
+            ("llama3.1", "local"),
+            ("ollama/llama3.1", "local"),
+            ("mystery-model", "other"),
+            ("", "other"),
+        ] {
+            assert_eq!(
+                infer_provider_from_model(model),
+                want,
+                "infer_provider_from_model({model:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn add_usage_saturates_instead_of_overflowing() {
+        let left = Usage {
+            prompt_tokens: usize::MAX,
+            completion_tokens: usize::MAX,
+            total_tokens: usize::MAX,
+            prompt_cache_hit_tokens: usize::MAX,
+            prompt_cache_miss_tokens: usize::MAX,
+            reasoning_tokens: usize::MAX,
+        };
+        let right = Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            total_tokens: 1,
+            prompt_cache_hit_tokens: 1,
+            prompt_cache_miss_tokens: 1,
+            reasoning_tokens: 1,
+        };
+        let sum = add_usage(&left, &right);
+        assert_eq!(sum.prompt_tokens, usize::MAX);
+        assert_eq!(sum.completion_tokens, usize::MAX);
+        assert_eq!(sum.total_tokens, usize::MAX);
+        assert_eq!(sum.prompt_cache_hit_tokens, usize::MAX);
+        assert_eq!(sum.prompt_cache_miss_tokens, usize::MAX);
+        assert_eq!(sum.reasoning_tokens, usize::MAX);
+    }
+
+    #[test]
+    fn set_provider_persists_through_reopen_rewind_and_fork() {
+        let (_dir, store) = new_store();
+        let session = must_create(&store, base_meta("provider", "claude-sonnet-4", "/repo"));
+        must_append(&session, Message::user("hello"));
+
+        session.set_provider("claude-code").expect("set provider");
+        assert_eq!(session.provider(), "claude-code");
+
+        let reopened = store.open(session.id()).expect("reopen");
+        assert_eq!(reopened.meta().provider, "claude-code");
+        assert_eq!(reopened.provider(), "claude-code");
+        assert_eq!(reopened.meta().resolved_provider(), "claude-code");
+
+        // Rewinding conversation records keeps the header update.
+        must_append(&reopened, Message::user("second turn"));
+        assert_eq!(reopened.truncate_to_turn(0).expect("rewind"), 2);
+        assert_eq!(reopened.provider(), "claude-code");
+        let reopened = store.open(session.id()).expect("reopen after rewind");
+        assert_eq!(reopened.meta().provider, "claude-code");
+        assert_eq!(reopened.replay_messages().len(), 0);
+
+        must_append(&reopened, Message::user("after rewind"));
+        let forked = store.fork(session.id(), "forked").expect("fork");
+        assert_eq!(forked.meta().provider, "claude-code");
     }
 }

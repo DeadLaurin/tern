@@ -9,14 +9,16 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use tern_serve::{Options, Server, UI_HTML};
 use tern_tools::JobManager;
 
-use common::{header_value, json_body, new_env, new_plain_server, request, text_body};
+use common::{header_value, json_body, new_env, new_plain_server, request, send, text_body};
 
 /// Extracts every literal `/api/…` path used by the UI. Query strings are
 /// dropped and the computed `/api/git/` prefix (used with a sub-command) is
@@ -106,6 +108,10 @@ async fn all_ui_api_paths_have_router_handlers() {
     assert_eq!(
         paths,
         vec![
+            "/api/accounts",
+            "/api/accounts/delete",
+            "/api/accounts/failover",
+            "/api/accounts/select",
             "/api/approve",
             "/api/ask",
             "/api/auth/status",
@@ -144,6 +150,7 @@ async fn all_ui_api_paths_have_router_handlers() {
             "/api/plugins",
             "/api/prompt",
             "/api/provider",
+            "/api/provider/logout",
             "/api/providers",
             "/api/queue",
             "/api/rewind",
@@ -156,11 +163,14 @@ async fn all_ui_api_paths_have_router_handlers() {
             "/api/sessions/resume",
             "/api/sessions/search",
             "/api/skills",
+            "/api/stats/full",
             "/api/status",
             "/api/steer",
             "/api/steps",
             "/api/subagents/cancel",
+            "/api/subagents/steer",
             "/api/subagents/transcript",
+            "/api/transcribe",
             "/api/undo",
         ]
     );
@@ -260,6 +270,47 @@ async fn parity_endpoints_used_by_the_ui_return_shapes() {
 }
 
 #[tokio::test]
+async fn subagent_steer_validates_inputs_and_handles_unknown_agents() {
+    let dir = TempDir::new().unwrap();
+    let app = new_plain_server(dir.path()).router();
+
+    for body in [
+        json!({}),
+        json!({ "id": "sub_1" }),
+        json!({ "id": "   ", "text": "keep going" }),
+        json!({ "id": "sub_1", "text": "   " }),
+    ] {
+        let response = request(
+            &app,
+            Method::POST,
+            "/api/subagents/steer",
+            Some(body.clone()),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for body {body}"
+        );
+        assert!(json_body(response).await["error"].is_string());
+    }
+
+    // Unknown agent ids are not an error: steering simply did not happen.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/subagents/steer",
+        Some(json!({ "id": "sub_404", "text": "focus on the router" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["steered"], json!(false));
+}
+
+#[tokio::test]
 async fn served_ui_injects_custom_theme_and_keeps_coastal_defaults() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir_all(dir.path().join(".tern")).unwrap();
@@ -308,6 +359,11 @@ fn ui_html_has_smooth_streaming_and_copy_affordances() {
         "saBackBtn",
         "saPopoutBtn",
         "maybeOpenDeepLinkedAgent",
+        "renderColoredDiff",
+        "/api/subagents/steer",
+        "Edit & fork",
+        "Steer this sub-agent… (Esc returns to Main)",
+        "flashSubagentNotice",
     ] {
         assert!(UI_HTML.contains(needle), "missing UI affordance {needle}");
     }
@@ -487,4 +543,635 @@ async fn mode_endpoint_supports_hidden_super_yolo_and_restores_sandbox() {
     assert_eq!(status["permission"], json!("ask"));
     assert!(!env.agent.is_super_yolo());
     assert!(env.agent.sandbox().enabled);
+}
+
+#[tokio::test]
+async fn stats_full_combines_session_environment_and_accounts() {
+    let dir = TempDir::new().unwrap();
+    let app = new_plain_server(dir.path()).router();
+
+    let response = request(&app, Method::GET, "/api/stats/full", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+
+    assert!(body["session"].is_object(), "session payload");
+    assert!(body["environment"].is_object(), "environment payload");
+    assert!(
+        body["accounts"].as_array().is_some(),
+        "accounts array missing"
+    );
+    assert!(
+        body["auto_failover"].is_object(),
+        "auto_failover object missing"
+    );
+
+    for key in ["cache_hit_rate", "tokens_per_sec", "model", "provider"] {
+        assert!(
+            body["session"].get(key).is_some(),
+            "session.{key} missing from {:?}",
+            body["session"]
+        );
+    }
+    for key in [
+        "session_count",
+        "turn_count",
+        "message_count",
+        "total_subagents",
+        "total_usage",
+        "cache_hit_rate",
+        "total_cost_usd",
+        "estimated_cache_savings_usd",
+        "avg_tokens_per_sec",
+        "daily",
+        "providers",
+        "models",
+        "top_tools",
+        "sessions",
+    ] {
+        assert!(
+            body["environment"].get(key).is_some(),
+            "environment.{key} missing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_endpoints_list_api_and_local_presets_without_cli_subscriptions() {
+    let dir = TempDir::new().unwrap();
+    let app = new_plain_server(dir.path()).router();
+
+    let response = request(&app, Method::GET, "/api/providers", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let presets = body["providers"].as_array().expect("providers array");
+
+    for name in [
+        "deepseek",
+        "openrouter",
+        "openai",
+        "claude",
+        "gemini",
+        "xai",
+        "groq",
+        "mistral",
+        "together",
+    ] {
+        let provider = presets
+            .iter()
+            .find(|preset| preset["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing API preset {name}"));
+        assert_eq!(provider["kind"], json!("api"), "{name}");
+        assert!(provider["docs_url"].as_str().unwrap().starts_with("http"));
+        assert!(
+            provider.get("cli_binary").is_none(),
+            "{name} leaked CLI field"
+        );
+    }
+    let ollama = presets
+        .iter()
+        .find(|preset| preset["name"] == json!("ollama"))
+        .expect("ollama preset");
+    assert_eq!(ollama["kind"], json!("local"));
+    assert_eq!(ollama["local"], json!(true));
+    assert!(
+        presets
+            .iter()
+            .all(|preset| preset["kind"] != json!("cli_subscription"))
+    );
+}
+
+#[tokio::test]
+async fn switching_provider_with_callback_updates_status_and_models_list() {
+    let dir = TempDir::new().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = seen.clone();
+    let server = Server::new(tern_serve::Options {
+        work_dir: Some(dir.path().to_path_buf()),
+        global_config_dir: Some(dir.path().to_path_buf()),
+        on_configure_provider: Some(std::sync::Arc::new(move |provider, _url, _key, _model| {
+            sink.lock().unwrap().push(provider.to_string());
+            Ok(())
+        })),
+        ..tern_serve::Options::default()
+    });
+    let app = server.router();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/provider",
+        Some(json!({
+            "provider": "claude",
+            "base_url": "https://api.anthropic.com/v1",
+            "api_key": "sk-ant-test",
+            "model": "claude-sonnet-4-5"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    assert_eq!(status["provider"], json!("claude"));
+    assert_eq!(status["model"], json!("claude-sonnet-4-5"));
+    assert_eq!(seen.lock().unwrap().as_slice(), &["claude"]);
+
+    // Subsequent /api/models must return Claude models, NOT DeepSeek.
+    let response = request(&app, Method::GET, "/api/models", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["provider"], json!("claude"));
+    let ids: Vec<&str> = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.is_empty(), "no models returned");
+    assert!(!ids.contains(&"deepseek-flash"), "got {ids:?}");
+}
+#[tokio::test]
+async fn provider_logout_deletes_the_saved_api_key() {
+    let dir = TempDir::new().unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    tern_config::save_api_key_for_provider(&config_dir, "openrouter", "sk-or-secret").unwrap();
+
+    let server = Server::new(Options {
+        config: Some(tern_config::Config {
+            provider: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key: "sk-or-secret".to_string(),
+            model: "deepseek-flash".to_string(),
+            ..tern_config::Config::default()
+        }),
+        global_config_dir: Some(config_dir.clone()),
+        work_dir: Some(dir.path().to_path_buf()),
+        version: "test-version".to_string(),
+        ..Options::default()
+    });
+    let app = server.router();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/provider/logout",
+        Some(json!({ "provider": "openrouter" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["provider"], json!("openrouter"));
+    assert!(body["message"].is_string());
+    assert!(body["status"].is_object());
+
+    let saved = tern_config::load_api_key_for_provider(&config_dir, "openrouter").unwrap();
+    assert!(saved.is_empty(), "saved key should be deleted: {saved:?}");
+
+    // The live config must not keep the logged-out account's secret.
+    let response = request(&app, Method::GET, "/api/config", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["api_key"], json!("[not set]"));
+}
+
+#[tokio::test]
+async fn account_delete_clears_stale_live_api_key() {
+    let dir = TempDir::new().unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let server = Server::new(Options {
+        config: Some(tern_config::Config {
+            provider: "deepseek".to_string(),
+            base_url: "https://api.deepseek.com".to_string(),
+            api_key: "sk-stale-key".to_string(),
+            model: "deepseek-flash".to_string(),
+            ..tern_config::Config::default()
+        }),
+        global_config_dir: Some(config_dir),
+        work_dir: Some(dir.path().to_path_buf()),
+        version: "test-version".to_string(),
+        ..Options::default()
+    });
+    let app = server.router();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/accounts",
+        Some(json!({
+            "provider": "deepseek",
+            "label": "Only Key",
+            "api_key": "sk-account-key",
+            "base_url": "https://api.deepseek.com"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/accounts/delete",
+        Some(json!({ "provider": "deepseek", "account_id": "only-key" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["removed"], json!(true));
+
+    let response = request(&app, Method::GET, "/api/config", None, &[]).await;
+    assert_eq!(json_body(response).await["api_key"], json!("[not set]"));
+}
+
+#[tokio::test]
+async fn csrf_rejects_audio_content_type_outside_transcribe() {
+    let dir = TempDir::new().unwrap();
+    let app = new_plain_server(dir.path()).router();
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/model",
+        Some(Body::from(vec![1u8, 2, 3, 4])),
+        false,
+        &[("content-type", "audio/webm")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn transcribe_rejects_crlf_in_language_parameter() {
+    let dir = TempDir::new().unwrap();
+    let app = new_plain_server(dir.path()).router();
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/transcribe?lang=en%0D%0Aevil",
+        Some(Body::from(vec![1u8, 2, 3, 4])),
+        false,
+        &[("content-type", "audio/webm")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await["error"],
+        json!("invalid lang parameter")
+    );
+}
+
+#[tokio::test]
+async fn api_accounts_can_be_added_selected_failed_over_and_removed() {
+    let dir = TempDir::new().unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let server = Server::new(Options {
+        config: Some(tern_config::Config {
+            provider: "deepseek".to_string(),
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-flash".to_string(),
+            ..tern_config::Config::default()
+        }),
+        global_config_dir: Some(config_dir.clone()),
+        work_dir: Some(dir.path().to_path_buf()),
+        version: "test-version".to_string(),
+        ..Options::default()
+    });
+    let app = server.router();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/accounts",
+        Some(json!({
+            "provider": "deepseek",
+            "label": "Work Key",
+            "api_key": "sk-work-secret",
+            "base_url": "https://api.deepseek.com"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created = json_body(response).await;
+    assert_eq!(created["ok"], json!(true));
+    let work_id = created["account"]["id"].as_str().unwrap().to_string();
+    assert_eq!(work_id, "work-key");
+    assert_eq!(created["account"]["provider"], json!("deepseek"));
+    assert_eq!(created["account"]["has_key"], json!(true));
+    assert_eq!(created["account"]["masked_key"], json!("••••cret"));
+    assert!(
+        !serde_json::to_string(&created)
+            .unwrap()
+            .contains("sk-work-secret")
+    );
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/accounts",
+        Some(json!({
+            "provider": "deepseek",
+            "label": "Backup Key",
+            "api_key": "sk-backup-secret",
+            "base_url": "https://api.deepseek.com"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let backup = json_body(response).await;
+    let backup_id = backup["account"]["id"].as_str().unwrap().to_string();
+    assert_eq!(backup_id, "backup-key");
+
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/accounts?provider=deepseek",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listing = text_body(response).await;
+    assert!(
+        !listing.contains("sk-work-secret") && !listing.contains("sk-backup-secret"),
+        "raw api_key leaked: {listing}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    assert_eq!(parsed["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["active"]["deepseek"], json!(work_id));
+    assert_eq!(parsed["auto_failover"]["deepseek"], json!(true));
+    let wire = parsed["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["id"] == json!(backup_id))
+        .unwrap();
+    assert_eq!(wire["active"], json!(false));
+    assert_eq!(wire["has_key"], json!(true));
+    assert_eq!(wire["masked_key"], json!("••••cret"));
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/accounts/select",
+        Some(json!({ "provider": "deepseek", "account_id": backup_id })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["ok"], json!(true));
+    let response = request(&app, Method::GET, "/api/accounts", None, &[]).await;
+    let parsed = json_body(response).await;
+    assert_eq!(parsed["active"]["deepseek"], json!(backup_id));
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/accounts/failover",
+        Some(json!({ "provider": "deepseek", "enabled": false })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["auto_failover"], json!(false));
+    let response = request(&app, Method::GET, "/api/accounts", None, &[]).await;
+    assert_eq!(
+        json_body(response).await["auto_failover"]["deepseek"],
+        json!(false)
+    );
+
+    for id in [&work_id, &backup_id] {
+        let response = request(
+            &app,
+            Method::POST,
+            "/api/accounts/delete",
+            Some(json!({ "provider": "deepseek", "account_id": id })),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["ok"], json!(true));
+    }
+    let response = request(&app, Method::GET, "/api/accounts", None, &[]).await;
+    assert_eq!(
+        json_body(response).await["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn api_accounts_are_listed_without_raw_keys() {
+    let dir = TempDir::new().unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let server = Server::new(Options {
+        config: Some(tern_config::Config {
+            provider: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            model: "deepseek-flash".to_string(),
+            ..tern_config::Config::default()
+        }),
+        global_config_dir: Some(config_dir),
+        work_dir: Some(dir.path().to_path_buf()),
+        version: "test-version".to_string(),
+        ..Options::default()
+    });
+    let app = server.router();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/accounts",
+        Some(json!({
+            "provider": "openrouter",
+            "label": "Backup Key",
+            "api_key": "sk-or-very-secret-value",
+            "base_url": "https://openrouter.ai/api/v1"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created = json_body(response).await;
+    assert_eq!(created["account"]["masked_key"], json!("••••alue"));
+
+    let response = request(&app, Method::GET, "/api/accounts", None, &[]).await;
+    let listing = text_body(response).await;
+    assert!(
+        !listing.contains("sk-or-very-secret-value"),
+        "raw api key leaked: {listing}"
+    );
+    assert!(
+        !listing.contains("\"api_key\""),
+        "api_key field leaked: {listing}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    assert_eq!(parsed["accounts"][0]["masked_key"], json!("••••alue"));
+    assert_eq!(parsed["accounts"][0]["has_key"], json!(true));
+}
+
+#[tokio::test]
+async fn transcribe_rejects_empty_body_and_uses_configured_whisper_endpoint() {
+    // Keep this test hermetic even when the developer shell exports keys.
+    unsafe {
+        std::env::remove_var("TERN_STT_URL");
+        std::env::remove_var("TERN_STT_API_KEY");
+        std::env::remove_var("TERN_STT_MODEL");
+        std::env::remove_var("GROQ_API_KEY");
+        std::env::remove_var("OPENAI_API_KEY");
+    }
+    let dir = TempDir::new().unwrap();
+    let app = new_plain_server(dir.path()).router();
+
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/transcribe",
+        Some(Body::empty()),
+        false,
+        &[("content-type", "audio/webm")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(json_body(response).await["error"].is_string());
+
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/transcribe",
+        Some(Body::from(vec![1u8, 2, 3, 4])),
+        false,
+        &[("content-type", "audio/webm")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_body(response).await["error"],
+        json!("Voice transcription requires GROQ_API_KEY, OPENAI_API_KEY, or TERN_STT_URL.")
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mock = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut socket).await;
+        let payload = r#"{"text":"hello from whisper"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        request
+    });
+
+    // The test binary is single-purpose enough for this isolated endpoint.
+    unsafe {
+        std::env::set_var("TERN_STT_URL", format!("http://{address}/v1"));
+        std::env::set_var("TERN_STT_API_KEY", "test-stt-key");
+        std::env::set_var("TERN_STT_MODEL", "whisper-test");
+    }
+
+    let response = send(
+        &app,
+        Method::POST,
+        "/api/transcribe?lang=en",
+        Some(Body::from(vec![0u8, 1, 2, 3, 4, 5])),
+        false,
+        &[("content-type", "audio/webm")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["text"], json!("hello from whisper"));
+    assert_eq!(body["provider"], json!("custom"));
+
+    let captured = mock.await.unwrap();
+    assert!(
+        captured.starts_with("POST /v1/audio/transcriptions HTTP/1.1"),
+        "{captured}"
+    );
+    assert!(
+        captured
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-stt-key"),
+        "{captured}"
+    );
+    assert!(captured.contains("filename=\"voice.webm\""), "{captured}");
+    assert!(
+        captured.contains("name=\"model\"\r\n\r\nwhisper-test"),
+        "{captured}"
+    );
+    assert!(
+        captured.contains("name=\"language\"\r\n\r\nen"),
+        "{captured}"
+    );
+
+    unsafe {
+        std::env::remove_var("TERN_STT_URL");
+        std::env::remove_var("TERN_STT_API_KEY");
+        std::env::remove_var("TERN_STT_MODEL");
+    }
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = socket.read(&mut chunk).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buffer.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+#[test]
+fn ui_html_removes_cli_subscriptions_and_exposes_whisper_voice_input() {
+    for needle in [
+        "/api/providers/cli",
+        "/api/accounts/login/start",
+        "/api/accounts/login/status",
+        "startOAuthLogin",
+        "Install CLI",
+        "Sign in (OAuth)",
+        "cli_subscription",
+    ] {
+        assert!(
+            !UI_HTML.contains(needle),
+            "legacy CLI subscription affordance still present: {needle}"
+        );
+    }
+    for needle in [
+        "/api/transcribe",
+        "voice_stt_available",
+        "MediaRecorder",
+        "toggleVoice",
+        "Whisper",
+        "Providers & Accounts",
+        "Accounts & Failover",
+        "Log out",
+    ] {
+        assert!(
+            UI_HTML.contains(needle),
+            "missing voice/accounts affordance {needle}"
+        );
+    }
 }

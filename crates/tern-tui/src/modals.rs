@@ -16,8 +16,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use crate::agents_panel::{AgentPeekModal, AgentsAction, AgentsModal, PeekAction};
 use crate::git_panel::{GitAction, GitModal};
 use crate::panels::{
-    HelpModal, McpModal, ModelAction, ModelModal, PanelView, RewindAction, RewindModal,
-    SessionsAction, SessionsModal, SkillsAction, SkillsModal, TextModal,
+    AccountsAction, AccountsModal, HelpModal, JobsAction, JobsModal, McpModal, MemoryAction,
+    MemoryModal, ModelAction, ModelModal, PanelView, RewindAction, RewindModal, SessionsAction,
+    SessionsModal, SkillsAction, SkillsModal, StatsModal, TextModal,
 };
 use crate::setup_modal::{SetupAction, SetupModal, SetupResult};
 use crate::styles::Styles;
@@ -41,8 +42,10 @@ pub enum Modal {
     Help(HelpModal),
     /// Provider setup wizard.
     Setup(SetupModal),
-    /// Usage and cache dashboard.
-    Stats(TextModal),
+    /// Multi-account manager and failover switches.
+    Accounts(AccountsModal),
+    /// Usage, cache, environment and provider/account dashboard.
+    Stats(Box<StatsModal>),
     /// Skills browser.
     Skills(SkillsModal),
     /// MCP inspector.
@@ -51,6 +54,10 @@ pub enum Modal {
     Changelog(TextModal),
     /// Scrollable diff pager for `/diff`.
     Diff(TextModal),
+    /// Interactive background shell jobs.
+    Jobs(JobsModal),
+    /// Interactive project memory.
+    Memory(MemoryModal),
 }
 
 /// What the app should do after a modal consumes a key.
@@ -71,6 +78,12 @@ pub enum ModalAction {
     },
     /// Open the provider setup wizard.
     OpenProvider,
+    /// Log out of a provider and reopen setup.
+    LogoutProvider(String),
+    /// Open the multi-account / failover manager (optionally focused on a provider).
+    OpenAccounts(Option<String>),
+    /// Apply an accounts-modal action.
+    Account(AccountsAction),
     /// Refresh the model list from the provider.
     RefreshModels,
     /// Resume a session.
@@ -79,12 +92,34 @@ pub enum ModalAction {
     ForkSession(String),
     /// Delete a session.
     DeleteSession(String),
+    /// Delete all non-active sessions for this workspace.
+    DeleteAllSessions,
     /// Create a new session.
     CreateSession,
     /// Rename a session.
     RenameSession(String, String),
     /// Rewind to before a checkpointed turn.
     Rewind(i64),
+    /// Rewind to a checkpointed turn and pre-fill its prompt for editing.
+    EditAndFork(i64),
+    /// Kill one background shell job.
+    KillJob(String),
+    /// Refresh the background shell jobs.
+    RefreshJobs,
+    /// Delete one project memory.
+    DeleteMemory {
+        /// Memory name.
+        name: String,
+        /// Scope the memory belongs to.
+        scope: tern_context::Scope,
+    },
+    /// Save a new project memory.
+    SaveMemory {
+        /// Memory name.
+        name: String,
+        /// Memory contents.
+        content: String,
+    },
     /// Perform a git action.
     Git(GitAction),
     /// Open the transcript peek for an agent.
@@ -113,11 +148,14 @@ impl Modal {
             Self::Peek(_) => "Agent",
             Self::Help(_) => "Help",
             Self::Setup(_) => "Provider setup",
+            Self::Accounts(_) => "Accounts",
             Self::Stats(_) => "Stats",
             Self::Skills(_) => "Skills",
             Self::Mcp(_) => "MCP",
             Self::Changelog(_) => "What's new",
             Self::Diff(_) => "Diff",
+            Self::Jobs(_) => "Shell jobs",
+            Self::Memory(_) => "Memory",
         }
     }
 
@@ -137,6 +175,7 @@ impl Modal {
                 SessionsAction::Open(id) => ModalAction::OpenSession(id),
                 SessionsAction::Fork(id) => ModalAction::ForkSession(id),
                 SessionsAction::Delete(id) => ModalAction::DeleteSession(id),
+                SessionsAction::DeleteAll => ModalAction::DeleteAllSessions,
                 SessionsAction::Create => ModalAction::CreateSession,
                 SessionsAction::Rename(id, name) => ModalAction::RenameSession(id, name),
             },
@@ -144,6 +183,19 @@ impl Modal {
                 RewindAction::None => ModalAction::None,
                 RewindAction::Close => ModalAction::Close,
                 RewindAction::Rewind(turn) => ModalAction::Rewind(turn),
+                RewindAction::EditAndFork(turn) => ModalAction::EditAndFork(turn),
+            },
+            Self::Jobs(modal) => match modal.handle_key(key) {
+                JobsAction::None => ModalAction::None,
+                JobsAction::Close => ModalAction::Close,
+                JobsAction::Kill(id) => ModalAction::KillJob(id),
+                JobsAction::Refresh => ModalAction::RefreshJobs,
+            },
+            Self::Memory(modal) => match modal.handle_key(key) {
+                MemoryAction::None => ModalAction::None,
+                MemoryAction::Close => ModalAction::Close,
+                MemoryAction::Delete { name, scope } => ModalAction::DeleteMemory { name, scope },
+                MemoryAction::Save { name, content } => ModalAction::SaveMemory { name, content },
             },
             Self::Git(modal) => match modal.handle_key(key) {
                 GitAction::None => ModalAction::None,
@@ -170,9 +222,29 @@ impl Modal {
                 SetupAction::None => ModalAction::None,
                 SetupAction::Close => ModalAction::Close,
                 SetupAction::Back => ModalAction::Back,
+                SetupAction::Logout(provider) => ModalAction::LogoutProvider(provider),
+                SetupAction::Accounts(provider) => {
+                    ModalAction::OpenAccounts(if provider.is_empty() {
+                        None
+                    } else {
+                        Some(provider)
+                    })
+                }
                 SetupAction::Commit(result) => ModalAction::CommitSetup(result),
             },
-            Self::Stats(modal) | Self::Changelog(modal) | Self::Diff(modal) => {
+            Self::Accounts(modal) => match modal.handle_key(key) {
+                AccountsAction::None => ModalAction::None,
+                AccountsAction::Close => ModalAction::Close,
+                other => ModalAction::Account(other),
+            },
+            Self::Stats(modal) => {
+                if modal.handle_key(key) {
+                    ModalAction::Close
+                } else {
+                    ModalAction::None
+                }
+            }
+            Self::Changelog(modal) | Self::Diff(modal) => {
                 if modal.handle_key(key) {
                     ModalAction::Close
                 } else {
@@ -205,11 +277,13 @@ impl Modal {
             Self::Peek(modal) => modal.view(width, rows, styles),
             Self::Help(modal) => modal.view(width, rows, styles),
             Self::Setup(modal) => modal.view(width, styles),
-            Self::Stats(modal) | Self::Changelog(modal) | Self::Diff(modal) => {
-                modal.view(width, rows, styles)
-            }
+            Self::Accounts(modal) => modal.view(width, styles),
+            Self::Stats(modal) => modal.view(width, rows, styles),
+            Self::Changelog(modal) | Self::Diff(modal) => modal.view(width, rows, styles),
             Self::Skills(modal) => modal.view(width, styles),
             Self::Mcp(modal) => modal.view(width, styles),
+            Self::Jobs(modal) => modal.view(width, styles),
+            Self::Memory(modal) => modal.view(width, styles),
         }
     }
 }
@@ -594,9 +668,12 @@ mod tests {
             ModalAction::Git(GitAction::Refresh)
         );
 
-        let mut stats = Modal::Stats(TextModal::new("Stats", vec!["a".into()], "esc"));
-        assert_eq!(stats.handle_key(key(KeyCode::Esc)), ModalAction::Close);
+        let mut stats = Modal::Stats(Box::new(StatsModal::new(
+            crate::panels::StatsData::default(),
+        )));
+        assert_eq!(stats.title(), "Stats");
         assert_eq!(stats.handle_key(key(KeyCode::Down)), ModalAction::None);
+        assert_eq!(stats.handle_key(key(KeyCode::Esc)), ModalAction::Close);
 
         let mut mcp = Modal::Mcp(McpModal::default());
         assert_eq!(mcp.handle_key(key(KeyCode::Esc)), ModalAction::Close);
@@ -668,5 +745,33 @@ mod tests {
         let mid_bottom_fg = buf[(rect.x + rect.width / 2, rect.y + rect.height - 1)].fg;
         assert_ne!(corner_fg, mid_bottom_fg);
         assert_eq!(corner_fg, styles.modal_border_glow(1.0).fg.unwrap());
+    }
+
+    #[test]
+    fn setup_logout_and_accounts_actions_dispatch() {
+        let options = crate::setup_modal::provider_options(None);
+        let mut modal = Modal::Setup(SetupModal::new(false, options, "deepseek"));
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('x'))),
+            ModalAction::LogoutProvider("deepseek".into())
+        );
+
+        let mut modal = Modal::Accounts(crate::panels::AccountsModal::new(
+            vec![crate::panels::AccountRow {
+                id: "work".into(),
+                provider: "deepseek".into(),
+                ..crate::panels::AccountRow::default()
+            }],
+            "deepseek",
+            true,
+        ));
+        assert_eq!(modal.title(), "Accounts");
+        assert_eq!(
+            modal.handle_key(key(KeyCode::Char('f'))),
+            ModalAction::Account(crate::panels::AccountsAction::ToggleFailover {
+                provider: "deepseek".into()
+            })
+        );
+        assert_eq!(modal.handle_key(key(KeyCode::Esc)), ModalAction::Close);
     }
 }

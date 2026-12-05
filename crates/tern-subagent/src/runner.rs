@@ -35,11 +35,12 @@ use tern_tools::{
 
 use crate::approvals::{ApprovalError, ApprovalQueue, ApprovalRequest};
 use crate::locks::{PathLocker, Workcopy};
+use crate::task_tool::{ParentContext, with_parent_context};
 use crate::tools_web::{TOOL_WEB_FETCH, TOOL_WEB_SEARCH, WebFetchTool, WebSearchTool};
 use crate::types::{
     AgentReport, Budget, Cancellation, Definition, EVENT_SUBAGENT_APPROVAL, EVENT_SUBAGENT_DELTA,
     EVENT_SUBAGENT_STEP, Event, STATUS_CANCELLED, STATUS_DONE, STATUS_FAILED, STATUS_LIMIT_REACHED,
-    STATUS_RUNNING, STATUS_WAITING_APPROVAL, Task,
+    STATUS_RUNNING, STATUS_WAITING_APPROVAL, SteeringQueue, Task,
 };
 
 /// Estimates the USD cost of one turn.
@@ -102,6 +103,8 @@ pub struct Runner {
     pub emit: Option<EventSink>,
     /// Status sink.
     pub on_status: Option<StatusSink>,
+    /// Optional steering queue fed by [`Manager::steer`](crate::Manager::steer).
+    pub steer: Option<Arc<SteeringQueue>>,
 }
 
 impl std::fmt::Debug for Runner {
@@ -142,6 +145,7 @@ impl Runner {
             cost_fn: None,
             emit: None,
             on_status: None,
+            steer: None,
         }
     }
 
@@ -320,6 +324,10 @@ impl Runner {
                 }
 
                 steps = step;
+                // Append user steering at the first safe boundary after it was
+                // queued: before the next model request, which also covers the
+                // moment right after a tool call completes.
+                self.apply_steering(&mut messages, &child, step, start);
                 self.set_status(STATUS_RUNNING, "");
                 self.emit(
                     Event::new(EVENT_SUBAGENT_STEP, &self.id)
@@ -419,9 +427,15 @@ impl Runner {
                     if call.function.name.is_empty() {
                         continue;
                     }
-                    let (result, output) = match self
-                        .execute_tool(cancel, &registry, call, &work_dir, start, step)
-                        .await
+                    let parent = ParentContext {
+                        parent_tool_call_id: call.id.clone(),
+                        depth: self.task.depth + 1,
+                    };
+                    let (result, output) = match with_parent_context(
+                        parent,
+                        self.execute_tool(cancel, &registry, call, &work_dir, start, step),
+                    )
+                    .await
                     {
                         Ok(result) => {
                             let output = result.output.clone();
@@ -696,6 +710,15 @@ impl Runner {
         let raw = parse_arguments(&call.function.arguments);
         let (path, command, detail) = tool_request_fields(tool.name(), &raw);
 
+        // A read-only definition may never run a mutating tool, even when no
+        // permission engine is attached to this runner.
+        if self.definition.read_only && !tool.is_read_only() {
+            return Ok(ToolResult::failure(format!(
+                "Permission denied: read-only agent cannot run {}",
+                tool.name()
+            )));
+        }
+
         if let Some(permission) = &self.permission {
             let mut request = CheckRequest::new(tool.name());
             request.is_read_only = tool.is_read_only();
@@ -846,6 +869,40 @@ impl Runner {
     fn append_child(&self, child: &Option<Session>, message: &Message, external: bool) {
         if let Some(child) = child {
             let _ = child.append_message_external(message.clone(), external);
+        }
+    }
+
+    /// Drains queued steering messages into the child conversation.
+    ///
+    /// Each message becomes a user turn prefixed with `[User steering]:`, is
+    /// persisted to the child session when one is attached, and emits a
+    /// [`EVENT_SUBAGENT_STEP`] event with `Steering: ...` as the detail so both
+    /// UIs can show it inline.
+    fn apply_steering(
+        &self,
+        messages: &mut Vec<Message>,
+        child: &Option<Session>,
+        step: usize,
+        start: Instant,
+    ) {
+        let Some(queue) = &self.steer else {
+            return;
+        };
+        for message in queue.drain() {
+            let user = Message::user(format!("[User steering]: {message}"));
+            messages.push(user.clone());
+            self.append_child(child, &user, false);
+            self.emit(
+                Event::new(EVENT_SUBAGENT_STEP, &self.id)
+                    .with_status(STATUS_RUNNING)
+                    .with_agent_type(&self.definition.name)
+                    .with_description(&self.task.description),
+                |event| {
+                    event.step = step;
+                    event.elapsed = start.elapsed();
+                    event.detail = format!("Steering: {message}");
+                },
+            );
         }
     }
 
@@ -1236,6 +1293,133 @@ pub fn duration_to_nanos(duration: Duration) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    use tern_provider::{MockProvider, StreamEvent};
+
+    #[derive(Clone)]
+    struct CaptureTool {
+        seen: Arc<Mutex<Option<ParentContext>>>,
+        read_only: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CaptureTool {
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+
+        fn description(&self) -> &'static str {
+            "records the parent context"
+        }
+
+        fn parameters_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolResult, ToolError> {
+            *self.seen.lock().unwrap() = Some(crate::task_tool::parent_context());
+            Ok(ToolResult::new("captured"))
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_installs_parent_context_for_tool_calls() {
+        let seen = Arc::new(Mutex::new(None));
+        let registry = Registry::empty();
+        registry.register(Arc::new(CaptureTool {
+            seen: Arc::clone(&seen),
+            read_only: true,
+        }));
+
+        let provider = Arc::new(MockProvider::new());
+        provider.queue_script(vec![
+            StreamEvent::ToolCallDone {
+                index: 0,
+                id: "call-42".to_string(),
+                name: "capture".to_string(),
+                arguments: "{}".to_string(),
+            },
+            StreamEvent::Done {
+                finish_reason: Some("tool_calls".to_string()),
+            },
+        ]);
+        provider.queue_script(vec![
+            StreamEvent::TextDelta("done".to_string()),
+            StreamEvent::Done {
+                finish_reason: Some("stop".to_string()),
+            },
+        ]);
+
+        let mut definition = crate::manager::find_definition(
+            &crate::types::builtin_definitions(),
+            crate::types::AGENT_GENERAL,
+        )
+        .unwrap();
+        definition.tools = vec!["capture".to_string()];
+        let task = Task::new("context", "capture", crate::types::AGENT_GENERAL).with_depth(2);
+        let mut runner = Runner::new("agent-1", definition, task);
+        runner.provider = Some(provider);
+        runner.registry = Some(registry);
+        runner.max_steps = 4;
+
+        let report = Arc::new(runner).run(Cancellation::new(), None).await;
+        assert_eq!(report.status, STATUS_DONE, "{}", report.error);
+
+        let context = seen.lock().unwrap().clone().expect("tool must run");
+        assert_eq!(context.parent_tool_call_id, "call-42");
+        assert_eq!(
+            context.depth, 3,
+            "a child of a depth-2 runner must be installed at depth 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_definition_denies_mutating_tool_without_permission_engine() {
+        let seen = Arc::new(Mutex::new(None));
+        let registry = Registry::empty();
+        registry.register(Arc::new(CaptureTool {
+            seen: Arc::clone(&seen),
+            read_only: false,
+        }));
+
+        let mut definition = crate::manager::find_definition(
+            &crate::types::builtin_definitions(),
+            crate::types::AGENT_GENERAL,
+        )
+        .unwrap();
+        definition.read_only = true;
+        let runner = Runner::new(
+            "agent-1",
+            definition,
+            Task::new("deny", "capture", crate::types::AGENT_GENERAL),
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let call = ToolCall::function("call-1", "capture", "{}");
+        let result = runner
+            .execute_tool(
+                &Cancellation::new(),
+                &registry,
+                &call,
+                dir.path(),
+                Instant::now(),
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(
+            result.output.contains("read-only agent"),
+            "{}",
+            result.output
+        );
+        assert!(seen.lock().unwrap().is_none(), "the tool must not execute");
+    }
 
     #[test]
     fn estimates_tokens_from_content() {

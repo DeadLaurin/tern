@@ -244,13 +244,7 @@ fn read_only_sed(args: &[String]) -> bool {
             // A script file cannot be inspected from here; reject rather than
             // risk allowing w/W/e commands hidden inside it.
             return false;
-        } else if arg == "-i"
-            || arg.starts_with("-i.")
-            || arg == "--in-place"
-            || arg.starts_with("--in-place=")
-        {
-            return false;
-        } else if arg.starts_with("--in-place") {
+        } else if arg == "-i" || arg.starts_with("-i.") || arg.starts_with("--in-place") {
             return false;
         } else if arg.starts_with('-') && arg != "-" {
             // Short flag cluster. Any "i" means in-place editing (-i, -ni,
@@ -361,11 +355,11 @@ fn sed_chunk_unsafe(chunk: &str) -> bool {
         let trimmed = trim_chars(current);
         if trimmed.first() == Some(&',') {
             let second = trim_chars(&trimmed[1..]);
-            if let Some(rest2) = skip_sed_address(second) {
-                if rest2.len() != second.len() {
-                    current = rest2;
-                    continue;
-                }
+            if let Some(rest2) = skip_sed_address(second)
+                && rest2.len() != second.len()
+            {
+                current = rest2;
+                continue;
             }
         }
     }
@@ -639,13 +633,10 @@ fn read_only_git(args: &[String]) -> bool {
                         | "--show-origin"
                         | "--show-scope"
                         | "--name-only"
-                ) {
+                ) || arg.starts_with("--get")
+                {
                     read = true;
-                } else if arg.starts_with("--get") {
-                    read = true;
-                } else if arg.starts_with('-') {
-                    return false;
-                } else if !read {
+                } else if arg.starts_with('-') || !read {
                     return false;
                 }
             }
@@ -675,10 +666,21 @@ fn dangerous_git_option(arg: &str) -> bool {
         "--filters",
         "--textconv",
         "--ext-diff",
+        "--pager",
     ];
-    DANGEROUS
+    if DANGEROUS
         .iter()
         .any(|name| arg == *name || arg.starts_with(&format!("{name}=")))
+    {
+        return true;
+    }
+    // `git grep -O<command>` / `-O <command>` opens the matched file in an
+    // arbitrary pager command (equivalent to `--open-files-in-pager`), so it
+    // executes shell code. Reject the whole `-O...` short-option family.
+    if !arg.starts_with("--") && (arg == "-O" || arg.starts_with("-O")) {
+        return true;
+    }
+    false
 }
 
 /// Allows only genuinely non-executing `go` inspection subcommands.
@@ -943,6 +945,14 @@ mod tests {
             "git diff --ext-diff",
             "git cat-file --filters HEAD:file",
             "git show --textconv HEAD:file",
+            "git grep -O'sh -c id' foo",
+            "git grep -Osh foo",
+            "git grep -O id foo",
+            "git grep -Osh -c id foo",
+            "git grep --open-files-in-pager=sh foo",
+            "git grep --open-files-in-pager sh foo",
+            "git --pager=evil status",
+            "git --pager evil status",
         ];
         for command in rejected {
             assert!(

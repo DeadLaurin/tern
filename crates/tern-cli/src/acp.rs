@@ -13,7 +13,9 @@ use tern_provider::Provider;
 use tokio_util::sync::CancellationToken;
 
 use crate::Env;
-use crate::provider_factory::{build_provider, is_loopback_base_url, provider_needs_no_key};
+use crate::provider_factory::{
+    build_provider_with_config_dir, is_loopback_base_url, provider_needs_no_key,
+};
 use crate::runtime::{Runtime, RuntimeOptions, resolve_config_api_key};
 
 #[derive(Default)]
@@ -97,8 +99,13 @@ pub async fn prepare(
     }
     let provider = match provider {
         Some(provider) => provider,
-        None => build_provider(&config),
+        None => build_provider_with_config_dir(&config, Some(&env.config_dir)),
     };
+    // Capture the active provider and its priced model catalog before the
+    // config is moved into the runtime, so ACP hosts can advertise every
+    // model and attribute `session/stats` to the right provider.
+    let provider_name = config.provider.clone();
+    let priced_models = config.pricing.keys().cloned().collect::<Vec<_>>();
     let slot = Arc::new(HandlerSlot::default());
     let runtime = Runtime::build(RuntimeOptions {
         config: config.clone(),
@@ -124,6 +131,8 @@ pub async fn prepare(
             .with_session(runtime.session.clone())
             .with_session_store(runtime.session_store.clone())
             .with_provider(runtime.provider.clone())
+            .with_provider_name(provider_name)
+            .with_priced_models(priced_models)
             .with_on_permission_change(Arc::new(move |engine| {
                 subagents_for_mode.set_permission(Some(engine.clone()));
             })),

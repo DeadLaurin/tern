@@ -21,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Env;
 use crate::cli::{Cli, OutputFormat};
-use crate::provider_factory::{build_provider, is_loopback_base_url, provider_needs_no_key};
+use crate::provider_factory::{
+    build_provider_with_config_dir, is_loopback_base_url, provider_needs_no_key,
+};
 use crate::runtime::{Runtime, RuntimeOptions, resolve_config_api_key};
 use crate::update::build_update_checker;
 
@@ -278,7 +280,7 @@ pub async fn run_default(cli: Cli, env: Env, out: &mut dyn Write, err: &mut dyn 
         }
     }
 
-    let provider = build_provider(&config);
+    let provider = build_provider_with_config_dir(&config, Some(&env.config_dir));
 
     if cli.rpc {
         return run_rpc(config, env, provider, err).await;
@@ -532,6 +534,7 @@ async fn run_interactive(
         &store,
         &env.work_dir,
         &config.model,
+        &config.provider,
         cli.flags.resume.as_deref(),
         cli.flags.continue_session,
     ) {
@@ -578,10 +581,7 @@ async fn run_interactive(
         theme: Some(theme),
         no_color: no_color(),
         needs_setup,
-        models: vec![tern_tui::ModelChoice {
-            context: capabilities.context_window,
-            ..tern_tui::ModelChoice::new(config.model.clone())
-        }],
+        models: Vec::new(),
         commands,
         skills,
         context_window: capabilities.context_window,

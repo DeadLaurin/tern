@@ -36,6 +36,10 @@ pub const MAX_READ_FILE_BYTES: u64 = 20 << 20;
 pub const MAX_EDIT_FILE_BYTES: u64 = 10 << 20;
 /// Maximum number of bytes grep will load per file.
 pub const MAX_GREP_FILE_BYTES: u64 = 20 << 20;
+/// Maximum number of candidate files grep collects before it stops walking.
+/// This bounds memory on very large trees; matches from the first files found
+/// are still returned.
+pub const MAX_GREP_CANDIDATES: usize = 50_000;
 /// Maximum number of bytes of unified diff attached to a result.
 pub const MAX_DIFF_BYTES: usize = 256 << 10;
 
@@ -147,6 +151,20 @@ fn read_bytes(tool: &str, path: &Path, max: u64) -> Result<Vec<u8>, ToolError> {
     read_regular_file_capped(path, max, false)
         .map(|(data, _)| data)
         .map_err(|err| ToolError::from_safepath(tool, path, err))
+}
+
+/// Decodes editable file content strictly.
+///
+/// Editing through `String::from_utf8_lossy` would silently rewrite every
+/// invalid byte as U+FFFD and corrupt the file, so invalid UTF-8 is refused
+/// with an actionable error instead.
+fn decode_editable_text(tool: &str, data: &[u8]) -> Result<String, ToolError> {
+    String::from_utf8(data.to_vec()).map_err(|_| {
+        ToolError::new(
+            tool,
+            "file is not valid UTF-8; use bash or convert encoding before editing",
+        )
+    })
 }
 
 /// Detects binary content the same way Go's tools do: a NUL byte in the first
@@ -607,7 +625,7 @@ impl Tool for EditTool {
 
         let absolute = resolve_path(TOOL_EDIT, ctx, &args.path)?;
         let original = read_bytes(TOOL_EDIT, &absolute, MAX_EDIT_FILE_BYTES)?;
-        let content = String::from_utf8_lossy(&original).into_owned();
+        let content = decode_editable_text(TOOL_EDIT, &original)?;
         let crlf = file_uses_crlf(&content);
         let old = normalize_eol(&args.old_string, crlf);
         let new_text = normalize_eol(&args.new_string, crlf);
@@ -747,7 +765,7 @@ impl Tool for MultiEditTool {
 
         let absolute = resolve_path(TOOL_MULTI_EDIT, ctx, &args.path)?;
         let original = read_bytes(TOOL_MULTI_EDIT, &absolute, MAX_EDIT_FILE_BYTES)?;
-        let original_text = String::from_utf8_lossy(&original).into_owned();
+        let original_text = decode_editable_text(TOOL_MULTI_EDIT, &original)?;
         let crlf = file_uses_crlf(&original_text);
         let display = display_path(ctx, &absolute);
         let mut content = original_text.clone();
@@ -972,13 +990,18 @@ impl GlobTool {
 
 fn walk_builder(base: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(base);
+    // Honour every ignore source, exactly like `tern_context::index_repo` and
+    // the documented grep/glob behaviour. `require_git(false)` keeps
+    // `.gitignore` rules effective outside a real checkout, so ignored build
+    // output such as `target/` is never searched.
     builder
         .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .ignore(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
         .parents(false)
+        .require_git(false)
         .follow_links(false);
     builder.filter_entry(|entry| {
         entry.depth() == 0 || !matches!(entry.file_name().to_str(), Some(".git" | "node_modules"))
@@ -1238,6 +1261,9 @@ impl GrepTool {
                 continue;
             }
             files.push(path.to_path_buf());
+            if files.len() >= MAX_GREP_CANDIDATES {
+                break;
+            }
         }
         files.sort();
         Ok(files)
@@ -1744,6 +1770,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edit_and_multi_edit_reject_non_utf8_files() {
+        let dir = workspace();
+        let path = dir.path().join("latin1.txt");
+        // 0xFF is never a valid UTF-8 byte; lossy decoding would corrupt it.
+        fs::write(&path, [b'c', b'a', b'f', 0xFF, b'\n']).unwrap();
+        let original = fs::read(&path).unwrap();
+        let ctx = ctx_for(dir.path());
+
+        let err = run_tool(
+            &EditTool::new(),
+            &ctx,
+            json!({"path": "latin1.txt", "old_string": "caf", "new_string": "CAF"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let err = run_tool(
+            &MultiEditTool::new(),
+            &ctx,
+            json!({"path": "latin1.txt", "edits": [{"old_string": "caf", "new_string": "CAF"}]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
     async fn ls_lists_sorts_and_filters() {
         let dir = workspace();
         write_file(&dir.path().join("b.txt"), "bbbbb");
@@ -2131,5 +2187,30 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn grep_and_glob_skip_gitignored_directories() {
+        let dir = workspace();
+        write_file(&dir.path().join(".gitignore"), "/target/\n");
+        write_file(
+            &dir.path().join("target/foo.rs"),
+            "needle in build output\n",
+        );
+        write_file(&dir.path().join("src/main.rs"), "needle in source\n");
+        let ctx = ctx_for(dir.path());
+
+        let res = run_tool(&GrepTool::new(), &ctx, json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert!(res.output.contains("src/main.rs"), "{}", res.output);
+        assert!(!res.output.contains("target/"), "{}", res.output);
+        assert!(!res.output.contains("build output"), "{}", res.output);
+
+        let res = run_tool(&GlobTool::new(), &ctx, json!({"pattern": "**/*.rs"}))
+            .await
+            .unwrap();
+        assert!(res.output.contains("src/main.rs"), "{}", res.output);
+        assert!(!res.output.contains("target/"), "{}", res.output);
     }
 }

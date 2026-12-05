@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use tern_permission::Mode;
-use tern_provider::{ChatRequest, marshal_canonical_request, system_tools_hash};
+use tern_provider::{ChatRequest, Role, marshal_canonical_request, system_tools_hash};
 use tern_session::{SessionMeta, Store, SubagentLink};
 use tern_subagent::{
     AGENT_EXPLORE, AGENT_GENERAL, AGENT_RESEARCH, ApprovalQueue, ApprovalRequest,
@@ -19,7 +19,7 @@ use tern_subagent::{
     STATUS_FAILED, STATUS_LIMIT_REACHED, STATUS_QUEUED, Task, TaskTool, builtin_definitions,
     with_depth, with_parent_tool_call_id,
 };
-use tern_tools::{Tool, ToolContext, ToolError, ToolResult, WriteTool};
+use tern_tools::{Registry, Tool, ToolContext, ToolError, ToolResult, WriteTool};
 
 use common::{
     call, call_id, controlled, engine, manager_with, mock_manager, read_file, text_script,
@@ -27,7 +27,257 @@ use common::{
 };
 
 // ---------------------------------------------------------------------------
-// definitions and loader
+// direct steering
+// ---------------------------------------------------------------------------
+
+/// A tool that parks until the test releases it, so steering can be queued
+/// while the agent is still mid-run.
+#[derive(Debug)]
+struct WaitTool {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Tool for WaitTool {
+    fn name(&self) -> &'static str {
+        "wait"
+    }
+
+    fn description(&self) -> &'static str {
+        "Wait until released."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolResult, ToolError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(ToolResult::new("released"))
+    }
+}
+
+#[tokio::test]
+async fn steer_delivers_a_user_message_to_a_running_agent() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let events = Arc::new(Mutex::new(Vec::new()));
+
+    let scripts = vec![
+        tool_script(&[call("wait", json!({}))], "waiting", usage(1, 1, 1)),
+        text_script("done", usage(1, 1, 1)),
+    ];
+    let definition = tern_subagent::Definition {
+        name: AGENT_GENERAL.to_string(),
+        description: "steering test agent".to_string(),
+        system_prompt: "You are a test agent.".to_string(),
+        tools: vec!["wait".to_string()],
+        ..tern_subagent::Definition::default()
+    };
+    let registry = Registry::empty();
+    registry.register(Arc::new(WaitTool {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+    let events_sink = Arc::clone(&events);
+    let (manager, mock) = mock_manager(dir.path(), scripts, move |cfg| {
+        cfg.definitions = vec![definition];
+        cfg.registry = Some(registry);
+        cfg.emit = Some(Arc::new(move |event: Event| {
+            events_sink.lock().unwrap().push(event);
+        }));
+    });
+
+    let run = common::spawn_run(
+        &manager,
+        CancellationToken::new(),
+        Task::new("steer mid-run", "do the work", AGENT_GENERAL),
+    );
+    started.notified().await;
+    assert!(manager.is_active("agent-1"));
+    assert!(manager.steer("agent-1", "  focus on the parser  "));
+    assert!(manager.send_message("agent-1", "and keep it small"));
+    assert!(!manager.steer("agent-1", "   "));
+    assert!(!manager.steer("missing", "nope"));
+    release.notify_one();
+
+    let report = run.await.unwrap();
+    assert_eq!(report.status, STATUS_DONE, "{report:?}");
+    assert!(!manager.is_active("agent-1"));
+
+    let requests = mock.requests();
+    assert!(requests.len() >= 2, "expected a second model step");
+    let second = &requests[1];
+    assert!(
+        second.messages.iter().any(|message| {
+            message.role == Role::User
+                && message
+                    .content
+                    .contains("[User steering]: focus on the parser")
+        }),
+        "steering missing from the next request: {:?}",
+        second.messages
+    );
+    assert!(
+        second.messages.iter().any(|message| {
+            message.role == Role::User
+                && message
+                    .content
+                    .contains("[User steering]: and keep it small")
+        }),
+        "second steering missing from the next request"
+    );
+
+    let saw_event = events.lock().unwrap().iter().any(|event| {
+        event.event_type == tern_subagent::EVENT_SUBAGENT_STEP
+            && event.detail == "Steering: focus on the parser"
+    });
+    assert!(saw_event, "no steering step event was emitted");
+    manager.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// isolated agents and git worktrees
+// ---------------------------------------------------------------------------
+
+/// Runs `git -C dir args...`, returning stdout or panicking with stderr.
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Creates a temporary git repository with one committed file.
+fn init_repo(dir: &std::path::Path) {
+    write_file(&dir.join("a.txt"), "old\n");
+    git(dir, &["init"]);
+    git(dir, &["add", "a.txt"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Tern Test",
+            "commit",
+            "-m",
+            "init",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn clean_worktree_is_removed_after_the_run() {
+    let dir = tempfile::TempDir::new().unwrap();
+    init_repo(dir.path());
+    let scripts = vec![text_script("nothing to change", usage(1, 1, 1))];
+    let (manager, _mock) = mock_manager(dir.path(), scripts, |_| {});
+
+    let report = manager
+        .run(
+            &CancellationToken::new(),
+            Task::new("clean", "look around", AGENT_GENERAL).with_isolation("worktree"),
+        )
+        .await;
+    assert_eq!(report.status, STATUS_DONE, "{report:?}");
+    assert!(report.worktree_path.is_empty(), "{report:?}");
+    assert!(!report.summary.contains("[Worktree changes"));
+
+    let worktrees = git(dir.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        worktrees.matches("worktree ").count(),
+        1,
+        "clean worktree was not removed:\n{worktrees}"
+    );
+    assert!(!worktrees.contains("tern-wt-"), "{worktrees}");
+    assert_eq!(read_file(&dir.path().join("a.txt")), "old\n");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn dirty_worktree_is_retained_and_isolated_from_the_checkout() {
+    let dir = tempfile::TempDir::new().unwrap();
+    init_repo(dir.path());
+    let scripts = vec![
+        tool_script(
+            &[call(
+                "write",
+                json!({"path": "added.txt", "content": "added\n"}),
+            )],
+            "",
+            usage(1, 1, 1),
+        ),
+        text_script("wrote a file", usage(1, 1, 1)),
+    ];
+    let (manager, _mock) = mock_manager(dir.path(), scripts, |_| {});
+
+    let report = manager
+        .run(
+            &CancellationToken::new(),
+            Task::new("dirty", "add a file", AGENT_GENERAL)
+                .with_tools(["write"])
+                .with_isolation("worktree"),
+        )
+        .await;
+    assert_eq!(report.status, STATUS_DONE, "{report:?}");
+    assert!(!report.worktree_path.is_empty(), "{report:?}");
+    let worktree = std::path::PathBuf::from(&report.worktree_path);
+    assert!(worktree.join("added.txt").exists());
+    assert!(!dir.path().join("added.txt").exists());
+    assert_eq!(read_file(&dir.path().join("a.txt")), "old\n");
+    assert!(
+        report.summary.contains("[Worktree changes in"),
+        "{report:?}"
+    );
+    assert_eq!(report.files_changed, vec!["added.txt".to_string()]);
+
+    // The main checkout is untouched, and the worktree is registered.
+    let status = git(dir.path(), &["status", "--porcelain"]);
+    assert!(status.is_empty(), "main checkout is dirty:\n{status}");
+    let worktrees = git(dir.path(), &["worktree", "list", "--porcelain"]);
+    assert!(worktrees.contains("tern-wt-agent-1"), "{worktrees}");
+
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["worktree", "remove", "--force"])
+        .arg(&worktree)
+        .status();
+    let _ = std::fs::remove_dir_all(&worktree);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn worktree_isolation_outside_git_fails_cleanly() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (manager, mock) = mock_manager(dir.path(), vec![], |_| {});
+    let report = manager
+        .run(
+            &CancellationToken::new(),
+            Task::new("outside git", "edit", AGENT_GENERAL).with_isolation("worktree"),
+        )
+        .await;
+    assert_eq!(report.status, STATUS_FAILED, "{report:?}");
+    assert!(report.error.contains("git repository"), "{report:?}");
+    assert_eq!(mock.calls(), 0, "agent ran despite failed isolation");
+    manager.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// definitions and loader (continued)
 // ---------------------------------------------------------------------------
 
 #[test]

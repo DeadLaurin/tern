@@ -59,8 +59,11 @@ use tern_agent::{
     StopReason, TurnResult, cache_hit_rate,
 };
 use tern_permission::{Engine, Mode, Policy};
-use tern_provider::{ContentPart, DEFAULT_CONTEXT_WINDOW, ImageUrl, Provider, Usage};
-use tern_session::{AggregateStats, Session, SessionMeta, Store};
+use tern_provider::{
+    ContentPart, DEFAULT_CONTEXT_WINDOW, ImageUrl, Provider, RemoteModel, Usage,
+    fallback_models_for_provider,
+};
+use tern_session::{AggregateStats, Session, SessionMeta, Store, infer_provider_from_model};
 
 use crate::protocol::{
     AgentCapabilities, AgentInfo, CODE_INTERNAL_ERROR, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
@@ -86,6 +89,92 @@ pub fn available_models() -> Vec<ModelInfo> {
             description: "Higher-reasoning DeepSeek model".to_string(),
         },
     ]
+}
+
+/// Models tern advertises for one configured provider.
+///
+/// DeepSeek keeps the stable Go-compatible catalog. Every other provider uses
+/// its curated fallback list, so ACP hosts see the models that provider can
+/// actually run instead of only DeepSeek names.
+pub fn available_catalogs(provider: &str) -> Vec<ModelInfo> {
+    available_catalogs_with(provider, None, &[])
+}
+
+/// Builds a provider's model catalog, including the active model and any
+/// configured pricing entries.
+pub fn available_catalogs_with(
+    provider: &str,
+    current_model: Option<&str>,
+    priced_models: &[String],
+) -> Vec<ModelInfo> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let mut models = if provider.is_empty() || provider == "deepseek" {
+        available_models()
+    } else {
+        let fallback = fallback_models_for_provider(&provider)
+            .into_iter()
+            .map(model_info_from_remote)
+            .collect::<Vec<_>>();
+        if fallback.is_empty() {
+            available_models()
+        } else {
+            fallback
+        }
+    };
+
+    // Configured prices (including tern's DeepSeek defaults) only belong in
+    // the catalog when the active provider is DeepSeek. A Claude/OpenAI
+    // session must never advertise DeepSeek model ids it cannot run.
+    if provider.is_empty() || provider == "deepseek" {
+        for model in priced_models {
+            push_unique_model(
+                &mut models,
+                ModelInfo {
+                    model_id: model.clone(),
+                    name: model.clone(),
+                    description: String::new(),
+                },
+            );
+        }
+    }
+    if let Some(model) = current_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        push_unique_model(
+            &mut models,
+            ModelInfo {
+                model_id: model.to_string(),
+                name: model.to_string(),
+                description: String::new(),
+            },
+        );
+    }
+    models
+}
+
+fn model_info_from_remote(model: RemoteModel) -> ModelInfo {
+    let name = if model.name.trim().is_empty() {
+        model.id.clone()
+    } else {
+        model.name
+    };
+    let description = if model.context_length > 0 {
+        format!("{}k context window", model.context_length.div_ceil(1000))
+    } else {
+        String::new()
+    };
+    ModelInfo {
+        model_id: model.id,
+        name,
+        description,
+    }
+}
+
+fn push_unique_model(models: &mut Vec<ModelInfo>, model: ModelInfo) {
+    if !models.iter().any(|info| info.model_id == model.model_id) {
+        models.push(model);
+    }
 }
 
 /// Permission modes tern advertises to ACP hosts.
@@ -167,6 +256,10 @@ pub struct Options {
     pub context_window: Option<usize>,
     /// Models advertised in session state.
     pub models: Vec<ModelInfo>,
+    /// Configured provider name used to build the model catalog.
+    pub provider_name: Option<String>,
+    /// Models with configured pricing; always included in the catalog.
+    pub priced_models: Vec<String>,
     /// Modes advertised in session state.
     pub modes: Vec<ModeInfo>,
     /// Optional callback invoked whenever `session/set_mode` updates permissions.
@@ -185,6 +278,8 @@ impl Default for Options {
             provider: None,
             context_window: None,
             models: available_models(),
+            provider_name: None,
+            priced_models: Vec::new(),
             modes: available_modes(),
             on_permission_change: None,
         }
@@ -203,6 +298,8 @@ impl std::fmt::Debug for Options {
             .field("has_provider", &self.provider.is_some())
             .field("context_window", &self.context_window)
             .field("models", &self.models.len())
+            .field("provider_name", &self.provider_name)
+            .field("priced_models", &self.priced_models.len())
             .field("modes", &self.modes.len())
             .finish()
     }
@@ -262,6 +359,28 @@ impl Options {
         self
     }
 
+    /// Sets the configured provider used to build the advertised model catalog.
+    pub fn with_provider_name(mut self, provider_name: impl Into<String>) -> Self {
+        self.provider_name = Some(provider_name.into());
+        self
+    }
+
+    /// Registers models with configured pricing so they stay selectable.
+    pub fn with_priced_models<I, S>(mut self, models: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.priced_models = models.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Replaces the advertised model catalog.
+    pub fn with_models(mut self, models: Vec<ModelInfo>) -> Self {
+        self.models = models;
+        self
+    }
+
     /// Registers a callback invoked whenever `session/set_mode` updates the
     /// permission engine (e.g. to keep a sub-agent manager in sync).
     pub fn with_on_permission_change(
@@ -313,6 +432,8 @@ struct Inner {
     provider: Option<Arc<dyn Provider>>,
     context_window: Option<usize>,
     models: Vec<ModelInfo>,
+    provider_name: Option<String>,
+    priced_models: Vec<String>,
     modes: Vec<ModeInfo>,
     version: String,
     explicit_work_dir: bool,
@@ -344,6 +465,50 @@ impl Inner {
         self.session()
             .map(|session| session.id().to_string())
             .unwrap_or_default()
+    }
+
+    fn active_model(&self) -> Option<String> {
+        let model = self.agent().map(|agent| agent.model()).unwrap_or_default();
+        let model = model.trim();
+        if !model.is_empty() {
+            return Some(model.to_string());
+        }
+        self.session().and_then(|session| {
+            let model = session.meta().model.trim();
+            (!model.is_empty()).then(|| model.to_string())
+        })
+    }
+
+    fn active_provider(&self) -> Option<String> {
+        if let Some(provider) = self
+            .provider_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+        {
+            return Some(provider.to_string());
+        }
+        if let Some(provider) = self.session().and_then(|session| {
+            let provider = session.provider();
+            let provider = provider.trim();
+            if !provider.is_empty() {
+                return Some(provider.to_string());
+            }
+            let resolved = session.meta().resolved_provider().trim();
+            (resolved != "other").then(|| resolved.to_string())
+        }) {
+            return Some(provider);
+        }
+        if let Some(model) = self.active_model() {
+            let inferred = infer_provider_from_model(&model);
+            if inferred != "other" {
+                return Some(inferred.to_string());
+            }
+        }
+        self.provider
+            .as_ref()
+            .map(|provider| provider.name().trim().to_string())
+            .filter(|name| !name.is_empty() && name != "provider")
     }
 
     fn permissions(&self) -> Arc<Engine> {
@@ -479,7 +644,35 @@ impl Inner {
 
     fn session_state(&self) -> SessionState {
         let model = self.agent().map(|agent| agent.model()).unwrap_or_default();
-        let mut models = self.models.clone();
+        let provider = self.active_provider();
+        let mut models = match provider.as_deref() {
+            Some(provider) if !provider.eq_ignore_ascii_case("deepseek") => {
+                let mut catalog =
+                    available_catalogs_with(provider, Some(model.as_str()), &self.priced_models);
+                // Preserve explicitly configured catalogs while still
+                // surfacing the active provider's fallback models.
+                if self.models != available_models() {
+                    for info in &self.models {
+                        push_unique_model(&mut catalog, info.clone());
+                    }
+                }
+                catalog
+            }
+            _ => {
+                let mut catalog = self.models.clone();
+                for priced in &self.priced_models {
+                    push_unique_model(
+                        &mut catalog,
+                        ModelInfo {
+                            model_id: priced.clone(),
+                            name: priced.clone(),
+                            description: String::new(),
+                        },
+                    );
+                }
+                catalog
+            }
+        };
         if !model.is_empty() && !models.iter().any(|info| info.model_id == model) {
             models.push(ModelInfo {
                 model_id: model.clone(),
@@ -578,6 +771,8 @@ impl Server {
                 provider: options.provider,
                 context_window: options.context_window,
                 models: options.models,
+                provider_name: options.provider_name,
+                priced_models: options.priced_models,
                 modes: options.modes,
                 version: options.version,
                 explicit_work_dir,
@@ -700,13 +895,18 @@ impl Server {
             .write()
             .unwrap_or_else(|err| err.into_inner()) = Some(sender.clone());
 
-        // Poll the writer concurrently with the reader: notifications and
-        // responses are queued from agent callbacks (which are synchronous)
-        // and drained here.
+        // Poll the writer concurrently with the reader. A shared child token
+        // links both halves: a broken stdout pipe cancels the reader instead of
+        // leaving `tern acp` blocked on stdin forever, and cancellation of the
+        // server token tears down both.
+        let io_cancel = ctx.child_token();
+        let read_cancel = io_cancel.clone();
+        let write_cancel = io_cancel.clone();
         let mut input = input;
         let (read_result, write_result) = tokio::join!(
             async {
-                let result = self.read_loop(&ctx, &mut input).await;
+                let result = self.read_loop(&read_cancel, &mut input).await;
+                read_cancel.cancel();
                 // Cancel any in-flight prompt and let it send its final
                 // response before the writer is closed.
                 self.inner.shutdown().await;
@@ -718,7 +918,15 @@ impl Server {
                 drop(sender);
                 result
             },
-            write_loop(output, receiver),
+            async {
+                let result = write_loop(output, receiver).await;
+                if result.is_err() {
+                    // EPIPE (or any writer failure) must stop the read loop
+                    // promptly rather than hanging until the host closes stdin.
+                    write_cancel.cancel();
+                }
+                result
+            },
         );
 
         self.inner.serving.store(false, Ordering::Release);
@@ -732,22 +940,40 @@ impl Server {
     where
         R: AsyncBufRead + Unpin,
     {
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
-            line.clear();
-            let read = tokio::select! {
+            let outcome = tokio::select! {
                 () = ctx.cancelled() => return Ok(()),
-                result = input.read_line(&mut line) => result?,
+                result = read_bounded_line(input, &mut line, MAX_REQUEST_BYTES) => result?,
             };
-            if read == 0 {
-                let tail = line.trim();
-                if !tail.is_empty() {
-                    self.dispatch_line(tail).await;
+            match outcome {
+                BoundedLine::Eof => return Ok(()),
+                BoundedLine::Oversized => {
+                    self.inner.respond_error(
+                        Value::Null,
+                        CODE_PARSE_ERROR,
+                        format!("acp: request exceeds {MAX_REQUEST_BYTES} bytes"),
+                    );
+                    continue;
                 }
-                return Ok(());
+                BoundedLine::Line => {}
             }
-            let message = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // Decode lossily so one bad byte can never take the server down;
+            // invalid UTF-8 is reported as a normal JSON-RPC parse error.
+            let lossy = String::from_utf8_lossy(&line);
+            let message = lossy.trim();
             if message.is_empty() {
+                continue;
+            }
+            if std::str::from_utf8(&line).is_err() {
+                self.inner.respond_error(
+                    Value::Null,
+                    CODE_PARSE_ERROR,
+                    "acp: request is not valid UTF-8",
+                );
                 continue;
             }
             self.dispatch_line(message).await;
@@ -875,6 +1101,7 @@ impl Server {
                 };
                 match store.create(SessionMeta {
                     model: agent.model(),
+                    provider: self.inner.active_provider().unwrap_or_default(),
                     work_dir,
                     ..SessionMeta::default()
                 }) {
@@ -1067,6 +1294,9 @@ impl Server {
             .as_ref()
             .and_then(|store| store.stats().ok())
             .map(|stats| aggregate_stats_json(&stats));
+        let session_breakdown = session
+            .as_ref()
+            .and_then(|session| serde_json::to_value(session.breakdown()).ok());
         let hit_rate = usage_cache_hit_rate(&usage);
         let result = SessionStatsResult {
             session_id: self.inner.session_id(),
@@ -1076,6 +1306,9 @@ impl Server {
             context_tokens,
             context_window: self.inner.context_window(),
             store,
+            provider: self.inner.active_provider(),
+            model: self.inner.active_model(),
+            session_breakdown,
         };
         self.inner.respond_typed(id, &result);
     }
@@ -1368,6 +1601,67 @@ fn decode_permission(message: RpcIncoming) -> Result<bool, AgentError> {
     Ok(result.outcome.option_id.starts_with("allow"))
 }
 
+/// Largest accepted JSON-RPC line (16 MiB).
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Outcome of reading one bounded request line.
+enum BoundedLine {
+    /// A complete line (possibly without a trailing newline at EOF).
+    Line,
+    /// The line exceeded the configured cap and its bytes were discarded.
+    Oversized,
+    /// Input ended before any byte of a new line was read.
+    Eof,
+}
+
+/// Reads one newline-terminated line without ever buffering more than `max`
+/// bytes. Oversized input is consumed and discarded so the next line resyncs.
+async fn read_bounded_line<R>(
+    input: &mut R,
+    out: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    out.clear();
+    let mut any = false;
+    let mut oversized = false;
+    loop {
+        let available = input.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if oversized {
+                BoundedLine::Oversized
+            } else if any {
+                BoundedLine::Line
+            } else {
+                BoundedLine::Eof
+            });
+        }
+        any = true;
+        let (take, done) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(position) => (position + 1, true),
+            None => (available.len(), false),
+        };
+        if !oversized {
+            if out.len() + take > max {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(&available[..take]);
+            }
+        }
+        input.consume(take);
+        if done {
+            return Ok(if oversized {
+                BoundedLine::Oversized
+            } else {
+                BoundedLine::Line
+            });
+        }
+    }
+}
+
 async fn write_loop<W>(
     mut output: W,
     mut receiver: mpsc::UnboundedReceiver<Value>,
@@ -1575,10 +1869,45 @@ fn aggregate_stats_json(stats: &AggregateStats) -> Value {
         "TotalUsage": serde_json::to_value(&stats.total_usage).unwrap_or(Value::Null),
         "CacheHitRate": stats.cache_hit_rate,
         "TotalCostUSD": stats.total_cost_usd,
+        "EstimatedCacheSavingsUSD": stats.estimated_cache_savings_usd,
         "TotalDuration": duration_nanos(stats.total_duration),
         "AvgTokensPerSec": stats.avg_tokens_per_sec,
         "FirstSessionAt": stats.first_session_at.map(|at| at.to_rfc3339()),
         "LastSessionAt": stats.last_session_at.map(|at| at.to_rfc3339()),
+        "Daily": stats.daily.iter().map(|day| json!({
+            "Date": day.date,
+            "Turns": day.turns,
+            "Sessions": day.sessions,
+            "PromptTokens": day.prompt_tokens,
+            "CachedTokens": day.cached_tokens,
+            "CompletionTokens": day.completion_tokens,
+            "TotalTokens": day.total_tokens,
+            "CostUSD": day.cost_usd,
+        })).collect::<Vec<_>>(),
+        "Providers": stats.providers.iter().map(|provider| json!({
+            "Provider": provider.provider,
+            "Sessions": provider.sessions,
+            "Turns": provider.turns,
+            "Usage": serde_json::to_value(Usage {
+                prompt_tokens: provider.tokens,
+                completion_tokens: 0,
+                total_tokens: provider.tokens,
+                prompt_cache_hit_tokens: provider.cached_tokens,
+                prompt_cache_miss_tokens: provider.tokens.saturating_sub(provider.cached_tokens),
+                ..Usage::default()
+            }).unwrap_or(Value::Null),
+            "CostUSD": provider.cost_usd,
+            "CacheHitRate": if provider.tokens == 0 {
+                0.0
+            } else {
+                provider.cached_tokens as f64 / provider.tokens as f64
+            },
+        })).collect::<Vec<_>>(),
+        "TopTools": stats.top_tools.iter().map(|tool| json!({
+            "Tool": tool.name,
+            "Calls": tool.calls,
+            "Errors": tool.errors,
+        })).collect::<Vec<_>>(),
         "Models": stats.models.iter().map(|model| json!({
             "Model": model.model,
             "Sessions": model.sessions,
@@ -1592,6 +1921,7 @@ fn aggregate_stats_json(stats: &AggregateStats) -> Value {
             "ID": row.id,
             "Name": row.name,
             "Model": row.model,
+            "Provider": row.provider,
             "WorkDir": row.work_dir,
             "CreatedAt": row.created_at.map(|at| at.to_rfc3339()),
             "UpdatedAt": row.updated_at.map(|at| at.to_rfc3339()),
@@ -1872,5 +2202,172 @@ mod tests {
         assert_eq!(value["TotalDuration"], 0);
         assert!(value["Models"].is_array());
         assert!(value["Sessions"].is_array());
+    }
+
+    #[test]
+    fn aggregate_stats_json_includes_rich_environment_analytics() {
+        let stats = AggregateStats {
+            session_count: 2,
+            turn_count: 4,
+            estimated_cache_savings_usd: 0.125,
+            daily: vec![tern_session::DailyStatRow {
+                date: "2026-02-01".to_string(),
+                turns: 3,
+                sessions: 1,
+                prompt_tokens: 100,
+                cached_tokens: 40,
+                completion_tokens: 20,
+                total_tokens: 120,
+                cost_usd: 0.02,
+            }],
+            providers: vec![tern_session::ProviderStatRow {
+                provider: "claude".to_string(),
+                sessions: 1,
+                turns: 2,
+                tokens: 80,
+                cached_tokens: 20,
+                cost_usd: 0.03,
+            }],
+            top_tools: vec![tern_session::ToolStatRow {
+                name: "read".to_string(),
+                calls: 7,
+                errors: 2,
+            }],
+            sessions: vec![tern_session::SessionStatRow {
+                id: "s1".to_string(),
+                name: "session".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                provider: "claude".to_string(),
+                ..tern_session::SessionStatRow::default()
+            }],
+            ..AggregateStats::default()
+        };
+        let value = aggregate_stats_json(&stats);
+
+        // Existing Go-compatible fields are still present.
+        for field in [
+            "SessionCount",
+            "SubagentCount",
+            "TurnCount",
+            "MessageCount",
+            "TotalUsage",
+            "CacheHitRate",
+            "TotalCostUSD",
+            "TotalDuration",
+            "AvgTokensPerSec",
+            "FirstSessionAt",
+            "LastSessionAt",
+            "Models",
+            "Sessions",
+        ] {
+            assert!(value.get(field).is_some(), "missing {field}");
+        }
+
+        assert_eq!(value["EstimatedCacheSavingsUSD"], 0.125);
+        assert_eq!(value["Daily"][0]["Date"], "2026-02-01");
+        assert_eq!(value["Daily"][0]["CachedTokens"], 40);
+        assert_eq!(value["Providers"][0]["Provider"], "claude");
+        assert_eq!(value["Providers"][0]["Usage"]["total_tokens"], 80);
+        assert!((value["Providers"][0]["CacheHitRate"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(value["TopTools"][0]["Tool"], "read");
+        assert_eq!(value["TopTools"][0]["Calls"], 7);
+        assert_eq!(value["Sessions"][0]["Provider"], "claude");
+    }
+
+    #[test]
+    fn priced_deepseek_models_never_leak_into_non_deepseek_catalogs() {
+        let prices = vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()];
+        let claude = available_catalogs_with("claude", Some("claude-sonnet-4-5"), &prices);
+        assert!(!claude.is_empty());
+        assert!(
+            claude
+                .iter()
+                .all(|model| !model.model_id.contains("deepseek")),
+            "Claude catalog must not advertise DeepSeek models: {claude:?}"
+        );
+        assert!(
+            claude
+                .iter()
+                .any(|model| model.model_id == "claude-sonnet-4-5")
+        );
+        assert!(claude.iter().any(|model| model.model_id.contains("claude")));
+
+        // DeepSeek keeps the priced defaults.
+        let deepseek = available_catalogs_with("deepseek", None, &prices);
+        for price in &prices {
+            assert!(
+                deepseek.iter().any(|model| &model.model_id == price),
+                "missing priced DeepSeek model {price}"
+            );
+        }
+        let empty = available_catalogs_with("", None, &prices);
+        for price in &prices {
+            assert!(empty.iter().any(|model| &model.model_id == price));
+        }
+    }
+
+    #[tokio::test]
+    async fn non_utf8_stdin_emits_parse_error_and_keeps_serving() {
+        let server = Server::new(Options::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *server
+            .inner
+            .output
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = Some(tx);
+
+        let mut data = vec![0xff, 0xfe, b'\n'];
+        data.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"no/such/method"}"#);
+        data.push(b'\n');
+        let mut input = tokio::io::BufReader::new(&data[..]);
+
+        let result = server
+            .read_loop(&CancellationToken::new(), &mut input)
+            .await;
+        assert!(result.is_ok(), "a bad byte must not terminate the server");
+
+        let first = rx.recv().await.expect("parse error response");
+        assert_eq!(first["error"]["code"], CODE_PARSE_ERROR);
+        let second = rx
+            .recv()
+            .await
+            .expect("the server must keep processing later lines");
+        assert_eq!(second["error"]["code"], CODE_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn available_catalogs_include_non_deepseek_provider_models() {
+        let claude = available_catalogs("claude");
+        assert!(!claude.is_empty());
+        assert!(
+            claude
+                .iter()
+                .all(|model| !model.model_id.starts_with("deepseek"))
+        );
+        assert!(claude.iter().any(|model| model.model_id.contains("claude")));
+
+        let openai = available_catalogs("openai");
+        assert!(openai.iter().any(|model| model.model_id.contains("gpt")));
+
+        let openrouter = available_catalogs("openrouter");
+        assert!(openrouter.iter().any(|model| model.model_id.contains('/')));
+
+        let with_current = available_catalogs_with(
+            "openrouter",
+            Some("custom/model"),
+            &["custom/model".to_string()],
+        );
+        assert_eq!(
+            with_current
+                .iter()
+                .filter(|model| model.model_id == "custom/model")
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            available_catalogs("deepseek").len(),
+            available_models().len()
+        );
     }
 }

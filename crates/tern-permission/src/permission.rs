@@ -26,6 +26,7 @@ use crate::rules::{
     DEFAULT_DENY_WRITE_PATHS, default_bash_deny_reason, is_inside_workspace, match_allow_bash,
     match_any_bash, match_any_glob, match_any_path,
 };
+use crate::shellparse::analyze_shell;
 
 /// Errors produced when parsing configured permission values.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -679,12 +680,11 @@ impl Engine {
         if policy.mode == Mode::Yolo && policy.web == WebPolicy::Ask {
             policy.web = WebPolicy::Allow;
         }
-        if let Some(override_mode) = override_mode.map(str::trim).filter(|m| !m.is_empty()) {
-            if let Ok(mode) = Mode::parse(override_mode) {
-                if mode.rank() < policy.mode.rank() {
-                    policy.mode = mode;
-                }
-            }
+        if let Some(override_mode) = override_mode.map(str::trim).filter(|m| !m.is_empty())
+            && let Ok(mode) = Mode::parse(override_mode)
+            && mode.rank() < policy.mode.rank()
+        {
+            policy.mode = mode;
         }
         if force_read_only {
             policy.mode = Mode::Plan;
@@ -693,10 +693,10 @@ impl Engine {
             policy.super_yolo = false;
         }
         let child = Engine::new(policy);
-        if let Ok(grants) = self.grants.read() {
-            if let Ok(mut child_grants) = child.grants.write() {
-                child_grants.extend(grants.iter().cloned());
-            }
+        if let Ok(grants) = self.grants.read()
+            && let Ok(mut child_grants) = child.grants.write()
+        {
+            child_grants.extend(grants.iter().cloned());
         }
         child
     }
@@ -713,22 +713,20 @@ impl Engine {
         let command = request.command_text();
 
         // 1. Explicit denies always win.
-        if !tool.is_empty() {
-            if let Some(pattern) = match_any_glob(&policy.deny_tools, tool) {
-                return Decision::deny(format!("tool {tool:?} is denied by rule {pattern:?}"));
-            }
+        if !tool.is_empty()
+            && let Some(pattern) = match_any_glob(&policy.deny_tools, tool)
+        {
+            return Decision::deny(format!("tool {tool:?} is denied by rule {pattern:?}"));
         }
-        if !path.is_empty() {
-            if let Some(pattern) = match_any_path(&policy.deny_paths, path, &work_dir) {
-                return Decision::deny(format!("path {path:?} is denied by rule {pattern:?}"));
-            }
+        if !path.is_empty()
+            && let Some(pattern) = match_any_path(&policy.deny_paths, path, &work_dir)
+        {
+            return Decision::deny(format!("path {path:?} is denied by rule {pattern:?}"));
         }
-        if !command.is_empty() {
-            if let Some(pattern) = match_any_bash(&policy.deny_bash, command) {
-                return Decision::deny(format!(
-                    "command {command:?} is denied by rule {pattern:?}"
-                ));
-            }
+        if !command.is_empty()
+            && let Some(pattern) = match_any_bash(&policy.deny_bash, command)
+        {
+            return Decision::deny(format!("command {command:?} is denied by rule {pattern:?}"));
         }
 
         // 2. The task tool only orchestrates sub-agents. Every tool those agents
@@ -743,16 +741,28 @@ impl Engine {
 
         // 3. Built-in safety rules (destructive bash, sensitive write paths).
         if !policy.disable_default_deny && !super_yolo {
-            if !command.is_empty() {
-                if let Some(reason) = default_bash_deny_reason(command) {
-                    return Decision::deny(reason);
-                }
+            if !command.is_empty()
+                && let Some(reason) = default_bash_deny_reason(command)
+            {
+                return Decision::deny(reason);
             }
-            if !path.is_empty() && !request.is_read_only {
-                if let Some(pattern) = match_any_path(DEFAULT_DENY_WRITE_PATHS, path, &work_dir) {
-                    return Decision::deny(format!(
-                        "refusing to modify sensitive path {path:?} (rule {pattern:?})"
-                    ));
+            if !path.is_empty()
+                && !request.is_read_only
+                && let Some(pattern) = match_any_path(DEFAULT_DENY_WRITE_PATHS, path, &work_dir)
+            {
+                return Decision::deny(format!(
+                    "refusing to modify sensitive path {path:?} (rule {pattern:?})"
+                ));
+            }
+            if !command.is_empty() {
+                for target in bash_redirect_targets(command) {
+                    if let Some(pattern) =
+                        match_any_path(DEFAULT_DENY_WRITE_PATHS, &target, &work_dir)
+                    {
+                        return Decision::deny(format!(
+                            "refusing bash redirection to sensitive path {target:?} (rule {pattern:?})"
+                        ));
+                    }
                 }
             }
         }
@@ -799,22 +809,22 @@ impl Engine {
                 describe_request(request)
             ));
         }
-        if !tool.is_empty() {
-            if let Some(pattern) = match_any_glob(&policy.allow_tools, tool) {
-                return Decision::allow(format!("tool {tool:?} is allowed by rule {pattern:?}"));
-            }
+        if !tool.is_empty()
+            && let Some(pattern) = match_any_glob(&policy.allow_tools, tool)
+        {
+            return Decision::allow(format!("tool {tool:?} is allowed by rule {pattern:?}"));
         }
-        if !command.is_empty() {
-            if let Some(pattern) = match_allow_bash(&policy.allow_bash, command) {
-                return Decision::allow(format!(
-                    "command {command:?} is allowed by rule {pattern:?}"
-                ));
-            }
+        if !command.is_empty()
+            && let Some(pattern) = match_allow_bash(&policy.allow_bash, command)
+        {
+            return Decision::allow(format!(
+                "command {command:?} is allowed by rule {pattern:?}"
+            ));
         }
-        if !path.is_empty() {
-            if let Some(pattern) = match_any_path(&policy.allow_paths, path, &work_dir) {
-                return Decision::allow(format!("path {path:?} is allowed by rule {pattern:?}"));
-            }
+        if !path.is_empty()
+            && let Some(pattern) = match_any_path(&policy.allow_paths, path, &work_dir)
+        {
+            return Decision::allow(format!("path {path:?} is allowed by rule {pattern:?}"));
         }
 
         // 7. Read-only operations never prompt outside plan-denied territory.
@@ -879,6 +889,48 @@ impl Engine {
                     .unwrap_or_default()
             })
     }
+}
+
+/// Returns the output-redirection targets of a bash command, so they can be
+/// checked against the built-in sensitive write paths. `$HOME`/`${HOME}` are
+/// expanded because the path rules only know the literal home directory.
+fn bash_redirect_targets(command: &str) -> Vec<String> {
+    let Ok(analysis) = analyze_shell(command) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for redirect in &analysis.redirects {
+        let Some((operator, target)) = redirect.split_once(' ') else {
+            continue;
+        };
+        // Only output redirections write to a path. `>` also aliases `>>`,
+        // `>|`, `&>` and `&>>` in the analysis output.
+        if !matches!(operator, ">" | ">>" | ">|" | "<>" | "&>" | "&>>") {
+            continue;
+        }
+        let target = target.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let target = expand_home_var(target);
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
+fn expand_home_var(target: &str) -> String {
+    let Some(home) = std::env::var("HOME").ok().filter(|home| !home.is_empty()) else {
+        return target.to_string();
+    };
+    if let Some(rest) = target.strip_prefix("${HOME}") {
+        return format!("{home}{rest}");
+    }
+    if let Some(rest) = target.strip_prefix("$HOME") {
+        return format!("{home}{rest}");
+    }
+    target.to_string()
 }
 
 fn describe_request(request: &CheckRequest) -> String {
@@ -1335,6 +1387,68 @@ mod tests {
         ] {
             let write = evaluator.check(&CheckRequest::new("write").with_path(&path));
             assert!(write.is_deny(), "write to {path:?}: {write}");
+        }
+    }
+
+    #[test]
+    fn additional_sensitive_write_paths() {
+        let evaluator = engine(Mode::Yolo);
+        let home = crate::rules::expand_home("~");
+        for path in [
+            "~/.config/tern/accounts.toml".to_string(),
+            format!("{home}/.config/tern/accounts.toml"),
+            ".git/hooks/pre-commit".to_string(),
+            format!("{WORK_DIR}/.git/hooks/pre-commit"),
+            ".git/config".to_string(),
+            format!("{WORK_DIR}/.git/config"),
+        ] {
+            let write = evaluator.check(&CheckRequest::new("write").with_path(&path));
+            assert!(write.is_deny(), "write to {path:?}: {write}");
+            let read = evaluator.check(&CheckRequest::new("read").read_only().with_path(&path));
+            assert!(read.is_allow(), "read of {path:?}: {read}");
+        }
+    }
+
+    #[test]
+    fn git_grep_pager_flags_are_not_read_only() {
+        for command in [
+            "git grep -O'sh -c id' foo",
+            "git grep -O id foo",
+            "git grep -Osh -c id foo",
+            "git grep --open-files-in-pager=sh foo",
+            "git grep --open-files-in-pager sh foo",
+        ] {
+            let plan = engine(Mode::Plan).check(&CheckRequest::new("bash").with_command(command));
+            assert!(plan.is_deny(), "plan mode {command:?}: {plan}");
+            let ask = engine(Mode::Ask).check(&CheckRequest::new("bash").with_command(command));
+            assert!(ask.is_ask(), "ask mode {command:?}: {ask}");
+        }
+    }
+
+    #[test]
+    fn bash_redirections_to_sensitive_paths_are_denied() {
+        let evaluator = engine(Mode::Yolo);
+        for command in [
+            "echo x > ~/.ssh/authorized_keys",
+            "echo x >> ~/.ssh/authorized_keys",
+            "echo x >> ~/.config/tern/credentials.toml",
+            "echo x > ~/.config/tern/accounts.toml",
+            "echo x >> ~/.config/tern/accounts.toml",
+            "echo x > .git/hooks/pre-commit",
+            "echo x > .git/config",
+            "cat file > /etc/passwd",
+        ] {
+            let decision = evaluator.check(&CheckRequest::new("bash").with_command(command));
+            assert!(decision.is_deny(), "command {command:?}: {decision}");
+        }
+        // Ordinary workspace writes must stay allowed in yolo mode.
+        for command in [
+            "echo x > notes.txt",
+            "echo x >> build/output.log",
+            "cat file > /tmp/scratch.txt",
+        ] {
+            let decision = evaluator.check(&CheckRequest::new("bash").with_command(command));
+            assert!(decision.is_allow(), "command {command:?}: {decision}");
         }
     }
 

@@ -16,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Env;
 use crate::cli::{DEFAULT_LOCAL_BASE_URL, ServeArgs};
-use crate::provider_factory::{build_provider, is_loopback_base_url, provider_needs_no_key};
+use crate::provider_factory::{
+    build_provider_with_config_dir, is_loopback_base_url, provider_needs_no_key,
+};
 use crate::runtime::{Runtime, RuntimeOptions, resolve_config_api_key};
 use crate::update::check_update_cached;
 
@@ -270,7 +272,7 @@ pub async fn prepare(
     }
     let provider = match provider {
         Some(provider) => provider,
-        None => build_provider(&config),
+        None => build_provider_with_config_dir(&config, Some(&env.config_dir)),
     };
 
     let bind_host = if args.local_only {
@@ -310,6 +312,7 @@ pub async fn prepare(
     let base_config = config.clone();
     let switch_agent = runtime.agent.clone();
     let switch_subagents = runtime.subagents.clone();
+    let switch_session = runtime.session.clone();
     let on_configure_provider: tern_serve::ConfigureProviderFn =
         Arc::new(move |provider_name, base_url, api_key, model| {
             let provider_name = provider_name.trim().to_ascii_lowercase();
@@ -341,7 +344,8 @@ pub async fn prepare(
                 switch_config.model = model.to_string();
             }
             switch_config.api_key = api_key;
-            let provider = build_provider(&switch_config);
+            let provider = build_provider_with_config_dir(&switch_config, Some(&config_for_switch));
+            let _ = switch_session.set_provider(&switch_config.provider);
             switch_agent.set_provider(Some(provider.clone()));
             if !model.is_empty() {
                 switch_agent.set_model(model);
@@ -448,18 +452,29 @@ pub async fn run(
         runtime,
         ..
     } = prepared;
-    tokio::select! {
+    let exit_code = tokio::select! {
         result = server.serve(listener) => {
-            if let Err(error) = result {
+            if let Err(error) = &result {
                 let _ = writeln!(err, "tern serve: {error}");
             }
+            serve_result_exit(result)
         }
         _ = tokio::signal::ctrl_c() => {
             let _ = writeln!(err, "tern serve: shutting down");
+            0
         }
-    }
+    };
     runtime.close().await;
-    0
+    exit_code
+}
+
+/// Maps a serve result to the process exit code, matching `acp::run`: a
+/// server error is a failure, a clean shutdown is success.
+fn serve_result_exit(result: std::io::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
 }
 
 /// Returns `true` when `host` only binds the loopback interface.
@@ -491,6 +506,15 @@ mod tests {
             auth: false,
             no_auth: false,
         }
+    }
+
+    #[test]
+    fn serve_errors_return_a_failing_exit_code() {
+        assert_eq!(serve_result_exit(Ok(())), 0);
+        assert_eq!(
+            serve_result_exit(Err(std::io::Error::other("bind failed"))),
+            1
+        );
     }
 
     #[test]
