@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -37,7 +39,9 @@ use tern_integrations::github::GitHubStatus;
 use tern_provider::{BalanceInfo, Usage};
 use tern_session::Store as SessionStore;
 use tern_theme::LoadedTheme;
-use tern_tools::{TODO_CANCELLED, TODO_COMPLETED, TODO_IN_PROGRESS, TodoItem, TodoStore};
+use tern_tools::{
+    JobManager, LspManager, TODO_CANCELLED, TODO_COMPLETED, TODO_IN_PROGRESS, TodoItem, TodoStore,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -246,6 +250,8 @@ pub struct TurnRequest {
     pub cancel: CancellationToken,
     /// Channel the spawned turn reports back on.
     pub sender: mpsc::UnboundedSender<AppMsg>,
+    /// Image attachments as `data:` URLs.
+    pub images: Vec<String>,
 }
 
 impl std::fmt::Debug for TurnRequest {
@@ -273,6 +279,14 @@ pub type BalanceFetcher =
 pub type ClipboardWriter = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 /// Callback that cancels one sub-agent (`Some(id)`) or all sub-agents (`None`).
 pub type SubagentCanceller = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+/// Callback notified when the hidden super-yolo mode is toggled.
+pub type BoolHook = Arc<dyn Fn(bool) + Send + Sync>;
+/// Async callback that performs a background update check.
+pub type UpdateChecker = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// One rendered message loaded from a sub-agent's child session transcript.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -454,6 +468,17 @@ pub enum AppMsg {
     Cloudflare(Box<CloudflareStatus>),
     /// Concise workspace index summary shown under the welcome logo.
     RepoSummary(String),
+    /// Repo-relative workspace files used by `@file` completion.
+    WorkspaceFiles(Vec<String>),
+    /// A newer tern release was found by the background update check.
+    UpdateAvailable(String),
+    /// A scrollable diff view for `/diff`.
+    DiffView {
+        /// Modal title.
+        title: String,
+        /// Diff text.
+        text: String,
+    },
     /// Output from a `/gh` action, optionally carrying a fresh snapshot.
     GitHubReport {
         /// Snapshot to apply to the sidebar, when the action produced one.
@@ -543,6 +568,8 @@ pub struct TuiOptions {
     pub load_history: bool,
     /// Provider setup callback used by `/setup`.
     pub on_setup: Option<SetupCallback>,
+    /// Background update checker, run once on startup.
+    pub update_checker: Option<UpdateChecker>,
 }
 
 impl std::fmt::Debug for TuiOptions {
@@ -583,6 +610,7 @@ impl Default for TuiOptions {
             context_window: 1_000_000,
             load_history: false,
             on_setup: None,
+            update_checker: None,
         }
     }
 }
@@ -670,6 +698,12 @@ impl TuiOptions {
     /// Sets the provider-setup callback.
     pub fn with_on_setup(mut self, callback: SetupCallback) -> Self {
         self.on_setup = Some(callback);
+        self
+    }
+
+    /// Sets the background update checker.
+    pub fn with_update_checker(mut self, checker: UpdateChecker) -> Self {
+        self.update_checker = Some(checker);
         self
     }
 }
@@ -770,6 +804,27 @@ pub struct App {
     pub sidebar: SidebarState,
     /// Quiet one-line repository index summary shown under the welcome logo.
     pub repo_summary: String,
+    /// Repo-relative workspace files used by `@file` completion.
+    pub workspace_files: Vec<String>,
+    /// Whether the active completion popup offers `@file` paths instead of
+    /// slash commands.
+    pub file_completion: bool,
+    /// Pending image attachments as `(display_name, data_url)`.
+    pub attachments: Vec<(String, String)>,
+    /// Newer tern release reported by the background update check.
+    pub update_available: String,
+    /// Whether the hidden super-yolo mode is enabled.
+    pub super_yolo: bool,
+    /// Background shell job manager shared with the agent.
+    pub job_manager: Option<Arc<JobManager>>,
+    /// Language server manager used by `/ext`.
+    pub lsp: Option<Arc<LspManager>>,
+    /// Fraction of the configured cost budget already spent.
+    pub budget_ratio: f64,
+    /// Effective cost budget in USD (`0` when unlimited).
+    pub budget_limit_usd: f64,
+    /// Whether the budget warning was already announced this session.
+    pub budget_warned: bool,
     /// Whether the inspector is collapsed.
     pub sidebar_hidden: bool,
     /// Whether a turn is running.
@@ -866,6 +921,8 @@ pub struct App {
     pub tab_hits: Vec<TabHit>,
     /// Sub-agent cancellation callback wired to `tern_subagent::Manager`.
     subagent_canceller: Option<SubagentCanceller>,
+    /// Callback notified when super-yolo is toggled.
+    on_super_yolo: Option<BoolHook>,
     /// Last rendered geometry.
     pub layout: Layout,
     /// Status-bar click targets.
@@ -945,6 +1002,16 @@ impl App {
             follow_tail: true,
             sidebar,
             repo_summary: String::new(),
+            workspace_files: Vec::new(),
+            file_completion: false,
+            attachments: Vec::new(),
+            update_available: String::new(),
+            super_yolo: false,
+            job_manager: None,
+            lsp: None,
+            budget_ratio: 0.0,
+            budget_limit_usd: 0.0,
+            budget_warned: false,
             sidebar_hidden: false,
             running: false,
             turn: 0,
@@ -993,6 +1060,7 @@ impl App {
             subagent_messages: HashMap::new(),
             tab_hits: Vec::new(),
             subagent_canceller: None,
+            on_super_yolo: None,
             layout: Layout::default(),
             status_hits: Vec::new(),
             sidebar_hits: Vec::new(),
@@ -1121,6 +1189,26 @@ impl App {
         self.subagent_canceller = Some(canceller);
     }
 
+    /// Sets the callback notified when super-yolo is toggled.
+    pub fn set_super_yolo_hook(&mut self, hook: BoolHook) {
+        self.on_super_yolo = Some(hook);
+    }
+
+    /// Attaches the shared background shell job manager.
+    pub fn set_job_manager(&mut self, manager: Arc<JobManager>) {
+        self.job_manager = Some(manager);
+    }
+
+    /// Attaches the language server manager shown by `/ext`.
+    pub fn set_lsp(&mut self, lsp: Arc<LspManager>) {
+        self.lsp = Some(lsp);
+    }
+
+    /// Installs the background update checker used at startup.
+    pub fn set_update_checker(&mut self, checker: UpdateChecker) {
+        self.opts.update_checker = Some(checker);
+    }
+
     /// Sets an injectable clipboard transport.
     pub fn set_clipboard_writer(&mut self, writer: ClipboardWriter) {
         self.clipboard_writer = Some(writer);
@@ -1150,6 +1238,124 @@ impl App {
     pub fn set_todos(&mut self, store: Arc<TodoStore>) {
         self.sidebar.todos = store.items();
         self.todos = Some(store);
+    }
+
+    // ------------------------------------------------------------------
+    // Background shell jobs
+    // ------------------------------------------------------------------
+
+    /// Refreshes the shell jobs shown in the inspector from the job manager.
+    pub fn refresh_jobs(&mut self) {
+        let Some(manager) = self.job_manager.clone() else {
+            return;
+        };
+        let snapshots = manager.list_snapshots();
+        self.sidebar.jobs = snapshots
+            .into_iter()
+            .map(|snapshot| crate::sidebar::JobRow {
+                id: snapshot.id,
+                command: snapshot.command,
+                status: snapshot.status.as_str().to_string(),
+                elapsed_secs: snapshot.duration.as_secs(),
+                output_tail: output_tail(&snapshot.output, 2000),
+            })
+            .collect();
+    }
+
+    /// Opens a scrollable detail card for one background shell job.
+    pub fn open_job_modal(&mut self, id: &str) {
+        let Some(job) = self.sidebar.jobs.iter().find(|job| job.id == id).cloned() else {
+            self.error(format!("No background job {id}."));
+            return;
+        };
+        let mut lines = vec![
+            format!("Job       {}", job.id),
+            format!("Command   {}", job.command),
+            format!("Status    {}", job.status),
+            format!("Elapsed   {}", compact_duration_secs(job.elapsed_secs)),
+            String::new(),
+            "Output".to_string(),
+        ];
+        if job.output_tail.trim().is_empty() {
+            lines.push("(no output captured yet)".to_string());
+        } else {
+            lines.extend(job.output_tail.lines().map(str::to_string));
+        }
+        self.modal = Some(Modal::Diff(TextModal::new(
+            format!("Shell job · {}", job.id),
+            lines,
+            "↑↓ scroll · esc close",
+        )));
+    }
+
+    // ------------------------------------------------------------------
+    // Image attachments
+    // ------------------------------------------------------------------
+
+    /// Attaches an image file as a `data:` URL after base64-encoding it.
+    pub fn attach_image(&mut self, path: &str) -> bool {
+        let trimmed = path.trim().trim_matches(['"', '\'']);
+        if trimmed.is_empty() {
+            self.error("Usage: /attach <path> or /attach clear");
+            return false;
+        }
+        let candidate = PathBuf::from(trimmed);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            self.opts.work_dir.join(candidate)
+        };
+        let Some(mime) = image_mime(&resolved) else {
+            self.error(format!(
+                "attach: unsupported image type for {} (png, jpg, jpeg, gif, webp)",
+                resolved.display()
+            ));
+            return false;
+        };
+        let bytes = match std::fs::read(&resolved) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.error(format!("attach: {error}"));
+                return false;
+            }
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let name = resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| resolved.display().to_string());
+        self.attachments
+            .push((name, format!("data:{mime};base64,{encoded}")));
+        self.status = format!("{} image(s) attached", self.attachments.len());
+        true
+    }
+
+    /// Removes every pending image attachment.
+    pub fn clear_attachments(&mut self) {
+        self.attachments.clear();
+        self.status = "Attachments cleared".to_string();
+    }
+
+    // ------------------------------------------------------------------
+    // Budget alerts
+    // ------------------------------------------------------------------
+
+    fn check_budget(&mut self) {
+        if self.config.max_cost_usd <= 0.0 {
+            return;
+        }
+        if self.budget_limit_usd <= 0.0 {
+            self.budget_limit_usd = self.config.max_cost_usd;
+        }
+        if self.budget_warned || self.budget_ratio < self.config.budget_warn_ratio {
+            return;
+        }
+        self.budget_warned = true;
+        let percent = (self.budget_ratio * 100.0).round() as i64;
+        self.info(format!(
+            "⚠ Budget warning: {percent}% of ${:.2} spent (${:.4}).",
+            self.budget_limit_usd, self.sidebar.cost_usd
+        ));
     }
 
     // ------------------------------------------------------------------
@@ -1371,6 +1577,9 @@ impl App {
                 if self.running {
                     self.status = self.running_status();
                 }
+                if self.tick.is_multiple_of(10) {
+                    self.refresh_jobs();
+                }
                 if let Some(active_id) = self.active_agent_tab.clone()
                     && self.tick.is_multiple_of(10)
                     && self
@@ -1550,6 +1759,22 @@ impl App {
             }
             AppMsg::RepoSummary(summary) => {
                 self.repo_summary = summary;
+            }
+            AppMsg::WorkspaceFiles(files) => {
+                self.workspace_files = files;
+            }
+            AppMsg::UpdateAvailable(version) => {
+                if !version.trim().is_empty() {
+                    self.update_available = version.trim().to_string();
+                    self.sidebar.update_available = Some(version.trim().to_string());
+                }
+            }
+            AppMsg::DiffView { title, text } => {
+                self.modal = Some(Modal::Diff(TextModal::new(
+                    title,
+                    text.lines().map(str::to_string).collect(),
+                    "↑↓ scroll · PgUp/PgDn page · esc close",
+                )));
             }
             AppMsg::GitHubReport {
                 status,
@@ -1926,6 +2151,14 @@ impl App {
                 if event.tokens_per_sec > 0.0 {
                     self.sidebar.tokens_per_sec = event.tokens_per_sec;
                 }
+                if event.budget_limit_usd > 0.0 {
+                    self.budget_limit_usd = event.budget_limit_usd;
+                    self.budget_ratio = event.budget_ratio;
+                } else if self.config.max_cost_usd > 0.0 {
+                    self.budget_limit_usd = self.config.max_cost_usd;
+                    self.budget_ratio = self.sidebar.cost_usd / self.config.max_cost_usd;
+                }
+                self.check_budget();
             }
             EventType::Compact | EventType::CompactEnd => {
                 if let Some(compact) = &event.compact {
@@ -2511,6 +2744,9 @@ impl App {
                     self.sync_slash_menu();
                     return;
                 }
+                if self.accept_file_completion() {
+                    return;
+                }
                 if !self.editor.suggestions().is_empty() {
                     let selected = self
                         .editor
@@ -2530,6 +2766,9 @@ impl App {
                 }
             }
             KeyCode::Tab => {
+                if self.accept_file_completion() {
+                    return;
+                }
                 if !self.editor.suggestions().is_empty() {
                     let selected = self
                         .editor
@@ -2557,6 +2796,9 @@ impl App {
                 }
             }
             KeyCode::Right => {
+                if self.accept_file_completion() {
+                    return;
+                }
                 if !self.editor.suggestions().is_empty()
                     && self.editor.cursor() == self.editor.len()
                     && !self.editor.ghost().is_empty()
@@ -2663,6 +2905,23 @@ impl App {
 
     /// Handles a bracketed paste.
     pub fn handle_paste(&mut self, text: &str) {
+        // A pasted image path becomes an attachment instead of editor text.
+        let trimmed = text.trim();
+        if !trimmed.is_empty()
+            && !trimmed.contains('\n')
+            && image_mime(Path::new(trimmed)).is_some()
+        {
+            let candidate = PathBuf::from(trimmed);
+            let resolved = if candidate.is_absolute() {
+                candidate
+            } else {
+                self.opts.work_dir.join(candidate)
+            };
+            if resolved.is_file() {
+                self.attach_image(&resolved.to_string_lossy());
+                return;
+            }
+        }
         self.editor.insert_str(text);
         self.sync_slash_menu();
     }
@@ -2672,12 +2931,16 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp => match self.modal.as_mut() {
                 None => self.scroll_active_view(-3),
-                Some(Modal::Changelog(modal) | Modal::Stats(modal)) => modal.scroll_by(-3),
+                Some(Modal::Changelog(modal) | Modal::Stats(modal) | Modal::Diff(modal)) => {
+                    modal.scroll_by(-3)
+                }
                 Some(_) => {}
             },
             MouseEventKind::ScrollDown => match self.modal.as_mut() {
                 None => self.scroll_active_view(3),
-                Some(Modal::Changelog(modal) | Modal::Stats(modal)) => modal.scroll_by(3),
+                Some(Modal::Changelog(modal) | Modal::Stats(modal) | Modal::Diff(modal)) => {
+                    modal.scroll_by(3)
+                }
                 Some(_) => {}
             },
             MouseEventKind::Down(MouseButton::Left) => {
@@ -2783,6 +3046,9 @@ impl App {
                     SidebarTarget::GitOpen => self.open_git_picker(None),
                     SidebarTarget::Agent(id) => {
                         self.open_agent_tab(&id);
+                    }
+                    SidebarTarget::Job(id) => {
+                        self.open_job_modal(&id);
                     }
                 }
             }
@@ -2930,11 +3196,18 @@ impl App {
         self.turn_auto_approve = false;
         self.user_entry(text.clone());
         self.status = self.running_status();
+        let images: Vec<String> = self
+            .attachments
+            .iter()
+            .map(|(_, url)| url.clone())
+            .collect();
+        self.attachments.clear();
         let request = TurnRequest {
             text,
             turn: self.turn,
             cancel,
             sender: self.sender.clone(),
+            images,
         };
         if let Some(spawner) = self.spawner.clone() {
             spawner(request);
@@ -2942,8 +3215,13 @@ impl App {
         }
         if let (Some(agent), Some(runtime)) = (self.agent.clone(), self.runtime.clone()) {
             runtime.spawn(async move {
+                let attachments: Vec<tern_provider::ContentPart> = request
+                    .images
+                    .iter()
+                    .map(tern_provider::ContentPart::image_url)
+                    .collect();
                 match agent
-                    .run_turn(request.text, Vec::new(), request.cancel)
+                    .run_turn(request.text, attachments, request.cancel)
                     .await
                 {
                     Ok(result) => {
@@ -3131,6 +3409,35 @@ impl App {
                 self.apply_effort(&level);
                 self.info(format!("Reasoning effort set to {level}."));
             }
+            Command::SuperYolo => self.toggle_super_yolo(),
+            Command::Attach(_) => {
+                if args.eq_ignore_ascii_case("clear") || args.eq_ignore_ascii_case("none") {
+                    self.clear_attachments();
+                } else if args.is_empty() {
+                    if self.attachments.is_empty() {
+                        self.info("No images attached. Usage: /attach <path> or /attach clear");
+                    } else {
+                        let names: Vec<String> = self
+                            .attachments
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect();
+                        self.info(format!(
+                            "Attached {} image(s): {} · /attach clear removes them",
+                            names.len(),
+                            names.join(", ")
+                        ));
+                    }
+                } else if self.attach_image(&args) {
+                    self.info(format!(
+                        "Attached {args} · sent with the next prompt ({})",
+                        self.attachments.len()
+                    ));
+                }
+            }
+            Command::Diff(_) => self.open_diff(&args),
+            Command::Jobs(_) => self.handle_jobs(&args),
+            Command::Memory(_) => self.handle_memory(&args),
             Command::Mode(_) => {
                 if args.is_empty() {
                     self.info("Usage: /mode <ask|auto-edit|yolo|plan>");
@@ -3372,12 +3679,7 @@ impl App {
             Command::Version => {
                 self.info(format!("tern {}", self.opts.version));
             }
-            Command::Ext => {
-                let servers = self.opts.mcp_servers.len();
-                self.info(format!(
-                    "Extensions: {servers} MCP server(s) configured. Use /mcp to inspect."
-                ));
-            }
+            Command::Ext => self.open_ext(),
             Command::Mouse => {
                 self.mouse_disabled = !self.mouse_disabled;
                 self.status = if self.mouse_disabled {
@@ -3471,6 +3773,9 @@ impl App {
         self.config.permission_mode = mode.to_string();
         self.opts.config.permission_mode = mode.to_string();
         self.sidebar.mode = mode.to_string();
+        if mode != "yolo" && self.super_yolo {
+            self.set_super_yolo(false);
+        }
         if let Some(hook) = &self.on_permission {
             hook(mode);
         }
@@ -3493,6 +3798,39 @@ impl App {
             self.apply_permission_mode("yolo");
             self.info("YOLO mode enabled: every tool call is allowed without prompting.");
         }
+    }
+
+    fn toggle_super_yolo(&mut self) {
+        if self.super_yolo {
+            self.set_super_yolo(false);
+            let target = self
+                .previous_mode
+                .take()
+                .filter(|mode| mode != "yolo")
+                .unwrap_or_else(|| "ask".to_string());
+            self.apply_permission_mode(&target);
+            self.info("SUPER YOLO disabled — safety guards and OS sandbox restored.");
+        } else {
+            self.previous_mode = Some(self.config.permission_mode.clone());
+            self.apply_permission_mode("yolo");
+            self.set_super_yolo(true);
+            self.info("⚠ SUPER YOLO enabled — OS sandbox and default safety guards disabled.");
+        }
+    }
+
+    fn set_super_yolo(&mut self, enabled: bool) {
+        if self.super_yolo == enabled {
+            return;
+        }
+        self.super_yolo = enabled;
+        if let Some(hook) = &self.on_super_yolo {
+            hook(enabled);
+        }
+        self.status = if enabled {
+            "SUPER YOLO enabled".to_string()
+        } else {
+            "Super YOLO disabled".to_string()
+        };
     }
 
     fn toggle_plan(&mut self) {
@@ -3561,13 +3899,64 @@ impl App {
     }
 
     fn open_sessions(&mut self, query: &str) {
+        let query = query.trim();
+        if let Some(term) = query.strip_prefix("search ") {
+            self.search_sessions(term.trim());
+            return;
+        }
         let sessions = self.load_sessions();
         let mut modal = SessionsModal::new(sessions, &self.opts.session_id);
-        if !query.trim().is_empty() {
-            modal.filter = query.trim().to_string();
+        if !query.is_empty() {
+            modal.filter = query.to_string();
             modal.filter_active = true;
         }
         self.modal = Some(Modal::Sessions(modal));
+    }
+
+    /// `/sessions search <query>`: full-text search across stored sessions.
+    fn search_sessions(&mut self, query: &str) {
+        let Some(store) = self.session_store.clone() else {
+            self.error("Session storage is not configured.");
+            return;
+        };
+        if query.is_empty() {
+            self.error("Usage: /sessions search <query>");
+            return;
+        }
+        let work_dir = self.opts.work_dir.clone();
+        match store.search(query, Some(&work_dir), 25) {
+            Ok(hits) if hits.is_empty() => {
+                self.info(format!("No session matches for {query:?}."));
+            }
+            Ok(hits) => {
+                let mut lines = vec![
+                    format!("Search results for {query:?} ({} session(s))", hits.len()),
+                    String::new(),
+                ];
+                for hit in &hits {
+                    let name = if hit.name.trim().is_empty() {
+                        "untitled"
+                    } else {
+                        hit.name.trim()
+                    };
+                    lines.push(format!(
+                        "{} · {name} · {} · {} match(es)",
+                        hit.session_id, hit.role, hit.match_count
+                    ));
+                    if !hit.snippet.trim().is_empty() {
+                        lines.push(format!("    {}", hit.snippet.trim()));
+                    }
+                    lines.push(String::new());
+                }
+                lines.push("Open one with /sessions <id>. Press esc to close.".to_string());
+                self.modal = Some(Modal::Diff(TextModal::new(
+                    format!("Session search · {query}"),
+                    lines,
+                    "↑↓ scroll · esc close",
+                )));
+            }
+            Err(error) => self.error(format!("session search: {error}")),
+        }
     }
 
     fn load_sessions(&mut self) -> Vec<SessionRow> {
@@ -4125,6 +4514,262 @@ impl App {
         });
     }
 
+    /// `/ext`: extensions, runtime trust and live LSP status.
+    fn open_ext(&mut self) {
+        let backend = tern_tools::sandbox_backend();
+        let mut lines = vec![
+            "Runtime".to_string(),
+            format!(
+                "  Workspace trust   {}",
+                if self.config.sandbox {
+                    "sandboxed"
+                } else {
+                    "trusted (no OS sandbox)"
+                }
+            ),
+            format!("  Sandbox backend   {backend}"),
+            format!(
+                "  Super YOLO        {}",
+                if self.super_yolo {
+                    "enabled (!!)"
+                } else {
+                    "disabled"
+                }
+            ),
+            String::new(),
+            "LSP servers".to_string(),
+        ];
+        match &self.lsp {
+            Some(lsp) => {
+                let status = lsp.status();
+                if status.is_empty() {
+                    lines.push("  No language servers detected in this workspace.".to_string());
+                } else {
+                    for server in status {
+                        let state = if server.running {
+                            "running"
+                        } else if server.installed {
+                            "installed"
+                        } else {
+                            "missing"
+                        };
+                        lines.push(format!(
+                            "  {:<12} {:<28} {state}",
+                            server.language, server.command
+                        ));
+                    }
+                }
+            }
+            None => lines.push("  Not initialized.".to_string()),
+        }
+        lines.push(String::new());
+        lines.push(format!("MCP servers ({})", self.opts.mcp_servers.len()));
+        if self.opts.mcp_servers.is_empty() {
+            lines.push("  None configured.".to_string());
+        } else {
+            for server in &self.opts.mcp_servers {
+                let state = if server.connected {
+                    format!("connected · {} tool(s)", server.tool_count)
+                } else if let Some(error) = &server.error {
+                    format!("error: {error}")
+                } else {
+                    "disconnected".to_string()
+                };
+                lines.push(format!(
+                    "  {:<16} {:<10} {state}",
+                    server.name, server.transport
+                ));
+            }
+        }
+        lines.push(String::new());
+        lines.push(format!("Skills ({})", self.opts.skills.len()));
+        if self.opts.skills.is_empty() {
+            lines.push("  None loaded.".to_string());
+        } else {
+            for skill in &self.opts.skills {
+                lines.push(format!(
+                    "  {:<20} {:<8} {}",
+                    skill.name, skill.scope, skill.description
+                ));
+            }
+        }
+        lines.push(String::new());
+        lines.push(format!("Custom commands ({})", self.opts.commands.len()));
+        if self.opts.commands.is_empty() {
+            lines.push("  None loaded.".to_string());
+        } else {
+            for command in &self.opts.commands {
+                lines.push(format!("  /{:<20} {}", command.name, command.description));
+            }
+        }
+        self.modal = Some(Modal::Diff(TextModal::new(
+            "Extensions & Runtime",
+            lines,
+            "↑↓ scroll · esc close",
+        )));
+    }
+
+    /// `/diff [file]`: load and show a workspace diff.
+    fn open_diff(&mut self, file: &str) {
+        let work_dir = self.opts.work_dir.clone();
+        if work_dir.as_os_str().is_empty() {
+            self.error("Diff needs a workspace directory.");
+            return;
+        }
+        let file = file.trim().trim_matches(['"', '\'']).to_string();
+        let path = (!file.is_empty()).then_some(file.clone());
+        self.status = match &path {
+            Some(path) => format!("Loading diff for {path}…"),
+            None => "Loading workspace diff…".to_string(),
+        };
+        self.spawn_task(async move {
+            let title = match &path {
+                Some(path) => format!("Diff · {path}"),
+                None => "Diff · workspace".to_string(),
+            };
+            match tern_integrations::git::diff(&work_dir, path.as_deref(), false).await {
+                Ok(text) if text.trim().is_empty() => AppMsg::Info("No diff.".to_string()),
+                Ok(text) => AppMsg::DiffView { title, text },
+                Err(error) => AppMsg::Error(format!("diff: {error}")),
+            }
+        });
+    }
+
+    /// `/jobs [kill <id>]`: inspect or terminate background shell jobs.
+    fn handle_jobs(&mut self, args: &str) {
+        self.refresh_jobs();
+        let args = args.trim();
+        if let Some(id) = args.strip_prefix("kill ") {
+            let id = id.trim();
+            let Some(manager) = self.job_manager.clone() else {
+                self.error("Background jobs are not available.");
+                return;
+            };
+            if manager.kill_job(id) {
+                self.info(format!("Killed background job {id}."));
+            } else {
+                self.error(format!("No running background job {id}."));
+            }
+            self.refresh_jobs();
+            return;
+        }
+        if self.sidebar.jobs.is_empty() {
+            self.info("No background shell jobs.");
+            return;
+        }
+        let mut lines = Vec::new();
+        for job in &self.sidebar.jobs {
+            lines.push(format!(
+                "{} · {:<10} {}s · {}",
+                job.id, job.status, job.elapsed_secs, job.command
+            ));
+        }
+        lines.push(String::new());
+        lines.push("Kill one with /jobs kill <id> · click a row to inspect output.".to_string());
+        self.modal = Some(Modal::Diff(TextModal::new(
+            "Shell jobs",
+            lines,
+            "↑↓ scroll · esc close",
+        )));
+    }
+
+    /// `/memory [list|show <name>|add <name> <text>|rm <name>] [--global]`.
+    fn handle_memory(&mut self, args: &str) {
+        let work_dir = self.opts.work_dir.clone();
+        let config_dir = self.opts.config_dir.clone();
+        let mut rest = args.trim();
+        let mut scope = tern_context::Scope::Project;
+        if let Some(tail) = rest.strip_prefix("--global") {
+            scope = tern_context::Scope::Global;
+            rest = tail.trim();
+        } else if let Some(tail) = rest.strip_prefix("-g") {
+            scope = tern_context::Scope::Global;
+            rest = tail.trim();
+        }
+        let (sub, tail) = match rest.split_once(char::is_whitespace) {
+            Some((sub, tail)) => (sub.to_ascii_lowercase(), tail.trim()),
+            None => (rest.to_ascii_lowercase(), ""),
+        };
+        match sub.as_str() {
+            "" | "list" => match tern_context::list_memories(&work_dir, config_dir.as_deref()) {
+                Ok(memories) if memories.is_empty() => self.info(
+                    "No memories yet. Add one with /memory add <name> <text> (--global for all projects).",
+                ),
+                Ok(memories) => {
+                    let mut text = format!("Memories ({}):", memories.len());
+                    for entry in &memories {
+                        text.push_str(&format!("\n  {} · {}", entry.name, entry.scope));
+                        let preview = collapse_whitespace(entry.content.trim());
+                        if !preview.is_empty() {
+                            text.push_str(&format!(" — {}", truncate(&preview, 64)));
+                        }
+                    }
+                    text.push_str("\n\nUse /memory show <name> to read one.");
+                    self.info(text);
+                }
+                Err(error) => self.error(format!("memory: {error}")),
+            },
+            "show" => {
+                let name = tail.trim();
+                if name.is_empty() {
+                    self.error("Usage: /memory show <name>");
+                    return;
+                }
+                match tern_context::load_memory(&work_dir, config_dir.as_deref(), name) {
+                    Ok(entry) => self.info(format!(
+                        "# {} ({} · {})\n\n{}",
+                        entry.name,
+                        entry.scope,
+                        entry.path.display(),
+                        entry.content.trim_end()
+                    )),
+                    Err(error) => self.error(format!("memory: {error}")),
+                }
+            }
+            "add" | "set" => {
+                let (name, body) = match tail.split_once(char::is_whitespace) {
+                    Some((name, body)) => (name.trim(), body.trim()),
+                    None => (tail.trim(), ""),
+                };
+                if name.is_empty() || body.is_empty() {
+                    self.error("Usage: /memory add <name> <text>");
+                    return;
+                }
+                match tern_context::save_memory(
+                    &work_dir,
+                    config_dir.as_deref(),
+                    scope,
+                    name,
+                    &format!("{body}\n"),
+                ) {
+                    Ok(entry) => self.info(format!(
+                        "Saved memory {} ({}).",
+                        entry.name, entry.scope
+                    )),
+                    Err(error) => self.error(format!("memory: {error}")),
+                }
+            }
+            "rm" | "delete" | "remove" => {
+                let name = tail.trim();
+                if name.is_empty() {
+                    self.error("Usage: /memory rm <name>");
+                    return;
+                }
+                match tern_context::delete_memory(
+                    &work_dir,
+                    config_dir.as_deref(),
+                    scope,
+                    name,
+                ) {
+                    Ok(true) => self.info(format!("Deleted memory {name}.")),
+                    Ok(false) => self.info(format!("No memory named {name}.")),
+                    Err(error) => self.error(format!("memory: {error}")),
+                }
+            }
+            _ => self.error("Usage: /memory [list|show <name>|add <name> <text>|rm <name>]"),
+        }
+    }
+
     fn load_skill(&mut self, name: &str) {
         let config_dir = self.opts.config_dir.clone();
         match tern_context::skills::load_skill(&self.opts.work_dir, config_dir.as_deref(), name) {
@@ -4466,6 +5111,41 @@ impl App {
                 self.sidebar.active_agents()
             ));
         }
+        if let (Some(store), false) = (self.session_store.as_ref(), self.opts.session_id.is_empty())
+            && let Ok(session) = store.open(&self.opts.session_id)
+        {
+            let breakdown = tern_session::session_breakdown(&session);
+            if !breakdown.tools.is_empty() {
+                lines.push(String::new());
+                lines.push(format!("Tool usage ({})", breakdown.tools.len()));
+                for tool in &breakdown.tools {
+                    lines.push(format!(
+                        "  {:<18} {:>4} calls · {:>3} errors",
+                        tool.name, tool.calls, tool.errors
+                    ));
+                }
+            }
+            if !breakdown.subagents.is_empty() {
+                lines.push(String::new());
+                lines.push(format!(
+                    "Sub-agent breakdown ({})",
+                    breakdown.subagents.len()
+                ));
+                for agent in &breakdown.subagents {
+                    lines.push(format!(
+                        "  {:<16} {:<10} {:>6} tok · ${:.4}",
+                        agent.agent_id,
+                        if agent.agent_type.is_empty() {
+                            agent.status.as_str()
+                        } else {
+                            agent.agent_type.as_str()
+                        },
+                        agent.tokens,
+                        agent.cost_usd
+                    ));
+                }
+            }
+        }
         lines
     }
 
@@ -4501,6 +5181,11 @@ impl App {
     // ------------------------------------------------------------------
 
     fn sync_slash_menu(&mut self) {
+        if self.sync_file_menu() {
+            self.file_completion = true;
+            return;
+        }
+        self.file_completion = false;
         let value = self.editor.value();
         if !value.starts_with('/') || value.contains('\n') || value.chars().any(char::is_whitespace)
         {
@@ -4558,6 +5243,58 @@ impl App {
         self.editor.clear_suggestions();
         self.editor.set_ghost("");
         self.slash_index = 0;
+        self.file_completion = false;
+    }
+
+    /// Populates `@file` completion when the token at the cursor starts with
+    /// `@`. Returns whether file suggestions are now active.
+    fn sync_file_menu(&mut self) -> bool {
+        if self.workspace_files.is_empty() {
+            return false;
+        }
+        let (_, _, token) = self.editor.token_at_cursor();
+        let Some(query) = token.strip_prefix('@') else {
+            return false;
+        };
+        let mut scored: Vec<(i64, &String)> = self
+            .workspace_files
+            .iter()
+            .filter_map(|path| file_match_score(path, query).map(|score| (score, path)))
+            .collect();
+        scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
+        let items: Vec<String> = scored
+            .into_iter()
+            .take(20)
+            .map(|(_, path)| path.clone())
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        self.slash_index = self.slash_index.min(items.len() - 1);
+        self.editor.set_suggestions(&token, items, self.slash_index);
+        self.editor.set_ghost("");
+        true
+    }
+
+    /// Accepts the highlighted `@file` suggestion, replacing the `@token`.
+    fn accept_file_completion(&mut self) -> bool {
+        if !self.file_completion || self.editor.suggestions().is_empty() {
+            return false;
+        }
+        let selected = self
+            .editor
+            .suggestions()
+            .get(self.editor.suggestion_index())
+            .cloned()
+            .unwrap_or_default();
+        if selected.is_empty() {
+            return false;
+        }
+        let (start, end, _) = self.editor.token_at_cursor();
+        self.editor
+            .replace_range(start, end, &format!("@{selected} "));
+        self.clear_slash_menu();
+        true
     }
 
     /// The names currently offered by slash completion.
@@ -4802,6 +5539,18 @@ impl App {
                 styles.dim(),
             ))));
         }
+        if !self.update_available.is_empty() {
+            lines.push(center(Line::from(Span::styled(
+                truncate(
+                    &format!(
+                        "update {} available · run tern update",
+                        self.update_available
+                    ),
+                    width,
+                ),
+                styles.warn(),
+            ))));
+        }
         lines.push(Line::default());
         lines.push(center(Line::from(vec![
             Span::styled("Ctrl+P".to_string(), styles.accent()),
@@ -4818,7 +5567,7 @@ impl App {
 
     fn has_status_notice(&self) -> bool {
         let trimmed = self.status.trim();
-        self.running || (!trimmed.is_empty() && trimmed != "Ready")
+        self.running || !self.attachments.is_empty() || (!trimmed.is_empty() && trimmed != "Ready")
     }
 
     // ------------------------------------------------------------------
@@ -5144,6 +5893,18 @@ impl App {
                 Span::styled(format!("{spin} "), styles.amber()),
                 Span::styled(msg, styles.muted()),
             ])
+        } else if !self.attachments.is_empty() {
+            let names: Vec<String> = self
+                .attachments
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            let label = format!(
+                "📎 {} image(s): {} · /attach clear",
+                names.len(),
+                names.join(", ")
+            );
+            Line::from(Span::styled(truncate(&label, width), styles.teal()))
         } else {
             Line::from(Span::styled(
                 truncate(self.status.trim(), width),
@@ -5699,6 +6460,24 @@ impl App {
             mode_label.to_string(),
             Some(StatusAction::Yolo),
         ));
+        if self.super_yolo {
+            let label = "SUPER YOLO !!".to_string();
+            segments.push((
+                vec![Span::styled(label.clone(), styles.status_alert())],
+                label,
+                Some(StatusAction::Yolo),
+            ));
+        }
+        if self.config.max_cost_usd > 0.0 && self.budget_ratio >= self.config.budget_warn_ratio {
+            let percent = (self.budget_ratio * 100.0).round() as i64;
+            let label = format!("⚠ {percent}% budget");
+            let style = if self.budget_ratio >= 1.0 {
+                styles.status_alert()
+            } else {
+                styles.warn()
+            };
+            segments.push((vec![Span::styled(label.clone(), style)], label, None));
+        }
         if let Some(git) = &self.sidebar.git
             && !git.branch.is_empty()
         {
@@ -5849,7 +6628,9 @@ impl App {
                 Some(modal) => {
                     let view = modal.view(inner_w, inner_rows, &self.styles);
                     let scroll = match modal {
-                        Modal::Changelog(text) | Modal::Stats(text) => text.scroll_info(),
+                        Modal::Changelog(text) | Modal::Stats(text) | Modal::Diff(text) => {
+                            text.scroll_info()
+                        }
                         _ => None,
                     };
                     (view, scroll)
@@ -5916,7 +6697,77 @@ fn turn_row(turn: TurnInfo) -> RewindTurn {
     }
 }
 
-/// Converts an integrations git status into the sidebar summary.
+/// The MIME type for a supported image path.
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())?
+        .to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    })
+}
+
+/// The trailing `max` bytes of `output`, cut on a character boundary.
+fn output_tail(output: &str, max: usize) -> String {
+    if output.len() <= max {
+        return output.to_string();
+    }
+    let mut start = output.len() - max;
+    while start < output.len() && !output.is_char_boundary(start) {
+        start += 1;
+    }
+    output[start..].to_string()
+}
+
+/// Fuzzy scores a workspace path against an `@file` query.
+///
+/// A case-insensitive substring match outranks a subsequence match, and a
+/// match inside the file name outranks one in a parent directory. Returns
+/// `None` when the query is not a subsequence of the path.
+fn file_match_score(path: &str, query: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let path_lower = path.to_ascii_lowercase();
+    let query_lower = query.to_ascii_lowercase();
+    if let Some(position) = path_lower.find(&query_lower) {
+        let basename_bonus = if path_lower
+            .rsplit('/')
+            .next()
+            .map(|name| name.contains(&query_lower))
+            .unwrap_or(false)
+        {
+            1_000
+        } else {
+            0
+        };
+        return Some(2_000 + basename_bonus - position as i64 - path.len() as i64);
+    }
+    let mut pending = query_lower.chars().peekable();
+    let mut gaps = 0i64;
+    let mut last = 0i64;
+    for (index, ch) in path_lower.chars().enumerate() {
+        let Some(&wanted) = pending.peek() else {
+            break;
+        };
+        if ch == wanted {
+            pending.next();
+            gaps += index as i64 - last;
+            last = index as i64;
+        }
+    }
+    if pending.peek().is_none() {
+        Some(1_000 - gaps - path.len() as i64)
+    } else {
+        None
+    }
+}
+
 /// The payload a right-click places on the clipboard for one entry.
 ///
 /// Tool entries prefer their output, then their arguments; every other entry
@@ -6409,7 +7260,7 @@ mod tests {
         type_text(&mut app, "/help");
         app.handle_key(key(KeyCode::Enter));
         assert!(matches!(app.modal, Some(Modal::Help(_))));
-        let text = screen(&mut app, 100, 30);
+        let text = screen(&mut app, 100, 50);
         assert!(text.contains("Commands"));
         assert!(text.contains("/model"));
         app.handle_key(key(KeyCode::Esc));
@@ -6923,13 +7774,8 @@ mod tests {
 
         // `/plugins` is an alias for `/ext`.
         app.handle_slash("/plugins");
-        assert!(
-            app.entries
-                .iter()
-                .any(|entry| entry.text.contains("Extensions:")),
-            "{:#?}",
-            app.entries
-        );
+        assert!(matches!(app.modal, Some(Modal::Diff(_))));
+        assert!(screen(&mut app, 110, 40).contains("Extensions & Runtime"));
     }
 
     #[test]
@@ -7875,5 +8721,271 @@ mod tests {
         opts2.config_dir = Some(cfg.path().to_path_buf());
         let repeat = App::new(opts2);
         assert!(repeat.modal.is_none());
+    }
+
+    #[test]
+    fn at_file_completion_matches_and_accepts_paths() {
+        let mut app = App::new(TuiOptions::default());
+        app.workspace_files = vec![
+            "src/app.rs".into(),
+            "src/lib.rs".into(),
+            "README.md".into(),
+            "crates/tern-tui/src/app.rs".into(),
+        ];
+        type_text(&mut app, "@src/ap");
+        assert!(app.file_completion);
+        assert_eq!(app.editor.suggestions()[0], "src/app.rs");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.editor.value(), "@src/app.rs ");
+        // Enter only accepted the completion; nothing was submitted.
+        assert!(!app.running);
+        assert!(app.entries.is_empty());
+
+        // Tab and Right accept as well, and a subsequence query still matches.
+        app.editor.reset();
+        type_text(&mut app, "@rme");
+        assert!(app.editor.suggestions().contains(&"README.md".to_string()));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.editor.value(), "@README.md ");
+        app.editor.reset();
+        type_text(&mut app, "@lib");
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.editor.value(), "@src/lib.rs ");
+
+        // A non-matching token leaves the slash menu alone.
+        app.editor.reset();
+        type_text(&mut app, "@zzz");
+        assert!(!app.file_completion);
+        assert!(app.editor.suggestions().is_empty());
+    }
+
+    #[test]
+    fn attach_command_and_pasted_paths_build_data_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), b"png-bytes").unwrap();
+        let mut app = App::new(TuiOptions::default().with_work_dir(dir.path()));
+        app.handle_slash("/attach shot.png");
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].0, "shot.png");
+        assert!(app.attachments[0].1.starts_with("data:image/png;base64,"));
+        let text = screen(&mut app, 100, 24);
+        assert!(text.contains("1 image(s)"), "{text}");
+
+        app.handle_slash("/attach clear");
+        assert!(app.attachments.is_empty());
+
+        // Pasting a path to an existing image attaches instead of inserting.
+        app.handle_paste("shot.png");
+        assert_eq!(app.attachments.len(), 1);
+        assert!(app.editor.value().is_empty());
+
+        // The next turn drains the attachments into the request.
+        let expected = app.attachments[0].1.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        app.set_spawner(Arc::new(move |request: TurnRequest| {
+            sink.lock().unwrap().push(request.images.clone());
+        }));
+        type_text(&mut app, "look at this");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(seen.lock().unwrap().as_slice(), &[vec![expected]]);
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn hidden_super_yolo_toggles_and_clears_with_the_mode() {
+        let mut app = App::new(TuiOptions::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sink = calls.clone();
+        app.set_super_yolo_hook(Arc::new(move |enabled: bool| {
+            sink.lock().unwrap().push(enabled);
+        }));
+        assert!(commands::find_spec("super-yolo").is_none());
+        app.handle_slash("/super-yolo");
+        assert!(app.super_yolo);
+        assert_eq!(app.config.permission_mode, "yolo");
+        assert_eq!(calls.lock().unwrap().as_slice(), &[true]);
+        let text = screen(&mut app, 100, 24);
+        assert!(text.contains("SUPER YOLO !!"), "{text}");
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("SUPER YOLO enabled"))
+        );
+
+        // Switching to a non-YOLO mode clears the flag and notifies the hook.
+        app.handle_slash("/mode ask");
+        assert!(!app.super_yolo);
+        assert_eq!(app.config.permission_mode, "ask");
+        assert_eq!(calls.lock().unwrap().as_slice(), &[true, false]);
+
+        // Ctrl+Y toggling YOLO off also clears super-yolo.
+        app.handle_slash("/superyolo");
+        assert!(app.super_yolo);
+        app.handle_key(ctrl('y'));
+        assert!(!app.super_yolo);
+        assert_ne!(app.config.permission_mode, "yolo");
+        assert_eq!(calls.lock().unwrap().last(), Some(&false));
+    }
+
+    #[test]
+    fn memory_command_manages_project_and_global_notes() {
+        let work = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            TuiOptions::default()
+                .with_work_dir(work.path())
+                .with_config_dir(cfg.path()),
+        );
+
+        app.handle_slash("/memory add notes Remember the API");
+        let project_file = work.path().join(".tern/memory/notes.md");
+        assert!(project_file.is_file());
+        assert!(
+            std::fs::read_to_string(&project_file)
+                .unwrap()
+                .contains("Remember the API")
+        );
+
+        app.handle_slash("/memory list");
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.text.contains("notes · project")),
+            "{:#?}",
+            app.entries
+        );
+
+        app.handle_slash("/memory show notes");
+        assert!(
+            app.entries
+                .last()
+                .unwrap()
+                .text
+                .contains("Remember the API")
+        );
+
+        app.handle_slash("/memory --global add shared Global rule");
+        assert!(cfg.path().join("memory/shared.md").is_file());
+
+        app.handle_slash("/memory rm notes");
+        assert!(!project_file.exists());
+        assert!(app.entries.last().unwrap().text.contains("Deleted memory"));
+    }
+
+    #[test]
+    fn ext_panel_lists_runtime_lsp_mcp_skills_and_commands() {
+        let mut app = App::new(TuiOptions::default());
+        app.opts.mcp_servers = vec![McpServerRow {
+            name: "fs".into(),
+            transport: "stdio".into(),
+            connected: true,
+            tool_count: 3,
+            error: None,
+        }];
+        app.opts.skills = vec![SkillRow {
+            name: "deploy".into(),
+            description: "Ship it".into(),
+            scope: "project".into(),
+        }];
+        app.handle_slash("/ext");
+        assert!(matches!(app.modal, Some(Modal::Diff(_))));
+        let text = screen(&mut app, 110, 40);
+        for expected in [
+            "Extensions & Runtime",
+            "Sandbox backend",
+            "LSP servers",
+            "MCP servers (1)",
+            "fs",
+            "Skills (1)",
+            "deploy",
+            "Custom commands (0)",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn clicking_a_shell_job_row_opens_its_output() {
+        let mut app = App::new(TuiOptions::default().with_git(git_state()));
+        app.sidebar.jobs = vec![crate::sidebar::JobRow {
+            id: "job-1".into(),
+            command: "cargo watch -x test".into(),
+            status: "running".into(),
+            elapsed_secs: 3,
+            output_tail: "test one ok\ntest two ok".into(),
+        }];
+        let text = screen(&mut app, 130, 40);
+        assert!(text.contains("SHELL JOBS (1 running)"), "{text}");
+        let hit = app
+            .sidebar_hits
+            .iter()
+            .find(|hit| hit.target == SidebarTarget::Job("job-1".into()))
+            .cloned()
+            .expect("job row target");
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.start + 2,
+            app.layout.sidebar.unwrap().y + hit.row as u16,
+        ));
+        assert!(matches!(app.modal, Some(Modal::Diff(_))));
+        let detail = screen(&mut app, 110, 34);
+        assert!(detail.contains("cargo watch -x test"), "{detail}");
+        assert!(detail.contains("test two ok"), "{detail}");
+    }
+
+    #[test]
+    fn budget_crossings_show_a_pill_and_warn_once() {
+        let config = tern_config::Config {
+            max_cost_usd: 1.0,
+            budget_warn_ratio: 0.5,
+            ..tern_config::Config::default()
+        };
+        let mut app = App::new(TuiOptions::default().with_config(config));
+        app.handle_msg(AppMsg::Agent(tern_agent::Event {
+            event_type: tern_agent::EventType::Usage,
+            total_cost_usd: 0.85,
+            budget_ratio: 0.85,
+            budget_limit_usd: 1.0,
+            ..tern_agent::Event::default()
+        }));
+        assert!((app.budget_ratio - 0.85).abs() < f64::EPSILON);
+        assert!(app.budget_warned);
+        let warnings = app
+            .entries
+            .iter()
+            .filter(|entry| entry.text.contains("Budget warning"))
+            .count();
+        assert_eq!(warnings, 1);
+        let text = screen(&mut app, 110, 24);
+        assert!(text.contains("85% budget"), "{text}");
+
+        // A second usage event below the alert threshold keeps the single warning.
+        app.handle_msg(AppMsg::Agent(tern_agent::Event {
+            event_type: tern_agent::EventType::Usage,
+            total_cost_usd: 0.9,
+            budget_ratio: 0.9,
+            budget_limit_usd: 1.0,
+            ..tern_agent::Event::default()
+        }));
+        assert_eq!(
+            app.entries
+                .iter()
+                .filter(|entry| entry.text.contains("Budget warning"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn update_available_renders_a_welcome_banner() {
+        let mut app = App::new(TuiOptions::default().with_version("0.8.0"));
+        app.handle_msg(AppMsg::UpdateAvailable("9.9.9".into()));
+        assert_eq!(app.update_available, "9.9.9");
+        let text = screen(&mut app, 100, 30);
+        assert!(
+            text.contains("update 9.9.9 available · run tern update"),
+            "{text}"
+        );
     }
 }

@@ -23,6 +23,7 @@ use crate::Env;
 use crate::cli::{Cli, OutputFormat};
 use crate::provider_factory::{build_provider, is_loopback_base_url, provider_needs_no_key};
 use crate::runtime::{Runtime, RuntimeOptions, resolve_config_api_key};
+use crate::update::build_update_checker;
 
 /// Shared, write-through text sink used by print mode.
 pub struct PrintSink {
@@ -247,6 +248,10 @@ pub async fn run_default(cli: Cli, env: Env, out: &mut dyn Write, err: &mut dyn 
             return 1;
         }
     };
+    if cli.flags.super_yolo {
+        config.sandbox = false;
+        config.permission_mode = "yolo".to_string();
+    }
 
     let mut needs_setup = false;
     if config.api_key.trim().is_empty() {
@@ -299,7 +304,15 @@ pub async fn run_default(cli: Cli, env: Env, out: &mut dyn Write, err: &mut dyn 
     match format {
         OutputFormat::Text => {
             let sink = PrintSink::new(std::io::stdout());
-            let rt = match build_print_runtime(config, env, provider, sink.handler()).await {
+            let rt = match build_print_runtime(
+                config,
+                env,
+                provider,
+                sink.handler(),
+                cli.flags.super_yolo,
+            )
+            .await
+            {
                 Ok(rt) => rt,
                 Err(error) => {
                     let _ = writeln!(err, "tern: {error}");
@@ -319,6 +332,7 @@ pub async fn run_default(cli: Cli, env: Env, out: &mut dyn Write, err: &mut dyn 
                 provider,
                 sink.event_handler(),
                 sink.subagent_handler(),
+                cli.flags.super_yolo,
             )
             .await
             {
@@ -334,14 +348,21 @@ pub async fn run_default(cli: Cli, env: Env, out: &mut dyn Write, err: &mut dyn 
             code
         }
         OutputFormat::Json => {
-            let rt =
-                match build_print_runtime(config, env, provider, Arc::new(|_: &Event| {})).await {
-                    Ok(rt) => rt,
-                    Err(error) => {
-                        let _ = writeln!(err, "tern: {error}");
-                        return 1;
-                    }
-                };
+            let rt = match build_print_runtime(
+                config,
+                env,
+                provider,
+                Arc::new(|_: &Event| {}),
+                cli.flags.super_yolo,
+            )
+            .await
+            {
+                Ok(rt) => rt,
+                Err(error) => {
+                    let _ = writeln!(err, "tern: {error}");
+                    return 1;
+                }
+            };
             report_warnings(&rt, err);
             let code = run_json_result(&rt, &prompt, out, err).await;
             rt.close().await;
@@ -361,6 +382,7 @@ async fn build_print_runtime(
     env: Env,
     provider: Arc<dyn Provider>,
     handler: EventHandler,
+    super_yolo: bool,
 ) -> anyhow::Result<Runtime> {
     Runtime::build(RuntimeOptions {
         config: config.clone(),
@@ -369,6 +391,7 @@ async fn build_print_runtime(
         config_dir: Some(env.config_dir.clone()),
         data_dir: Some(env.data_dir.clone()),
         on_event: Some(handler),
+        super_yolo,
         ..RuntimeOptions::new(config, env.work_dir, provider)
     })
     .await
@@ -381,6 +404,7 @@ async fn build_json_runtime(
     provider: Arc<dyn Provider>,
     events: EventHandler,
     subagents: tern_subagent::EventSink,
+    super_yolo: bool,
 ) -> anyhow::Result<Runtime> {
     Runtime::build(RuntimeOptions {
         config: config.clone(),
@@ -390,6 +414,7 @@ async fn build_json_runtime(
         data_dir: Some(env.data_dir.clone()),
         on_event: Some(events),
         on_subagent_event: Some(subagents),
+        super_yolo,
         ..RuntimeOptions::new(config, env.work_dir, provider)
     })
     .await
@@ -481,6 +506,11 @@ async fn run_interactive(
     needs_setup: bool,
     err: &mut dyn Write,
 ) -> i32 {
+    let mut config = config;
+    if cli.flags.super_yolo {
+        config.sandbox = false;
+        config.permission_mode = "yolo".to_string();
+    }
     let trusted =
         tern_config::is_workspace_trusted_in(&env.config_dir, &env.work_dir).unwrap_or(false);
     if !trusted && tern_config::has_project_extensions(&env.work_dir) {
@@ -538,6 +568,7 @@ async fn run_interactive(
         .map_err(|error| error.to_string())
     });
 
+    let update_checker = build_update_checker(env.version.clone(), env.config_dir.clone());
     let options = TuiOptions {
         config: config.clone(),
         work_dir: env.work_dir.clone(),
@@ -556,6 +587,7 @@ async fn run_interactive(
         context_window: capabilities.context_window,
         load_history: true,
         on_setup: Some(on_setup),
+        update_checker: Some(update_checker),
         ..TuiOptions::default()
     };
 
@@ -677,6 +709,7 @@ async fn run_rpc(
         provider,
         sink.event_handler(),
         sink.subagent_handler(),
+        false,
     )
     .await
     {
@@ -979,6 +1012,7 @@ mod tests {
             mock,
             sink.event_handler(),
             sink.subagent_handler(),
+            false,
         )
         .await
         .unwrap();

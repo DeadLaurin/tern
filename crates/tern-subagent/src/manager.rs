@@ -29,7 +29,7 @@ use tern_config::{Config as AppConfig, DEFAULT_MAX_STEPS};
 use tern_permission::{Engine, Mode};
 use tern_provider::{Provider, Usage};
 use tern_session::{SUB_MARKER, Session, SubagentLink};
-use tern_tools::Registry;
+use tern_tools::{LspManager, Registry, SandboxPolicy};
 
 use crate::approvals::ApprovalQueue;
 use crate::loader::{Loader, LoaderError, TrustCheck};
@@ -73,6 +73,10 @@ pub struct Config {
     pub registry: Option<Registry>,
     /// Parent permission engine; children are always derived from it.
     pub permission: Option<Engine>,
+    /// Parent OS sandbox policy inherited by sub-agent shell commands.
+    pub sandbox: SandboxPolicy,
+    /// Optional LSP manager used for automatic diagnostics.
+    pub lsp: Option<Arc<LspManager>>,
     /// Parent session used for child transcripts and sub-agent links.
     pub session: Option<Arc<Session>>,
     /// Shared cost budget.
@@ -116,6 +120,8 @@ impl std::fmt::Debug for Config {
                 "permission_mode",
                 &self.permission.as_ref().map(Engine::mode),
             )
+            .field("sandbox", &self.sandbox)
+            .field("lsp", &self.lsp.is_some())
             .field("session", &self.session.is_some())
             .field("budget", &self.budget.is_some())
             .field("approvals", &self.approvals.is_some())
@@ -295,6 +301,11 @@ impl Manager {
             .map(|engine| engine.mode() == Mode::Plan)
             .unwrap_or(false);
         cfg.permission = permission;
+    }
+
+    /// Updates the OS sandbox policy inherited by new agents.
+    pub fn set_sandbox(&self, sandbox: SandboxPolicy) {
+        write(&self.cfg).sandbox = sandbox;
     }
 
     /// Updates the default model used by new agents.
@@ -712,10 +723,14 @@ impl Manager {
             model = cfg.model.trim().to_string();
         }
 
+        let effective_sandbox = effective_sandbox(child_permission.as_ref(), cfg.sandbox);
+
         let mut runner = Runner::new(&id, definition.clone(), task.clone());
         runner.provider = cfg.provider.clone();
         runner.registry = cfg.registry.clone();
         runner.permission = child_permission;
+        runner.sandbox = effective_sandbox;
+        runner.lsp = cfg.lsp.clone();
         runner.session = cfg.session.clone();
         runner.parent_tool_call_id = task.parent_tool_call_id.clone();
         runner.work_dir = cfg.work_dir.clone();
@@ -840,6 +855,18 @@ impl Manager {
             cost_usd: report.cost_usd,
             duration_ms: i64::try_from(report.duration.as_millis()).unwrap_or(i64::MAX),
         });
+    }
+}
+
+/// Resolves the sandbox inherited by a child runner.
+///
+/// Super-yolo deliberately bypasses OS sandboxing, so the parent policy is
+/// ignored whenever the effective permission engine has super-yolo active.
+fn effective_sandbox(permission: Option<&Engine>, sandbox: SandboxPolicy) -> SandboxPolicy {
+    if permission.map(Engine::is_super_yolo).unwrap_or(false) {
+        SandboxPolicy::disabled()
+    } else {
+        sandbox
     }
 }
 
@@ -1050,6 +1077,30 @@ mod tests {
         assert!(manager.list().is_empty());
         assert!(manager.get_report("agent-1").is_none());
         assert!(manager.reports().is_empty());
+    }
+
+    #[test]
+    fn set_sandbox_and_super_yolo_override() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = Manager::new(config(dir.path()));
+        assert_eq!(manager.config().sandbox, SandboxPolicy::default());
+
+        let policy = SandboxPolicy::enabled(false);
+        manager.set_sandbox(policy);
+        assert_eq!(manager.config().sandbox, policy);
+        assert_eq!(effective_sandbox(None, policy), policy);
+
+        let engine = Engine::default();
+        assert_eq!(effective_sandbox(Some(&engine), policy), policy);
+
+        engine.set_super_yolo(true);
+        assert_eq!(
+            effective_sandbox(Some(&engine), manager.config().sandbox),
+            SandboxPolicy::disabled()
+        );
+        // Only the effective child policy is disabled; the manager keeps the
+        // configured policy for later non-super-yolo children.
+        assert_eq!(manager.config().sandbox, policy);
     }
 
     #[test]

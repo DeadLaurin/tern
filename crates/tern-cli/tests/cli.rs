@@ -40,6 +40,8 @@ impl TestEnv {
         command
             .args(args)
             .current_dir(&self.work)
+            .env("HOME", self._root.path())
+            .env("USERPROFILE", self._root.path())
             .env("TERN_CONFIG_DIR", &self.config)
             .env("TERN_DATA_DIR", &self.data)
             .env("NO_COLOR", "1")

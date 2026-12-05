@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -28,6 +28,7 @@ use crate::registry::{
     DEFAULT_OUTPUT_CAP, OutputStream, StreamCallback, TOOL_BASH, Tool, ToolContext, ToolResult,
     truncate_once,
 };
+use crate::sandbox::{SandboxPolicy, wrap_command};
 
 /// Default foreground timeout in seconds.
 pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 60;
@@ -253,19 +254,29 @@ pub fn non_interactive_env(base: Option<Vec<(String, String)>>) -> Vec<(String, 
     out
 }
 
+/// Returns the shell executable and the arguments (prefix plus command
+/// string) that should be spawned, before sandbox wrapping.
+fn shell_invocation(spec: &[String], command: &str) -> (String, Vec<String>) {
+    let (program, prefix): (&str, &[String]) = match spec.split_first() {
+        Some((program, rest)) => (program.as_str(), rest),
+        None => ("sh", &[]),
+    };
+    let mut args = prefix.to_vec();
+    args.push(command.to_string());
+    (program.to_string(), args)
+}
+
 fn build_shell_command(
     spec: &[String],
     command: &str,
     work_dir: &Path,
     env: &[(String, String)],
+    sandbox: &SandboxPolicy,
 ) -> Command {
-    let (program, prefix): (&str, &[String]) = match spec.split_first() {
-        Some((program, rest)) => (program.as_str(), rest),
-        None => ("sh", &[]),
-    };
+    let (program, args) = shell_invocation(spec, command);
+    let (program, args) = wrap_command(work_dir, &program, &args, sandbox);
     let mut cmd = Command::new(program);
-    cmd.args(prefix);
-    cmd.arg(command);
+    cmd.args(args);
     cmd.current_dir(work_dir);
     cmd.env_clear();
     cmd.envs(non_interactive_env(None));
@@ -344,7 +355,8 @@ async fn pump<R>(
 // ---------------------------------------------------------------------------
 
 /// Lifecycle state of a background job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum JobStatus {
     /// The process is still running.
     #[default]
@@ -376,7 +388,7 @@ impl std::fmt::Display for JobStatus {
 }
 
 /// A point-in-time view of a background job.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSnapshot {
     /// Job identifier, `job-N`.
     pub id: String,
@@ -394,6 +406,18 @@ pub struct JobSnapshot {
     pub started_at: SystemTime,
     /// Elapsed run time.
     pub duration: Duration,
+}
+
+impl JobSnapshot {
+    /// Elapsed run time in whole milliseconds.
+    pub fn elapsed_ms(&self) -> u64 {
+        self.duration.as_millis() as u64
+    }
+
+    /// Reports whether the job is still running.
+    pub fn is_running(&self) -> bool {
+        self.status == JobStatus::Running
+    }
 }
 
 #[derive(Debug)]
@@ -565,6 +589,27 @@ impl JobManager {
         max_output: usize,
         env: &[(String, String)],
     ) -> Result<JobSnapshot, ToolError> {
+        self.start_with_policy(
+            spec,
+            command,
+            work_dir,
+            max_output,
+            env,
+            &SandboxPolicy::default(),
+        )
+        .await
+    }
+
+    /// Launches `command` in a background job, honouring `sandbox`.
+    pub async fn start_with_policy(
+        &self,
+        spec: &[String],
+        command: &str,
+        work_dir: &Path,
+        max_output: usize,
+        env: &[(String, String)],
+        sandbox: &SandboxPolicy,
+    ) -> Result<JobSnapshot, ToolError> {
         if command.trim().is_empty() {
             return Err(ToolError::new(TOOL_BASH, "command must not be empty"));
         }
@@ -578,7 +623,7 @@ impl JobManager {
             format!("job-{}", inner.seq)
         };
 
-        let mut cmd = build_shell_command(spec, command, work_dir, env);
+        let mut cmd = build_shell_command(spec, command, work_dir, env, sandbox);
         configure_process_group(&mut cmd);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -656,6 +701,51 @@ impl JobManager {
                 job.snapshot()
             })
             .collect()
+    }
+
+    /// Returns snapshots for all known jobs, newest first.
+    pub fn list_snapshots(&self) -> Vec<JobSnapshot> {
+        let mut snapshots = self.list();
+        snapshots.reverse();
+        snapshots
+    }
+
+    /// Returns the current snapshot for `id`, including the latest captured
+    /// output tail. Unlike [`JobManager::poll`] this never errors; unknown ids
+    /// simply yield `None`.
+    pub fn snapshot(&self, id: &str) -> Option<JobSnapshot> {
+        self.poll(id)
+    }
+
+    /// Terminates a running background job and returns whether a running job
+    /// was found and signalled.
+    ///
+    /// The call is synchronous so the TUI and web UI can kill a job from event
+    /// handlers. The polite `SIGTERM` is sent immediately; a forceful kill is
+    /// scheduled when a Tokio runtime is available.
+    pub fn kill_job(&self, id: &str) -> bool {
+        let job = { lock(&self.inner).jobs.get(id).cloned() };
+        let Some(job) = job else {
+            return false;
+        };
+        if job.exited() {
+            return false;
+        }
+        job.kill_requested.store(true, Ordering::SeqCst);
+        let signalled = job.signal(false).is_ok();
+        if !signalled {
+            return false;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let job = Arc::clone(&job);
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if !job.exited() {
+                    let _ = job.signal(true);
+                }
+            });
+        }
+        true
     }
 
     /// Terminates a job (politely, then forcefully) and returns its final
@@ -787,6 +877,18 @@ impl BashTool {
         Self { jobs: manager }
     }
 
+    /// Returns a bash tool sharing a reference-counted job manager.
+    pub fn with_jobs(jobs: Arc<JobManager>) -> Self {
+        Self {
+            jobs: (*jobs).clone(),
+        }
+    }
+
+    /// Returns a reference-counted handle to the tool's job manager.
+    pub fn job_manager(&self) -> Arc<JobManager> {
+        Arc::new(self.jobs.clone())
+    }
+
     /// Returns the tool's job manager.
     pub fn jobs(&self) -> &JobManager {
         &self.jobs
@@ -814,12 +916,13 @@ impl BashTool {
         let spec = shell_spec(ctx.shell.as_deref());
         let snapshot = self
             .jobs
-            .start(
+            .start_with_policy(
                 &spec,
                 &args.command,
                 &ctx.working_dir(),
                 ctx.output_limit(),
                 &ctx.env,
+                &ctx.sandbox,
             )
             .await?;
         let output = format!(
@@ -885,7 +988,13 @@ impl BashTool {
         };
 
         let spec = shell_spec(ctx.shell.as_deref());
-        let mut cmd = build_shell_command(&spec, &args.command, &ctx.working_dir(), &ctx.env);
+        let mut cmd = build_shell_command(
+            &spec,
+            &args.command,
+            &ctx.working_dir(),
+            &ctx.env,
+            &ctx.sandbox,
+        );
         configure_process_group(&mut cmd);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1606,6 +1715,127 @@ mod tests {
         };
         assert!(joined.contains("value"), "{joined}");
         assert!(joined.contains("stderr:"), "{joined}");
+        tool.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn job_snapshots_are_serializable_and_newest_first() {
+        let dir = workspace();
+        let tool = BashTool::new();
+        let manager = tool.job_manager();
+        manager
+            .start(&shell_spec(Some("sh")), "echo one", dir.path(), 1024, &[])
+            .await
+            .unwrap();
+        manager
+            .start(
+                &shell_spec(Some("sh")),
+                "exec sleep 30",
+                dir.path(),
+                1024,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let snapshots = manager.list_snapshots();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].id, "job-2");
+        assert_eq!(snapshots[1].id, "job-1");
+        assert!(snapshots[0].is_running());
+
+        let first = manager.snapshot("job-1").expect("job-1 snapshot");
+        assert_eq!(first.command, "echo one");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished = first;
+        while finished.is_running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            finished = manager.snapshot("job-1").expect("job-1 snapshot");
+        }
+        assert!(!finished.is_running(), "{:?}", finished.status);
+
+        let value = serde_json::to_value(&finished).unwrap();
+        assert_eq!(value["id"], json!("job-1"));
+        assert_eq!(value["command"], json!("echo one"));
+        assert!(value["status"].is_string(), "{value}");
+        assert!(value["exit_code"].is_number(), "{value}");
+        assert!(value["output"].is_string(), "{value}");
+
+        assert!(manager.snapshot("job-99").is_none());
+        assert!(!manager.kill_job("job-99"));
+        manager.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_job_terminates_running_jobs() {
+        let dir = workspace();
+        let tool = BashTool::new();
+        let manager = tool.job_manager();
+        let snapshot = manager
+            .start(
+                &shell_spec(Some("sh")),
+                "exec sleep 30",
+                dir.path(),
+                1024,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        assert!(manager.kill_job(&snapshot.id));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut latest = manager.snapshot(&snapshot.id).expect("snapshot");
+        while latest.is_running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            latest = manager.snapshot(&snapshot.id).expect("snapshot");
+        }
+        assert!(!latest.is_running(), "{:?}", latest.status);
+        // A finished job is no longer killable.
+        assert!(!manager.kill_job(&snapshot.id));
+        manager.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandboxed_foreground_allows_workspace_writes() {
+        if crate::sandbox::sandbox_backend() != "sandbox-exec" {
+            return;
+        }
+        let dir = workspace();
+        let ctx = ctx_for(dir.path()).with_sandbox(SandboxPolicy::enabled(true));
+        let tool = BashTool::new();
+        let res = run_tool(
+            &tool,
+            &ctx,
+            json!({"command": "echo hi > out.txt && cat out.txt"}),
+        )
+        .await
+        .unwrap();
+        assert!(!res.is_error, "{}", res.output);
+        assert!(res.output.contains("hi"), "{}", res.output);
+        assert_eq!(res.metadata["exit_code"], json!(0));
+        tool.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandboxed_background_reports_job() {
+        if crate::sandbox::sandbox_backend() != "sandbox-exec" {
+            return;
+        }
+        let dir = workspace();
+        let ctx = ctx_for(dir.path()).with_sandbox(SandboxPolicy::enabled(false));
+        let tool = BashTool::new();
+        let res = run_tool(
+            &tool,
+            &ctx,
+            json!({"command": "echo started", "background": true}),
+        )
+        .await
+        .unwrap();
+        assert!(res.metadata["job_id"].is_string(), "{}", res.output);
         tool.shutdown().await.unwrap();
     }
 

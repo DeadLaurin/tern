@@ -21,7 +21,7 @@ use tern_permission::{Engine, Mode, Policy, WebPolicy};
 use tern_provider::{Provider, Usage};
 use tern_session::{Session, Store as SessionStore};
 use tern_subagent::{Event as SubagentEvent, EventSink, Manager, ManagerConfig, TaskTool};
-use tern_tools::{AskUser, Registry, TodoStore, TodoTool};
+use tern_tools::{AskUser, JobManager, LspManager, Registry, SandboxPolicy, TodoStore, TodoTool};
 use tokio_util::sync::CancellationToken;
 
 use crate::provider_factory::{build_provider, is_loopback_base_url, provider_needs_no_key};
@@ -44,6 +44,8 @@ pub struct RuntimeOptions {
     pub continue_latest: bool,
     /// Force plan (read-only) mode regardless of the configured mode.
     pub plan: bool,
+    /// Hidden super-yolo mode: yolo permissions without the OS sandbox.
+    pub super_yolo: bool,
     /// Agent event observer.
     pub on_event: Option<EventHandler>,
     /// Sub-agent event observer.
@@ -68,6 +70,7 @@ impl RuntimeOptions {
             resume: None,
             continue_latest: false,
             plan: false,
+            super_yolo: false,
             on_event: None,
             on_subagent_event: None,
             on_approve: None,
@@ -99,6 +102,10 @@ pub struct Runtime {
     pub checkpoints: CheckpointStore,
     /// Tool registry.
     pub registry: Registry,
+    /// Language-server manager shared with tools and sub-agents.
+    pub lsp: Arc<LspManager>,
+    /// Background shell-job manager shared with the bash tool.
+    pub jobs: Arc<JobManager>,
     /// Structured todo store.
     pub todos: Arc<TodoStore>,
     /// Lifecycle hooks.
@@ -161,6 +168,14 @@ impl Runtime {
             work_dir: Some(work_dir.clone()),
             ..Policy::default()
         }));
+        if opts.super_yolo {
+            permissions.set_super_yolo(true);
+        }
+        let sandbox = if opts.config.sandbox && !opts.super_yolo {
+            SandboxPolicy::enabled(true)
+        } else {
+            SandboxPolicy::disabled()
+        };
 
         let session_store = SessionStore::new(&data_dir)?;
         let session = Arc::new(open_session(
@@ -210,7 +225,9 @@ impl Runtime {
         let mcp = Arc::new(tern_ext::Manager::new(mcp_configs.clone()));
 
         // --- Tool registry -------------------------------------------------
-        let registry = Registry::new();
+        let lsp = Arc::new(LspManager::new(work_dir.clone()));
+        let registry = Registry::with_lsp(lsp.clone());
+        let jobs = registry.job_manager();
         let todos = Arc::new(TodoStore::new());
         registry.register(Arc::new(TodoTool::with_store(todos.clone())));
         register_skill_tool(&registry, work_dir.clone());
@@ -313,6 +330,8 @@ impl Runtime {
             work_dir: work_dir.clone(),
             shell: (!opts.config.shell.trim().is_empty()).then(|| opts.config.shell.clone()),
             global_config_dir: config_dir.clone(),
+            sandbox,
+            lsp: Some(lsp.clone()),
             provider: Some(opts.provider.clone()),
             registry: Some(registry.clone()),
             permission: Some(permissions.as_ref().clone()),
@@ -337,6 +356,8 @@ impl Runtime {
             .with_session(session.clone())
             .with_hooks(hooks.clone())
             .with_todos(todos.clone())
+            .with_sandbox(sandbox)
+            .with_lsp(lsp.clone())
             .with_work_dir(work_dir.clone());
         if let Some(handler) = opts.on_event {
             agent_options = agent_options.with_on_event(handler);
@@ -360,6 +381,8 @@ impl Runtime {
             session,
             checkpoints,
             registry,
+            lsp,
+            jobs,
             todos,
             hooks,
             mcp,
@@ -734,6 +757,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(key, "local");
+    }
+
+    #[tokio::test]
+    async fn super_yolo_disables_the_sandbox_and_escalates_permissions() {
+        let root = TempDir::new().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let provider = Arc::new(MockProvider::new());
+        let rt = Runtime::build(RuntimeOptions {
+            config: config(),
+            work_dir: work.clone(),
+            provider: provider.clone(),
+            config_dir: Some(root.path().join("config")),
+            data_dir: Some(root.path().join("data")),
+            super_yolo: true,
+            ..RuntimeOptions::new(config(), work, provider)
+        })
+        .await
+        .unwrap();
+        assert!(rt.permissions.is_super_yolo());
+        assert!(!rt.agent.sandbox().enabled);
+        assert!(rt.registry.contains("lsp"));
+        rt.close().await;
     }
 
     #[test]

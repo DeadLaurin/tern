@@ -110,6 +110,27 @@ fn slash(path: &Path) -> String {
 }
 
 /// Renders `absolute` relative to the workspace when possible.
+/// Appends language-server diagnostics to a successful edit result.
+///
+/// Diagnostics are best-effort: a missing language server, a timeout, or a
+/// server crash leaves the result untouched.
+async fn append_lsp_diagnostics(ctx: &ToolContext, rel_path: &str, result: &mut ToolResult) {
+    let Some(lsp) = &ctx.lsp else {
+        return;
+    };
+    let timeout = std::time::Duration::from_millis(crate::lsp::DEFAULT_DIAGNOSTICS_TIMEOUT_MS);
+    let Ok(diagnostics) = lsp.diagnostics(rel_path, timeout).await else {
+        return;
+    };
+    if diagnostics.is_empty() {
+        return;
+    }
+    result.output.push_str("\n\n[LSP diagnostics]\n");
+    result
+        .output
+        .push_str(&crate::lsp::LspManager::format_diagnostics(&diagnostics));
+}
+
 fn display_path(ctx: &ToolContext, absolute: &Path) -> String {
     if let Ok(base) = resolve_with_ancestors(ctx.working_dir())
         && let Ok(rel) = absolute.strip_prefix(&base)
@@ -513,6 +534,7 @@ impl Tool for WriteTool {
         if let Some(diff) = unified_diff(&display, &previous, &args.content) {
             result.diff = Some(diff);
         }
+        append_lsp_diagnostics(ctx, &display, &mut result).await;
         Ok(result)
     }
 }
@@ -631,6 +653,7 @@ impl Tool for EditTool {
         if let Some(diff) = unified_diff(&display, &content, &updated) {
             result.diff = Some(diff);
         }
+        append_lsp_diagnostics(ctx, &display, &mut result).await;
         Ok(result)
     }
 }
@@ -786,6 +809,7 @@ impl Tool for MultiEditTool {
         if let Some(diff) = unified_diff(&display, &original_text, &content) {
             result.diff = Some(diff);
         }
+        append_lsp_diagnostics(ctx, &display, &mut result).await;
         Ok(result)
     }
 }

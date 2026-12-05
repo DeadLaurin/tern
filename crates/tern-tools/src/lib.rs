@@ -9,8 +9,10 @@
 //!   rejected before a tool opens anything.
 //! * [`bash`]: foreground and background shell execution with configurable
 //!   shells, timeouts, cancellation, bounded output capture, and process-group
-//!   cleanup so child trees never leak.
+//!   cleanup so child trees never leak. [`sandbox`] can wrap those commands in
+//!   an OS-level sandbox.
 //! * [`misc`]: the structured `todo` list and the interactive `ask_user` tool.
+//! * [`lsp`]: optional language-server diagnostics and code navigation.
 //!
 //! Tools are described by the [`Tool`] trait and collected in a [`Registry`],
 //! which produces deterministic [`tern_provider::ToolDef`]s for the model
@@ -34,8 +36,10 @@
 pub mod bash;
 pub mod error;
 pub mod files;
+pub mod lsp;
 pub mod misc;
 pub mod registry;
+pub mod sandbox;
 
 #[cfg(test)]
 mod test_support;
@@ -49,6 +53,7 @@ pub use files::{
     EditTool, GlobTool, GrepTool, LSTool, MAX_DIFF_BYTES, MAX_EDIT_FILE_BYTES, MAX_GREP_FILE_BYTES,
     MAX_READ_FILE_BYTES, MultiEditTool, ReadTool, WriteTool,
 };
+pub use lsp::{LspDiagnostic, LspManager, LspServerStatus, LspTool};
 pub use misc::{
     AskUserTool, TODO_CANCELLED, TODO_COMPLETED, TODO_IN_PROGRESS, TODO_PENDING, TodoItem,
     TodoStore, TodoTool, valid_todo_status,
@@ -56,6 +61,7 @@ pub use misc::{
 pub use registry::{
     AskUser, CheckpointCallback, DEFAULT_GREP_MAX_RESULTS, DEFAULT_OUTPUT_CAP, DEFAULT_READ_LIMIT,
     MAX_GLOB_MATCHES, OutputStream, Registry, StreamCallback, TOOL_ASK_USER, TOOL_BASH, TOOL_EDIT,
-    TOOL_GLOB, TOOL_GREP, TOOL_LS, TOOL_MULTI_EDIT, TOOL_READ, TOOL_TODO, TOOL_WRITE,
+    TOOL_GLOB, TOOL_GREP, TOOL_LS, TOOL_LSP, TOOL_MULTI_EDIT, TOOL_READ, TOOL_TODO, TOOL_WRITE,
     TodoUpdateCallback, Tool, ToolContext, ToolResult, builtin_tools, truncate_once,
 };
+pub use sandbox::{SandboxPolicy, sandbox_backend, wrap_command};

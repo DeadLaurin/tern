@@ -48,6 +48,10 @@ pub const DEFAULT_DEBUG_CACHE: bool = false;
 pub const DEFAULT_SHELL: &str = "";
 /// Default search backend.
 pub const DEFAULT_SEARCH_BACKEND: &str = "duckduckgo";
+/// Whether tool execution is sandboxed by default.
+pub const DEFAULT_SANDBOX: bool = true;
+/// Default fraction of the cost budget at which a warning is emitted.
+pub const DEFAULT_BUDGET_WARN_RATIO: f64 = 0.8;
 
 /// Environment variable overriding [`crate::config_dir`].
 pub const ENV_CONFIG_DIR: &str = "TERN_CONFIG_DIR";
@@ -81,6 +85,10 @@ pub const ENV_SHELL: &str = "TERN_SHELL";
 pub const ENV_SEARCH_BACKEND: &str = "TERN_SEARCH_BACKEND";
 /// Environment variable overriding [`Config::search_endpoint`].
 pub const ENV_SEARCH_ENDPOINT: &str = "TERN_SEARCH_ENDPOINT";
+/// Environment variable overriding [`Config::sandbox`].
+pub const ENV_SANDBOX: &str = "TERN_SANDBOX";
+/// Environment variable overriding [`Config::budget_warn_ratio`].
+pub const ENV_BUDGET_WARN_RATIO: &str = "TERN_BUDGET_WARN_RATIO";
 /// Environment variable selecting the provider.
 pub const ENV_PROVIDER: &str = "TERN_PROVIDER";
 /// Generic API key fallback for any provider.
@@ -169,6 +177,12 @@ pub struct Config {
     /// Custom search endpoint.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub search_endpoint: String,
+    /// Whether tool execution runs inside a sandbox. Defaults to `true`.
+    #[serde(default = "default_sandbox")]
+    pub sandbox: bool,
+    /// Fraction of the cost budget at which a warning is emitted, in `[0, 1]`.
+    #[serde(default = "default_budget_warn_ratio")]
+    pub budget_warn_ratio: f64,
     /// Per-model pricing table.
     pub pricing: BTreeMap<String, ModelPricing>,
     /// Resolved API key. Never serialized or printed unredacted.
@@ -199,6 +213,8 @@ impl std::fmt::Debug for Config {
             .field("shell", &self.shell)
             .field("search_backend", &self.search_backend)
             .field("search_endpoint", &self.search_endpoint)
+            .field("sandbox", &self.sandbox)
+            .field("budget_warn_ratio", &self.budget_warn_ratio)
             .field("pricing", &self.pricing)
             .field("api_key", &api_key)
             .finish()
@@ -223,6 +239,8 @@ impl Default for Config {
             shell: DEFAULT_SHELL.to_string(),
             search_backend: DEFAULT_SEARCH_BACKEND.to_string(),
             search_endpoint: String::new(),
+            sandbox: DEFAULT_SANDBOX,
+            budget_warn_ratio: DEFAULT_BUDGET_WARN_RATIO,
             pricing: default_pricing(),
             api_key: String::new(),
         }
@@ -338,6 +356,8 @@ pub struct FlagOverrides {
     pub search_backend: Option<String>,
     /// Overrides [`Config::search_endpoint`].
     pub search_endpoint: Option<String>,
+    /// Overrides [`Config::sandbox`].
+    pub sandbox: Option<bool>,
 }
 
 /// Resolves the effective configuration from the process environment.
@@ -436,6 +456,8 @@ pub fn load_with(opts: &LoadOptions, env: &dyn Environment) -> Result<Config> {
     };
     config.api_key = key;
 
+    config.budget_warn_ratio = clamp_budget_warn_ratio(config.budget_warn_ratio);
+
     config.validate()?;
     Ok(config)
 }
@@ -494,6 +516,8 @@ struct PartialConfig {
     shell: Option<String>,
     search_backend: Option<String>,
     search_endpoint: Option<String>,
+    sandbox: Option<bool>,
+    budget_warn_ratio: Option<f64>,
     pricing: Option<BTreeMap<String, ModelPricing>>,
 }
 
@@ -527,6 +551,8 @@ impl PartialConfig {
             shell,
             search_backend,
             search_endpoint,
+            sandbox,
+            budget_warn_ratio,
         );
         if let Some(pricing) = self.pricing {
             for (model, entry) in pricing {
@@ -723,6 +749,7 @@ fn apply_env(config: &mut Config, env: &dyn Environment) -> Result<()> {
     set_string_from_env(&mut config.search_backend, env, ENV_SEARCH_BACKEND);
     set_string_from_env(&mut config.search_endpoint, env, ENV_SEARCH_ENDPOINT);
 
+    set_bool_from_env(&mut config.sandbox, env, ENV_SANDBOX)?;
     set_i64_from_env(&mut config.max_steps, env, ENV_MAX_STEPS)?;
     set_i64_from_env(&mut config.max_agents, env, ENV_MAX_AGENTS)?;
     set_i64_from_env(&mut config.max_agent_depth, env, ENV_MAX_AGENT_DEPTH)?;
@@ -732,6 +759,7 @@ fn apply_env(config: &mut Config, env: &dyn Environment) -> Result<()> {
         env,
         ENV_AUTO_COMPACT_THRESHOLD,
     )?;
+    set_f64_from_env(&mut config.budget_warn_ratio, env, ENV_BUDGET_WARN_RATIO)?;
     set_bool_from_env(&mut config.debug_cache, env, ENV_DEBUG_CACHE)?;
     Ok(())
 }
@@ -819,6 +847,7 @@ fn apply_flags(config: &mut Config, flags: &FlagOverrides) {
         shell,
         search_backend,
         search_endpoint,
+        sandbox,
     );
 }
 
@@ -895,6 +924,15 @@ impl Config {
                 format_number(self.auto_compact_threshold)
             )));
         }
+        if !self.budget_warn_ratio.is_finite()
+            || self.budget_warn_ratio < 0.0
+            || self.budget_warn_ratio > 1.0
+        {
+            return Err(ConfigError::message(format!(
+                "budget_warn_ratio must be in [0, 1], got {}",
+                format_number(self.budget_warn_ratio)
+            )));
+        }
 
         for (model, pricing) in &self.pricing {
             if pricing.context_window < 0 {
@@ -936,6 +974,26 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+/// Returns the default for an absent [`Config::sandbox`].
+fn default_sandbox() -> bool {
+    DEFAULT_SANDBOX
+}
+
+/// Returns the default for an absent [`Config::budget_warn_ratio`].
+fn default_budget_warn_ratio() -> f64 {
+    DEFAULT_BUDGET_WARN_RATIO
+}
+
+/// Clamps a configured budget warning ratio into `[0, 1]`; non-finite values
+/// fall back to the default rather than propagating a nonsensical threshold.
+fn clamp_budget_warn_ratio(value: f64) -> f64 {
+    if value.is_nan() {
+        DEFAULT_BUDGET_WARN_RATIO
+    } else {
+        value.clamp(0.0, 1.0)
     }
 }
 
@@ -1038,6 +1096,8 @@ mod tests {
         assert_eq!(config.shell, "");
         assert_eq!(config.search_backend, "duckduckgo");
         assert_eq!(config.search_endpoint, "");
+        assert!(config.sandbox);
+        assert_eq!(config.budget_warn_ratio, 0.8);
         assert_eq!(config.api_key, "");
 
         let flash = config.pricing["deepseek-flash"];
@@ -2026,5 +2086,130 @@ mod tests {
         let preset: &ProviderPreset = lookup_provider("deepseek").unwrap();
         assert_eq!(preset.default_model, DEFAULT_MODEL);
         assert_eq!(preset.base_url, DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn sandbox_defaults_to_true_and_comes_from_global_config() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &MapEnvironment::new(),
+            FlagOverrides::default(),
+        );
+        assert_eq!(config.sandbox, DEFAULT_SANDBOX);
+        assert!(config.sandbox);
+
+        write_file(&config_dir.path().join("config.toml"), "sandbox = false\n");
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &MapEnvironment::new(),
+            FlagOverrides::default(),
+        );
+        assert!(!config.sandbox);
+    }
+
+    #[test]
+    fn sandbox_env_and_flags_override_global_config() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        write_file(&config_dir.path().join("config.toml"), "sandbox = true\n");
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &env(&[(ENV_SANDBOX, "false")]),
+            FlagOverrides::default(),
+        );
+        assert!(!config.sandbox);
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &env(&[(ENV_SANDBOX, "true")]),
+            FlagOverrides {
+                sandbox: Some(false),
+                ..FlagOverrides::default()
+            },
+        );
+        assert!(!config.sandbox);
+    }
+
+    #[test]
+    fn untrusted_project_config_cannot_disable_sandbox() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        write_file(
+            &work_dir.path().join(".tern").join("config.toml"),
+            "sandbox = false\nbudget_warn_ratio = 0.1\n",
+        );
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &MapEnvironment::new(),
+            FlagOverrides::default(),
+        );
+        assert!(config.sandbox);
+        assert_eq!(config.budget_warn_ratio, DEFAULT_BUDGET_WARN_RATIO);
+    }
+
+    #[test]
+    fn budget_warn_ratio_defaults_and_reads_from_env() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &MapEnvironment::new(),
+            FlagOverrides::default(),
+        );
+        assert_eq!(config.budget_warn_ratio, DEFAULT_BUDGET_WARN_RATIO);
+
+        write_file(
+            &config_dir.path().join("config.toml"),
+            "budget_warn_ratio = 0.5\n",
+        );
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &env(&[(ENV_BUDGET_WARN_RATIO, "0.9")]),
+            FlagOverrides::default(),
+        );
+        assert_eq!(config.budget_warn_ratio, 0.9);
+    }
+
+    #[test]
+    fn budget_warn_ratio_is_clamped_to_the_unit_interval() {
+        let config_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &env(&[(ENV_BUDGET_WARN_RATIO, "1.5")]),
+            FlagOverrides::default(),
+        );
+        assert_eq!(config.budget_warn_ratio, 1.0);
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &env(&[(ENV_BUDGET_WARN_RATIO, "-0.25")]),
+            FlagOverrides::default(),
+        );
+        assert_eq!(config.budget_warn_ratio, 0.0);
+
+        let config = load_for(
+            config_dir.path(),
+            work_dir.path(),
+            &env(&[(ENV_BUDGET_WARN_RATIO, "NaN")]),
+            FlagOverrides::default(),
+        );
+        assert_eq!(config.budget_warn_ratio, DEFAULT_BUDGET_WARN_RATIO);
     }
 }

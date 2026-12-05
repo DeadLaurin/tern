@@ -29,8 +29,8 @@ use tern_provider::{
 };
 use tern_session::{ChildSpec, Session};
 use tern_tools::{
-    DEFAULT_OUTPUT_CAP, Registry, TOOL_BASH, Tool, ToolContext, ToolError, ToolResult,
-    truncate_once,
+    DEFAULT_OUTPUT_CAP, LspManager, Registry, SandboxPolicy, TOOL_BASH, Tool, ToolContext,
+    ToolError, ToolResult, truncate_once,
 };
 
 use crate::approvals::{ApprovalError, ApprovalQueue, ApprovalRequest};
@@ -68,6 +68,10 @@ pub struct Runner {
     pub registry: Option<Registry>,
     /// Derived permission engine for this agent.
     pub permission: Option<Engine>,
+    /// OS sandbox policy applied to shell commands.
+    pub sandbox: SandboxPolicy,
+    /// Optional LSP manager used for automatic diagnostics.
+    pub lsp: Option<Arc<LspManager>>,
     /// Parent session used to persist the child transcript.
     pub session: Option<Arc<Session>>,
     /// Parent tool call that spawned this agent.
@@ -121,6 +125,8 @@ impl Runner {
             provider: None,
             registry: None,
             permission: None,
+            sandbox: SandboxPolicy::default(),
+            lsp: None,
             session: None,
             parent_tool_call_id: String::new(),
             work_dir: PathBuf::new(),
@@ -192,6 +198,23 @@ impl Runner {
     /// Returns the tool registry this runner would use.
     pub fn effective_registry(&self) -> Registry {
         self.build_registry()
+    }
+
+    /// Resolves the sandbox for this runner's shell commands.
+    ///
+    /// Super-yolo deliberately bypasses OS sandboxing, even when the caller
+    /// configured a policy.
+    fn effective_sandbox(&self) -> SandboxPolicy {
+        if self
+            .permission
+            .as_ref()
+            .map(Engine::is_super_yolo)
+            .unwrap_or(false)
+        {
+            SandboxPolicy::disabled()
+        } else {
+            self.sandbox
+        }
     }
 
     async fn run_inner(&self, cancel: &Cancellation, start: Instant) -> AgentReport {
@@ -789,7 +812,12 @@ impl Runner {
             None
         };
 
-        let mut ctx = ToolContext::new(work_dir).with_cancellation(cancel.token());
+        let mut ctx = ToolContext::new(work_dir)
+            .with_cancellation(cancel.token())
+            .with_sandbox(self.effective_sandbox());
+        if let Some(lsp) = &self.lsp {
+            ctx = ctx.with_lsp(Arc::clone(lsp));
+        }
         if let Some(shell) = &self.shell
             && !shell.trim().is_empty()
         {

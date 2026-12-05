@@ -70,7 +70,9 @@ use tern_provider::{
 };
 use tern_session::{Session, SessionMeta, Store};
 use tern_subagent::{ApprovalError, FnApprover};
-use tern_tools::{AskUser, TodoStore, ToolError};
+use tern_tools::{
+    AskUser, JobManager, LspManager, SandboxPolicy, TodoStore, ToolError, sandbox_backend,
+};
 
 use crate::auth::{
     AuthManager, clear_session_cookie, client_ip, generate_password, new_request_id,
@@ -117,6 +119,12 @@ pub struct Options {
     pub mcp: Option<Arc<tern_ext::Manager>>,
     /// Structured todo list shared with the `todo` tool.
     pub todos: Option<Arc<TodoStore>>,
+    /// Background shell job manager shared with the `bash` tool.
+    pub jobs: Option<Arc<JobManager>>,
+    /// Language-server manager shared with the agent.
+    pub lsp: Option<Arc<LspManager>>,
+    /// Version string reported by the update banner when non-empty.
+    pub update_available: String,
     /// Called when the browser switches provider.
     pub on_configure_provider: Option<ConfigureProviderFn>,
     /// Provider handle used for model capabilities and provider switching.
@@ -149,6 +157,9 @@ impl std::fmt::Debug for Options {
             .field("has_subagents", &self.subagents.is_some())
             .field("has_mcp", &self.mcp.is_some())
             .field("has_todos", &self.todos.is_some())
+            .field("has_jobs", &self.jobs.is_some())
+            .field("has_lsp", &self.lsp.is_some())
+            .field("update_available", &self.update_available)
             .field(
                 "has_on_configure_provider",
                 &self.on_configure_provider.is_some(),
@@ -268,6 +279,9 @@ pub(crate) struct Inner {
     subagents: Option<Arc<tern_subagent::Manager>>,
     mcp: Option<Arc<tern_ext::Manager>>,
     todos: Option<Arc<TodoStore>>,
+    jobs: Option<Arc<JobManager>>,
+    lsp: Option<Arc<LspManager>>,
+    update_available: RwLock<String>,
     on_configure_provider: Option<ConfigureProviderFn>,
     provider: RwLock<Option<Arc<dyn Provider>>>,
     balance_checker: Option<Arc<dyn BalanceChecker>>,
@@ -290,6 +304,8 @@ impl std::fmt::Debug for Inner {
             .field("has_store", &self.store.is_some())
             .field("has_subagents", &self.subagents.is_some())
             .field("has_mcp", &self.mcp.is_some())
+            .field("has_jobs", &self.jobs.is_some())
+            .field("has_lsp", &self.lsp.is_some())
             .field("host_policy", &self.host_policy)
             .finish_non_exhaustive()
     }
@@ -342,6 +358,18 @@ impl Inner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn job_manager(&self) -> Option<Arc<JobManager>> {
+        self.jobs
+            .clone()
+            .or_else(|| self.agent().map(|agent| agent.job_manager()))
+    }
+
+    fn lsp_manager(&self) -> Option<Arc<LspManager>> {
+        self.lsp
+            .clone()
+            .or_else(|| self.agent().and_then(|agent| agent.lsp()))
     }
 
     fn broadcast<T: Serialize>(&self, event: &str, payload: &T) {
@@ -657,6 +685,9 @@ impl Server {
             subagents,
             mcp,
             todos,
+            jobs,
+            lsp,
+            update_available,
             on_configure_provider,
             provider,
             balance_checker,
@@ -765,6 +796,9 @@ impl Server {
             subagents,
             mcp,
             todos,
+            jobs,
+            lsp,
+            update_available: RwLock::new(update_available),
             on_configure_provider,
             provider: RwLock::new(provider),
             balance_checker,
@@ -859,6 +893,15 @@ impl Server {
         state.cache_hit = cache_hit_rate(&usage);
     }
 
+    /// Publishes the newest available version, or clears the banner when empty.
+    pub fn set_update_available(&self, version: impl Into<String>) {
+        let version = version.into();
+        if let Ok(mut slot) = self.inner.update_available.write() {
+            *slot = version;
+        }
+        self.inner.broadcast("status", &self.status());
+    }
+
     /// Adds the server's event, approval, and ask handlers to `options`.
     pub fn wire_agent_options(&self, options: AgentOptions) -> AgentOptions {
         let (event, approval, ask) = self.handlers();
@@ -941,6 +984,11 @@ impl Server {
             .route("/api/logout", post(handle_logout))
             .route("/api/status", get(handle_status))
             .route("/api/history", get(handle_history))
+            .route("/api/jobs", get(handle_jobs))
+            .route("/api/jobs/kill", post(handle_jobs_kill))
+            .route("/api/memory", get(handle_memory).post(handle_memory_save))
+            .route("/api/memory/delete", post(handle_memory_delete))
+            .route("/api/breakdown", get(handle_breakdown))
             .route("/api/events", get(handle_events))
             .route("/api/prompt", post(handle_prompt))
             .route("/api/steer", post(handle_steer))
@@ -984,6 +1032,7 @@ impl Server {
             .route("/api/sessions/new", post(handle_new_session))
             .route("/api/sessions/clear", post(handle_clear_sessions))
             .route("/api/sessions/rename", post(handle_rename_session))
+            .route("/api/sessions/search", get(handle_sessions_search))
             .route(
                 "/api/sessions/fork",
                 post(crate::parity::handle_fork_session),
@@ -1113,6 +1162,14 @@ impl Server {
 
     pub(crate) fn todos(&self) -> Option<Arc<TodoStore>> {
         self.inner.todos.clone()
+    }
+
+    pub(crate) fn job_manager(&self) -> Option<Arc<JobManager>> {
+        self.inner.job_manager()
+    }
+
+    pub(crate) fn lsp_manager(&self) -> Option<Arc<LspManager>> {
+        self.inner.lsp_manager()
     }
 
     pub(crate) fn provider(&self) -> Option<Arc<dyn Provider>> {
@@ -1584,6 +1641,33 @@ impl Server {
             )
         };
 
+        let update_available = self
+            .inner
+            .update_available
+            .read()
+            .map(|version| version.clone())
+            .unwrap_or_default();
+        let super_yolo = self
+            .agent()
+            .map(|agent| agent.is_super_yolo())
+            .or_else(|| self.permissions().map(|engine| engine.is_super_yolo()))
+            .unwrap_or(false);
+        let sandbox = config.sandbox;
+        let sandbox_backend = sandbox_backend().to_string();
+        let budget_ratio = if config.max_cost_usd > 0.0 {
+            total_cost / config.max_cost_usd
+        } else {
+            0.0
+        };
+        let jobs = self
+            .job_manager()
+            .map(|manager| manager.list_snapshots())
+            .unwrap_or_default();
+        let lsp_servers = self
+            .lsp_manager()
+            .map(|manager| manager.status())
+            .unwrap_or_default();
+
         let mut response = StatusResponse {
             version: self.version().to_string(),
             provider,
@@ -1613,6 +1697,15 @@ impl Server {
             subagents: None,
             todos: None,
             auth_enabled: self.inner.auth.enabled(),
+            update_available,
+            super_yolo,
+            sandbox,
+            sandbox_backend,
+            max_cost_usd: config.max_cost_usd,
+            budget_warn_ratio: config.budget_warn_ratio,
+            budget_ratio,
+            jobs,
+            lsp_servers,
         };
 
         if let Some(subagents) = self.subagents() {
@@ -1714,6 +1807,24 @@ pub(crate) struct StatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todos: Option<Vec<Value>>,
     pub auth_enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub update_available: String,
+    #[serde(default)]
+    pub super_yolo: bool,
+    #[serde(default)]
+    pub sandbox: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox_backend: String,
+    #[serde(default)]
+    pub max_cost_usd: f64,
+    #[serde(default)]
+    pub budget_warn_ratio: f64,
+    #[serde(default)]
+    pub budget_ratio: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<tern_tools::JobSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lsp_servers: Vec<tern_tools::LspServerStatus>,
 }
 
 fn is_zero_i64(value: &i64) -> bool {
@@ -1760,6 +1871,18 @@ fn on_event(inner: &Arc<Inner>, event: &Event) {
             }
             _ => {}
         }
+    }
+    if event.event_type == tern_agent::EventType::Usage {
+        let mut payload = serde_json::to_value(event).unwrap_or(Value::Null);
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("budget_ratio".to_string(), json!(event.budget_ratio));
+            object.insert(
+                "budget_limit_usd".to_string(),
+                json!(event.budget_limit_usd),
+            );
+        }
+        inner.broadcast("usage", &payload);
+        return;
     }
     inner.broadcast(event.event_type.as_str(), event);
 }
@@ -2692,14 +2815,24 @@ async fn handle_mode(State(server): State<Server>, request: Request) -> Response
         Ok(body) => body,
         Err(response) => return response,
     };
-    let mode = match Mode::parse(body.mode.trim()) {
+    let requested = body.mode.trim();
+    if matches!(
+        requested.to_ascii_lowercase().as_str(),
+        "super-yolo" | "superyolo"
+    ) {
+        return handle_super_yolo(server);
+    }
+    let mode = match Mode::parse(requested) {
         Ok(mode) => mode,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
     };
+    let config = server.config();
+    let sandbox = sandbox_policy(config.sandbox);
     let engine = match server.permissions() {
         Some(engine) => {
             let mut policy = engine.policy().clone();
             policy.mode = mode;
+            policy.super_yolo = false;
             let next = Engine::new(policy);
             for grant in engine.session_grants() {
                 next.allow_key_for_session(grant);
@@ -2712,6 +2845,7 @@ async fn handle_mode(State(server): State<Server>, request: Request) -> Response
             ..Policy::default()
         })),
     };
+    engine.set_super_yolo(false);
     server.set_permissions(engine.clone());
     {
         let mut config = server.write_config();
@@ -2721,15 +2855,65 @@ async fn handle_mode(State(server): State<Server>, request: Request) -> Response
         server.inner.lock().session_allow_all = false;
     }
     if let Some(agent) = server.agent() {
+        agent.set_super_yolo(false);
         agent.set_permissions(engine.clone());
+        agent.set_sandbox(sandbox);
     }
     if let Some(subagents) = server.subagents() {
         subagents.set_permission(Some((*engine).clone()));
+        subagents.set_sandbox(sandbox);
     }
     if mode == Mode::Yolo {
         server.inner.approve_all_pending();
     }
     json_response(StatusCode::OK, &server.status())
+}
+
+fn sandbox_policy(enabled: bool) -> SandboxPolicy {
+    if enabled {
+        SandboxPolicy::enabled(true)
+    } else {
+        SandboxPolicy::disabled()
+    }
+}
+
+fn handle_super_yolo(server: Server) -> Response {
+    let engine = if let Some(agent) = server.agent() {
+        agent.set_super_yolo(true);
+        agent.permissions()
+    } else if let Some(engine) = server.permissions() {
+        engine.set_super_yolo(true);
+        engine
+    } else {
+        let mut policy = Policy {
+            mode: Mode::Yolo,
+            work_dir: Some(server.work_dir().to_path_buf()),
+            ..Policy::default()
+        };
+        policy.super_yolo = true;
+        Arc::new(Engine::new(policy))
+    };
+    server.set_permissions(engine.clone());
+    {
+        let mut config = server.write_config();
+        config.permission_mode = Mode::Yolo.as_str().to_string();
+    }
+    if let Some(agent) = server.agent() {
+        agent.set_permissions(engine.clone());
+        agent.set_sandbox(SandboxPolicy::disabled());
+    }
+    if let Some(subagents) = server.subagents() {
+        subagents.set_permission(Some((*engine).clone()));
+        subagents.set_sandbox(SandboxPolicy::disabled());
+    }
+    server.inner.approve_all_pending();
+
+    let status = server.status();
+    let mut payload = serde_json::to_value(&status).unwrap_or(Value::Null);
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("mode".to_string(), json!("yolo"));
+    }
+    json_response(StatusCode::OK, &payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -3234,6 +3418,150 @@ async fn handle_todos(State(server): State<Server>) -> Response {
 
 fn todo_value(item: tern_tools::TodoItem) -> Value {
     json!({ "id": item.id, "content": item.content, "status": item.status })
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs, memory & search
+// ---------------------------------------------------------------------------
+
+async fn handle_jobs(State(server): State<Server>) -> Response {
+    let jobs = server
+        .job_manager()
+        .map(|manager| manager.list_snapshots())
+        .unwrap_or_default();
+    json_response(StatusCode::OK, &json!({ "jobs": jobs }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KillJobRequest {
+    #[serde(default)]
+    id: String,
+}
+
+async fn handle_jobs_kill(State(server): State<Server>, request: Request) -> Response {
+    let body: KillJobRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let id = body.id.trim();
+    if id.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "id is required");
+    }
+    let killed = server
+        .job_manager()
+        .map(|manager| manager.kill_job(id))
+        .unwrap_or(false);
+    server.inner.broadcast("status", &server.status());
+    json_response(StatusCode::OK, &json!({ "killed": killed }))
+}
+
+async fn handle_memory(State(server): State<Server>) -> Response {
+    match tern_context::list_memories(server.work_dir(), server.global_config_dir()) {
+        Ok(memories) => json_response(StatusCode::OK, &json!({ "memories": memories })),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MemorySaveRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    scope: String,
+}
+
+async fn handle_memory_save(State(server): State<Server>, request: Request) -> Response {
+    let body: MemorySaveRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let scope = match parse_memory_scope(&body.scope) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    match tern_context::save_memory(
+        server.work_dir(),
+        server.global_config_dir(),
+        scope,
+        &body.name,
+        &body.content,
+    ) {
+        Ok(memory) => json_response(StatusCode::OK, &json!({ "memory": memory })),
+        Err(err) => memory_error_response(&err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MemoryDeleteRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    scope: String,
+}
+
+async fn handle_memory_delete(State(server): State<Server>, request: Request) -> Response {
+    let body: MemoryDeleteRequest = match read_json(request, JSON_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let scope = match parse_memory_scope(&body.scope) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    match tern_context::delete_memory(
+        server.work_dir(),
+        server.global_config_dir(),
+        scope,
+        &body.name,
+    ) {
+        Ok(deleted) => json_response(StatusCode::OK, &json!({ "deleted": deleted })),
+        Err(err) => memory_error_response(&err),
+    }
+}
+
+fn parse_memory_scope(raw: &str) -> Result<tern_context::agents::Scope, Response> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "project" => Ok(tern_context::agents::Scope::Project),
+        "global" => Ok(tern_context::agents::Scope::Global),
+        _ => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "scope must be project or global",
+        )),
+    }
+}
+
+fn memory_error_response(err: &tern_context::ContextError) -> Response {
+    match err {
+        tern_context::ContextError::Invalid(_) => {
+            error_response(StatusCode::BAD_REQUEST, &err.to_string())
+        }
+        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn handle_sessions_search(State(server): State<Server>, request: Request) -> Response {
+    let params = query_params(&request);
+    let query = params.get("q").map(|q| q.as_str()).unwrap_or("").trim();
+    if query.is_empty() {
+        return json_response(StatusCode::OK, &json!({ "hits": Vec::<Value>::new() }));
+    }
+    let Some(store) = server.store() else {
+        return json_response(StatusCode::OK, &json!({ "hits": Vec::<Value>::new() }));
+    };
+    match store.search(query, Some(server.work_dir()), 25) {
+        Ok(hits) => json_response(StatusCode::OK, &json!({ "hits": hits })),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn handle_breakdown(State(server): State<Server>) -> Response {
+    let breakdown = server
+        .session()
+        .map(|session| tern_session::session_breakdown(&session))
+        .unwrap_or_default();
+    json_response(StatusCode::OK, &breakdown)
 }
 
 // ---------------------------------------------------------------------------

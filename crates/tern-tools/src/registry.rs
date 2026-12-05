@@ -19,10 +19,12 @@ use tokio_util::sync::CancellationToken;
 
 use tern_provider::ToolDef;
 
-use crate::bash::BashTool;
+use crate::bash::{BashTool, JobManager};
 use crate::error::ToolError;
 use crate::files::{EditTool, GlobTool, GrepTool, LSTool, MultiEditTool, ReadTool, WriteTool};
+use crate::lsp::{LspManager, LspTool};
 use crate::misc::{AskUserTool, TodoItem, TodoTool};
+use crate::sandbox::SandboxPolicy;
 
 /// Built-in tool names.
 pub const TOOL_READ: &str = "read";
@@ -35,6 +37,7 @@ pub const TOOL_GREP: &str = "grep";
 pub const TOOL_BASH: &str = "bash";
 pub const TOOL_TODO: &str = "todo";
 pub const TOOL_ASK_USER: &str = "ask_user";
+pub const TOOL_LSP: &str = "lsp";
 
 /// Number of characters a single tool result may carry before it is truncated.
 pub const DEFAULT_OUTPUT_CAP: usize = 32_768;
@@ -175,6 +178,10 @@ pub struct ToolContext {
     pub ask_user: Option<Arc<dyn AskUser>>,
     /// Todo list observer.
     pub on_todo_update: Option<TodoUpdateCallback>,
+    /// OS-level sandbox applied to shell commands.
+    pub sandbox: SandboxPolicy,
+    /// Language-server manager used for diagnostics and code navigation.
+    pub lsp: Option<Arc<LspManager>>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -189,6 +196,8 @@ impl fmt::Debug for ToolContext {
             .field("checkpoint", &self.checkpoint.is_some())
             .field("ask_user", &self.ask_user.is_some())
             .field("todo_updates", &self.on_todo_update.is_some())
+            .field("sandbox", &self.sandbox)
+            .field("lsp", &self.lsp.is_some())
             .finish()
     }
 }
@@ -241,6 +250,18 @@ impl ToolContext {
     /// Installs a todo list observer.
     pub fn with_todo_update(mut self, callback: TodoUpdateCallback) -> Self {
         self.on_todo_update = Some(callback);
+        self
+    }
+
+    /// Sets the OS-level sandbox applied to shell commands.
+    pub fn with_sandbox(mut self, sandbox: SandboxPolicy) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// Installs a language-server manager for diagnostics and code navigation.
+    pub fn with_lsp(mut self, lsp: Arc<LspManager>) -> Self {
+        self.lsp = Some(lsp);
         self
     }
 
@@ -367,18 +388,20 @@ type ToolMap = BTreeMap<&'static str, Arc<dyn Tool>>;
 /// clone (tools are reference counted).
 ///
 /// [`Registry::default`] (and [`Registry::empty`]) start with no tools, while
-/// [`Registry::new`] registers every built-in tool.
+/// [`Registry::new`] registers every built-in tool. The registry also owns the
+/// [`JobManager`] shared by its bash tool, so callers can inspect and kill
+/// live background jobs through [`Registry::job_manager`].
 #[derive(Clone, Default)]
 pub struct Registry {
     tools: Arc<RwLock<ToolMap>>,
+    jobs: Arc<JobManager>,
+    lsp: Arc<RwLock<Option<Arc<LspManager>>>>,
 }
 
 impl Registry {
     /// Returns a registry containing no tools.
     pub fn empty() -> Self {
-        Self {
-            tools: Arc::new(RwLock::new(BTreeMap::new())),
-        }
+        Self::default()
     }
 
     /// Returns a registry containing every built-in tool.
@@ -388,10 +411,47 @@ impl Registry {
     /// jobs.
     pub fn new() -> Self {
         let registry = Self::empty();
-        for tool in builtin_tools() {
-            registry.register(tool);
-        }
+        let jobs = Arc::clone(&registry.jobs);
+        registry.register(Arc::new(ReadTool::new()));
+        registry.register(Arc::new(WriteTool::new()));
+        registry.register(Arc::new(EditTool::new()));
+        registry.register(Arc::new(MultiEditTool::new()));
+        registry.register(Arc::new(LSTool::new()));
+        registry.register(Arc::new(GlobTool::new()));
+        registry.register(Arc::new(GrepTool::new()));
+        registry.register(Arc::new(BashTool::with_jobs(jobs)));
+        registry.register(Arc::new(TodoTool::new()));
+        registry.register(Arc::new(AskUserTool::new()));
         registry
+    }
+
+    /// Returns a registry containing every built-in tool plus the [`LspTool`]
+    /// backed by `lsp`.
+    ///
+    /// The LSP tool is not part of the default set so that the built-in tool
+    /// count stays stable for callers that opt out of language servers.
+    pub fn with_lsp(lsp: Arc<LspManager>) -> Self {
+        let registry = Self::new();
+        registry.set_lsp(Arc::clone(&lsp));
+        registry.register(Arc::new(LspTool::new(lsp)));
+        registry
+    }
+
+    /// Returns the job manager shared by the registry's bash tool.
+    pub fn job_manager(&self) -> Arc<JobManager> {
+        Arc::clone(&self.jobs)
+    }
+
+    /// Returns the language-server manager, when one is installed.
+    pub fn lsp(&self) -> Option<Arc<LspManager>> {
+        self.lsp.read().ok().and_then(|lsp| lsp.clone())
+    }
+
+    /// Installs `lsp` as the registry's language-server manager.
+    pub fn set_lsp(&self, lsp: Arc<LspManager>) {
+        if let Ok(mut slot) = self.lsp.write() {
+            *slot = Some(lsp);
+        }
     }
 
     /// Adds or replaces a tool.
@@ -484,6 +544,14 @@ impl Registry {
             if let Err(err) = tool.shutdown().await {
                 errors.push(format!("{}: {err}", tool.name()));
             }
+        }
+        // Closing the shared manager is idempotent; it also covers registries
+        // that never registered the bash tool.
+        if let Err(err) = self.jobs.close().await {
+            errors.push(format!("jobs: {err}"));
+        }
+        if let Some(lsp) = self.lsp() {
+            lsp.shutdown_all();
         }
         if errors.is_empty() {
             Ok(())
@@ -601,6 +669,64 @@ mod tests {
         assert_eq!(registry.names().len(), builtin_tools().len());
         registry.close().await.unwrap();
         registry.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_exposes_shared_job_manager() {
+        use crate::test_support::{run_tool, workspace};
+        use serde_json::json;
+
+        let dir = workspace();
+        let registry = Registry::new();
+        let jobs = registry.job_manager();
+        let bash = registry.get(TOOL_BASH).expect("bash tool");
+        let ctx = ToolContext::new(dir.path()).with_output_cap(1 << 20);
+        let res = run_tool(
+            bash.as_ref(),
+            &ctx,
+            json!({"command": "exec sleep 30", "background": true}),
+        )
+        .await
+        .unwrap();
+        let job_id = res.metadata["job_id"].as_str().expect("job id").to_string();
+        assert!(jobs.snapshot(&job_id).is_some(), "{}", res.output);
+        assert!(registry.job_manager().kill_job(&job_id));
+        registry.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_lsp_registers_the_lsp_tool() {
+        use crate::lsp::LspManager;
+        use crate::test_support::workspace;
+
+        let dir = workspace();
+        let lsp = Arc::new(LspManager::new(dir.path()));
+        let registry = Registry::with_lsp(Arc::clone(&lsp));
+        assert_eq!(registry.names().len(), builtin_tools().len() + 1);
+        assert!(registry.contains(TOOL_LSP));
+        assert!(registry.lsp().is_some());
+        let tool = registry.get(TOOL_LSP).expect("lsp tool");
+        assert!(tool.is_read_only());
+        assert_eq!(tool.name(), TOOL_LSP);
+        registry.close().await.unwrap();
+    }
+
+    #[test]
+    fn context_carries_sandbox_and_lsp_settings() {
+        use crate::lsp::LspManager;
+        use crate::sandbox::SandboxPolicy;
+
+        let ctx = ToolContext::new(".");
+        assert_eq!(ctx.sandbox, SandboxPolicy::default());
+        assert!(ctx.lsp.is_none());
+
+        let lsp = Arc::new(LspManager::new("/tmp/ws"));
+        let ctx = ctx
+            .with_sandbox(SandboxPolicy::enabled(false))
+            .with_lsp(Arc::clone(&lsp));
+        assert!(ctx.sandbox.enabled);
+        assert!(!ctx.sandbox.allow_network);
+        assert!(matches!(&ctx.lsp, Some(installed) if Arc::ptr_eq(installed, &lsp)));
     }
 
     #[test]

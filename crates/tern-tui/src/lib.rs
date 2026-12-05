@@ -59,10 +59,10 @@ use tokio::sync::mpsc;
 
 pub use agents_panel::{AgentPeekModal, AgentsModal};
 pub use app::{
-    App, AppMsg, BalanceFetcher, ClipboardWriter, Entry, EntryKind, Layout, PendingApproval,
-    PendingAsk, QueuedMessage, SetupCallback, SidebarHit, StatusAction, StatusHit, SteerHandler,
-    SubagentCanceller, SubagentMessage, TabAction, TabHit, ThinkingMode, ToolsMode, TuiOptions,
-    TurnReport, TurnRequest, TurnSpawner, ValueHook,
+    App, AppMsg, BalanceFetcher, BoolHook, ClipboardWriter, Entry, EntryKind, Layout,
+    PendingApproval, PendingAsk, QueuedMessage, SetupCallback, SidebarHit, StatusAction, StatusHit,
+    SteerHandler, SubagentCanceller, SubagentMessage, TabAction, TabHit, ThinkingMode, ToolsMode,
+    TuiOptions, TurnReport, TurnRequest, TurnSpawner, UpdateChecker, ValueHook,
 };
 pub use approvals::{ApprovalCard, ApprovalDecision, AskCard, AskResolution};
 pub use clipboard::{ClipboardError, ClipboardMethod, ClipboardOptions, Platform};
@@ -79,7 +79,7 @@ pub use panels::{
     RewindTurn, SessionRow, SessionsModal, SkillRow, SkillsModal, TextModal,
 };
 pub use setup_modal::{ProviderOption, SetupAction, SetupModal, SetupResult, SetupStep};
-pub use sidebar::{AgentRow, GitFile, GitSummary, SidebarState, SidebarTarget};
+pub use sidebar::{AgentRow, GitFile, GitSummary, JobRow, SidebarState, SidebarTarget};
 pub use styles::{Palette, Styles, ThemeBase};
 
 use app::git_summary;
@@ -133,7 +133,14 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
 
     // --- Agent and sub-agents -------------------------------------------
     let provider = build_provider(&opts.config);
-    let registry = tern_tools::Registry::new();
+    let lsp = Arc::new(tern_tools::LspManager::new(opts.work_dir.clone()));
+    let registry = tern_tools::Registry::with_lsp(lsp.clone());
+    let sandbox = if opts.config.sandbox {
+        tern_tools::SandboxPolicy::enabled(true)
+    } else {
+        tern_tools::SandboxPolicy::disabled()
+    };
+    app.set_lsp(lsp.clone());
     let permission = Arc::new(tern_permission::Engine::new(tern_permission::Policy {
         mode: tern_permission::Mode::parse(&opts.config.permission_mode).unwrap_or_default(),
         web: tern_permission::WebPolicy::parse(&opts.config.web_permission).unwrap_or_default(),
@@ -162,6 +169,8 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
         definitions: tern_subagent::builtin_agents(),
         search_backend: opts.config.search_backend.clone(),
         search_endpoint: opts.config.search_endpoint.clone(),
+        sandbox,
+        lsp: Some(lsp.clone()),
         ..tern_subagent::Config::default()
     }));
     let approval_tx = tx.clone();
@@ -222,6 +231,8 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
             .with_permissions(permission)
             .with_work_dir(&opts.work_dir)
             .with_todos(todos.clone())
+            .with_sandbox(sandbox)
+            .with_lsp(lsp.clone())
             .with_on_event(Arc::new(move |event: &tern_agent::Event| {
                 let _ = event_tx.send(AppMsg::Agent(event.clone()));
             }))
@@ -275,7 +286,15 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
         let agent = turn_agent.clone();
         tokio::spawn(async move {
             match agent
-                .run_turn(request.text, Vec::new(), request.cancel)
+                .run_turn(
+                    request.text,
+                    request
+                        .images
+                        .iter()
+                        .map(tern_provider::ContentPart::image_url)
+                        .collect(),
+                    request.cancel,
+                )
                 .await
             {
                 Ok(result) => {
@@ -324,6 +343,19 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
             cancel_subagents.cancel_all();
         }
     }));
+    let super_agent = agent.clone();
+    let super_subagents = subagent_manager.clone();
+    app.set_super_yolo_hook(Arc::new(move |enabled: bool| {
+        super_agent.set_super_yolo(enabled);
+        let permission = (*super_agent.permissions()).clone();
+        super_subagents.set_permission(Some(permission));
+        super_subagents.set_sandbox(if enabled {
+            tern_tools::SandboxPolicy::disabled()
+        } else {
+            sandbox
+        });
+    }));
+    app.set_job_manager(agent.job_manager());
 
     // First git snapshot plus GitHub/Cloudflare status, best effort and
     // non-blocking. Mirrors Go's `fetchGitStatusCmd(true)` on startup.
@@ -352,10 +384,21 @@ pub async fn run(mut opts: TuiOptions) -> anyhow::Result<()> {
         let index_work = opts.work_dir.clone();
         let index_tx = tx.clone();
         tokio::task::spawn_blocking(move || {
-            if let Ok(index) = tern_context::index_repo(&index_work, 0)
+            if let Ok(index) = tern_context::index_repo(&index_work, 6000)
                 && index.file_count > 0
             {
                 let _ = index_tx.send(AppMsg::RepoSummary(index.summary()));
+                let _ = index_tx.send(AppMsg::WorkspaceFiles(index.entries));
+            }
+        });
+    }
+
+    // Optional background update check; never blocks startup.
+    if let Some(checker) = opts.update_checker.clone() {
+        let update_tx = tx.clone();
+        tokio::spawn(async move {
+            if let Some(version) = checker().await {
+                let _ = update_tx.send(AppMsg::UpdateAvailable(version));
             }
         });
     }

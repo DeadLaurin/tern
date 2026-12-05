@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone};
 
-use crate::repomap::{DEFAULT_MAX_ENTRIES, index_repo};
+use crate::repomap::{DEFAULT_MAX_ENTRIES, IndexOptions, index_repo_with};
 use crate::util::resolve_dir;
 
 /// Upper bound on every git invocation so a hung repository cannot stall a
@@ -59,7 +59,15 @@ where
     // A compact repository map is injected once, with the rest of the volatile
     // environment block, so the system prompt (and its prefix cache) stays
     // untouched.
-    if let Ok(index) = index_repo(&dir, DEFAULT_MAX_ENTRIES) {
+    //
+    // Symbols are extracted here, once, so the model starts with a cheap map of
+    // the declarations already present in the repository.
+    let options = IndexOptions {
+        max_entries: DEFAULT_MAX_ENTRIES,
+        include_symbols: true,
+        ..IndexOptions::default()
+    };
+    if let Ok(index) = index_repo_with(&dir, &options) {
         let formatted = index.format();
         if !formatted.is_empty() {
             out.push_str(&formatted);
@@ -208,6 +216,26 @@ mod tests {
         let clean = build_initial_context(dir.path(), now);
         must_index(&clean, "Git status: clean");
         assert!(!clean.contains("?? untracked.txt"), "{clean}");
+    }
+
+    #[test]
+    fn environment_block_includes_source_symbols() {
+        let dir = TempDir::new().unwrap();
+        write_test_file(
+            &dir.path().join("src/lib.rs"),
+            "pub fn hello() {}\npub struct Greeting;\n",
+        );
+        write_test_file(&dir.path().join("README.md"), "# docs\n");
+
+        let now = chrono::Utc.with_ymd_and_hms(2025, 6, 7, 8, 9, 10).unwrap();
+        let out = build_initial_context(dir.path(), now);
+
+        must_index(&out, "<repo-map>");
+        must_index(&out, "Symbols:");
+        must_index(&out, "fn:hello");
+        must_index(&out, "struct:Greeting");
+        must_index(&out, "src/lib.rs");
+        must_index(&out, "</repo-map>");
     }
 
     #[test]

@@ -34,6 +34,28 @@ pub struct GitFile {
     pub removed: i64,
 }
 
+/// One background shell job shown in the inspector.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobRow {
+    /// Job identifier, `job-N`.
+    pub id: String,
+    /// Command string that was executed.
+    pub command: String,
+    /// Lifecycle status (`running`, `completed`, `failed`, `killed`).
+    pub status: String,
+    /// Elapsed run time in seconds.
+    pub elapsed_secs: u64,
+    /// Tail of the captured output, already truncated for display.
+    pub output_tail: String,
+}
+
+impl JobRow {
+    /// Whether the job is still running.
+    pub fn is_running(&self) -> bool {
+        self.status == "running"
+    }
+}
+
 /// A compact git snapshot for the inspector.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitSummary {
@@ -121,6 +143,8 @@ pub enum SidebarTarget {
     GitOpen,
     /// Open the transcript peek for an agent id.
     Agent(String),
+    /// Open the background shell job detail for a job id.
+    Job(String),
 }
 
 /// Everything the inspector renders.
@@ -164,6 +188,8 @@ pub struct SidebarState {
     pub todos: Vec<TodoItem>,
     /// Sub-agents.
     pub agents: Vec<AgentRow>,
+    /// Background shell jobs.
+    pub jobs: Vec<JobRow>,
     /// Selected agent index.
     pub agent_focus: usize,
     /// Sub-agent currently open in the main pane tab, if any.
@@ -281,6 +307,15 @@ pub fn render_with_targets(
         targets.push((agent_base + offset, target));
     }
     lines.extend(agent_lines);
+
+    if let Some((job_lines, job_targets)) = render_jobs(state, width, styles) {
+        lines.push(Line::default());
+        let base = lines.len();
+        for (offset, target) in job_targets {
+            targets.push((base + offset, target));
+        }
+        lines.extend(job_lines);
+    }
 
     if let Some(todos) = render_todos(state, width, styles) {
         lines.push(Line::default());
@@ -697,6 +732,54 @@ fn render_agents(
         }
     }
     (lines, targets)
+}
+
+fn render_jobs(state: &SidebarState, width: usize, styles: &Styles) -> Option<SidebarRender> {
+    if state.jobs.is_empty() {
+        return None;
+    }
+    let running = state.jobs.iter().filter(|job| job.is_running()).count();
+    let mut lines = vec![header(
+        &format!("SHELL JOBS ({running} running)"),
+        width,
+        styles,
+    )];
+    let mut targets = Vec::new();
+    for job in &state.jobs {
+        let (glyph, style) = if job.is_running() {
+            (if styles.plain { "*" } else { "●" }, styles.amber())
+        } else if job.status == "failed" {
+            (if styles.plain { "x" } else { "✕" }, styles.error())
+        } else {
+            (if styles.plain { "+" } else { "✓" }, styles.dim())
+        };
+        let elapsed = if job.elapsed_secs > 0 {
+            compact_duration_secs(job.elapsed_secs)
+        } else {
+            String::new()
+        };
+        let label = if job.command.trim().is_empty() {
+            job.id.clone()
+        } else {
+            job.command.clone()
+        };
+        let available = width
+            .saturating_sub(display_width(&elapsed) + display_width(glyph) + 4)
+            .max(8);
+        targets.push((lines.len(), SidebarTarget::Job(job.id.clone())));
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {glyph} {}", truncate(&label, available)), style),
+            Span::styled(
+                if elapsed.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {elapsed}")
+                },
+                styles.dim(),
+            ),
+        ]));
+    }
+    Some((lines, targets))
 }
 
 fn status_icon(status: &str, styles: &Styles, spinner_frame: usize) -> String {

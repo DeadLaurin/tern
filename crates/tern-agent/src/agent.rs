@@ -42,9 +42,9 @@ use tern_provider::{
 };
 use tern_session::{CompactionEvent, Session, SessionError};
 use tern_tools::{
-    AskUser, CheckpointCallback, DEFAULT_OUTPUT_CAP, Registry, TOOL_BASH, TOOL_EDIT,
-    TOOL_MULTI_EDIT, TOOL_TODO, TOOL_WRITE, TodoStore, TodoTool, Tool, ToolContext, ToolResult,
-    truncate_once,
+    AskUser, CheckpointCallback, DEFAULT_OUTPUT_CAP, JobManager, LspManager, Registry,
+    SandboxPolicy, TOOL_BASH, TOOL_EDIT, TOOL_MULTI_EDIT, TOOL_TODO, TOOL_WRITE, TodoStore,
+    TodoTool, Tool, ToolContext, ToolResult, truncate_once,
 };
 
 use crate::compact::{
@@ -265,6 +265,11 @@ pub struct AgentOptions {
     pub hooks: Option<Arc<Runner>>,
     /// Structured todo list shared with the `todo` tool.
     pub todos: Option<Arc<TodoStore>>,
+    /// Language-server manager for diagnostics and code navigation.
+    pub lsp: Option<Arc<LspManager>>,
+    /// OS-level sandbox applied to shell commands. Defaults to disabled so
+    /// callers opt in explicitly.
+    pub sandbox: SandboxPolicy,
     /// Workspace root.
     pub work_dir: PathBuf,
     /// Custom system prompt. Empty selects tern's default.
@@ -290,6 +295,8 @@ impl Default for AgentOptions {
             session: None,
             hooks: None,
             todos: None,
+            lsp: None,
+            sandbox: SandboxPolicy::default(),
             work_dir: PathBuf::new(),
             system_prompt: String::new(),
             output_cap: 0,
@@ -310,6 +317,8 @@ impl std::fmt::Debug for AgentOptions {
             .field("has_checkpoints", &self.checkpoints.is_some())
             .field("has_session", &self.session.is_some())
             .field("has_hooks", &self.hooks.is_some())
+            .field("has_lsp", &self.lsp.is_some())
+            .field("sandbox", &self.sandbox)
             .field("work_dir", &self.work_dir)
             .field("system_prompt_is_custom", &!self.system_prompt.is_empty())
             .field("output_cap", &self.output_cap)
@@ -361,6 +370,21 @@ impl AgentOptions {
         self
     }
 
+    pub fn with_lsp(mut self, lsp: Arc<LspManager>) -> Self {
+        self.lsp = Some(lsp);
+        self
+    }
+
+    pub fn with_lsp_opt(mut self, lsp: Option<Arc<LspManager>>) -> Self {
+        self.lsp = lsp;
+        self
+    }
+
+    pub fn with_sandbox(mut self, sandbox: SandboxPolicy) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
     pub fn with_work_dir(mut self, work_dir: impl Into<PathBuf>) -> Self {
         self.work_dir = work_dir.into();
         self
@@ -404,6 +428,10 @@ struct ConfigState {
     permissions: Arc<Engine>,
     system_prompt: String,
     default_prompt: bool,
+    sandbox: SandboxPolicy,
+    /// Sandbox policy saved when super-yolo mode disables it, restored when
+    /// super-yolo mode is turned off again.
+    sandbox_before_yolo: Option<SandboxPolicy>,
 }
 
 struct AgentState {
@@ -455,6 +483,7 @@ struct AgentInner {
     prompt: RwLock<Option<String>>,
     run: tokio::sync::Mutex<()>,
     registry: Registry,
+    lsp: Option<Arc<LspManager>>,
     checkpoints: Option<CheckpointStore>,
     session: RwLock<Option<Arc<Session>>>,
     hooks: Option<Arc<Runner>>,
@@ -497,6 +526,8 @@ impl Agent {
             session,
             hooks,
             todos,
+            lsp,
+            sandbox,
             work_dir,
             system_prompt,
             output_cap,
@@ -569,12 +600,15 @@ impl Agent {
                     permissions: engine,
                     system_prompt,
                     default_prompt,
+                    sandbox,
+                    sandbox_before_yolo: None,
                 }),
                 state: RwLock::new(state),
                 steer: Mutex::new(SteerState::default()),
                 prompt: RwLock::new(prompt),
                 run: tokio::sync::Mutex::new(()),
                 registry,
+                lsp,
                 checkpoints,
                 session: RwLock::new(session),
                 hooks,
@@ -661,6 +695,49 @@ impl Agent {
     /// The shared todo store.
     pub fn todos(&self) -> &Arc<TodoStore> {
         &self.inner.todos
+    }
+
+    /// The language-server manager installed on the agent, if any.
+    pub fn lsp(&self) -> Option<Arc<LspManager>> {
+        self.inner.lsp.clone()
+    }
+
+    /// The job manager shared by the registry's background bash jobs.
+    pub fn job_manager(&self) -> Arc<JobManager> {
+        self.inner.registry.job_manager()
+    }
+
+    /// The current OS sandbox policy applied to shell commands.
+    pub fn sandbox(&self) -> SandboxPolicy {
+        self.lock_cfg().sandbox
+    }
+
+    /// Replaces the OS sandbox policy. Safe to call while a turn is running.
+    pub fn set_sandbox(&self, sandbox: SandboxPolicy) {
+        self.lock_cfg_mut().sandbox = sandbox;
+    }
+
+    /// Whether super-yolo mode is currently active.
+    pub fn is_super_yolo(&self) -> bool {
+        self.lock_cfg().permissions.is_super_yolo()
+    }
+
+    /// Enables or disables super-yolo mode.
+    ///
+    /// Enabling it switches the permission mode to `yolo` and disables the OS
+    /// sandbox; disabling it restores the sandbox policy that was active before.
+    pub fn set_super_yolo(&self, enabled: bool) {
+        let mut cfg = self.lock_cfg_mut();
+        cfg.permissions.set_super_yolo(enabled);
+        if enabled {
+            cfg.config.permission_mode = "yolo".to_string();
+            if cfg.sandbox_before_yolo.is_none() {
+                cfg.sandbox_before_yolo = Some(cfg.sandbox);
+            }
+            cfg.sandbox = SandboxPolicy::disabled();
+        } else if let Some(sandbox) = cfg.sandbox_before_yolo.take() {
+            cfg.sandbox = sandbox;
+        }
     }
 
     /// The configured model name.
@@ -1777,6 +1854,11 @@ impl Agent {
         event.context_tokens = self.context_tokens();
         event.duration_ms = duration_millis(elapsed);
         event.tokens_per_sec = speed;
+        let budget = self.config_snapshot().max_cost_usd;
+        if budget > 0.0 {
+            event.budget_ratio = total_cost / budget;
+            event.budget_limit_usd = budget;
+        }
         self.emit(event);
     }
 
@@ -1965,9 +2047,18 @@ impl Agent {
             None
         };
 
+        let effective_sandbox = if self.permissions().is_super_yolo() {
+            SandboxPolicy::disabled()
+        } else {
+            self.sandbox()
+        };
         let mut context = ToolContext::new(self.inner.work_dir.clone())
             .with_cancellation(cancel.clone())
-            .with_output_cap(self.inner.output_cap);
+            .with_output_cap(self.inner.output_cap)
+            .with_sandbox(effective_sandbox);
+        if let Some(lsp) = &self.inner.lsp {
+            context = context.with_lsp(lsp.clone());
+        }
         if !config.shell.trim().is_empty() {
             context.shell = Some(config.shell.clone());
         }
@@ -3831,6 +3922,37 @@ mod tests {
         agent.set_reasoning_effort("");
         assert_eq!(agent.reasoning_effort(), "");
         assert_eq!(agent.build_request().reasoning_effort, "");
+    }
+
+    #[tokio::test]
+    async fn sandbox_and_super_yolo_are_togglable() {
+        let work_dir = TempDir::new().unwrap();
+        let agent = Agent::new(
+            AgentOptions::default()
+                .with_config(test_config())
+                .with_registry(Registry::new())
+                .with_permissions(yolo(work_dir.path()))
+                .with_work_dir(work_dir.path())
+                .with_sandbox(SandboxPolicy::enabled(false)),
+        );
+
+        assert_eq!(agent.sandbox(), SandboxPolicy::enabled(false));
+        assert!(!agent.is_super_yolo());
+        assert!(agent.lsp().is_none());
+        let jobs = agent.job_manager();
+        assert!(Arc::ptr_eq(&jobs, &agent.job_manager()));
+
+        agent.set_super_yolo(true);
+        assert!(agent.is_super_yolo());
+        assert_eq!(agent.sandbox(), SandboxPolicy::disabled());
+        assert_eq!(agent.config_snapshot().permission_mode, "yolo");
+
+        agent.set_super_yolo(false);
+        assert!(!agent.is_super_yolo());
+        assert_eq!(agent.sandbox(), SandboxPolicy::enabled(false));
+
+        agent.set_sandbox(SandboxPolicy::enabled(true));
+        assert_eq!(agent.sandbox(), SandboxPolicy::enabled(true));
     }
 
     #[tokio::test]

@@ -4,6 +4,30 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.9.4] - 2026-12-05
+
+### Added
+- **LSP Diagnostics Tool & Auto-Diagnostics (`tern-tools`, `tern-agent`, `tern-subagent`, `tern-cli`)**:
+  - Added a zero-dependency JSON-RPC-over-stdio `LspManager` and read-only `lsp` tool (`diagnostics`, `definition`, `references`, `hover`, `status`) with automatic server detection for Rust (`rust-analyzer`), TypeScript/JavaScript (`typescript-language-server`), Python (`pyright-langserver`/`ruff`), and Go (`gopls`).
+  - `write`, `edit`, and `multi_edit` automatically append `[LSP diagnostics]` after successful mutations when a language server is installed; `tern doctor` reports detected LSP servers.
+- **OS-Level `bash` Sandboxing & Hidden "Super Yolo" (`tern-tools`, `tern-config`, `tern-permission`, `tern-agent`, `tern-subagent`, `tern-tui`, `tern-serve`, `tern-cli`)**:
+  - Enabled workspace-scoped OS sandboxing by default (`config.sandbox = true`, untrusted project configs cannot disable it) using macOS `sandbox-exec` (Seatbelt) and Linux `bwrap`, inherited by sub-agents and reported in `tern doctor` & `/ext`.
+  - Added hidden `/super-yolo` (TUI & Web UI, omitted from `/help` and completion menus) and hidden `--super-yolo` CLI flag to disable OS sandboxing and built-in default deny rules when explicitly requested, displaying a prominent `SUPER YOLO !!` status badge.
+- **Persistent Project Memory (`tern-context`, `tern-agent`, `tern-tui`, `tern-serve`, `tern-cli`)**:
+  - Added transparent Markdown memory storage in `.tern/memory/*.md` (project) and `<config>/memory/*.md` (global), injected once on turn 1 via `<project-memory>` and managed via `/memory` (TUI & Web UI), `GET/POST /api/memory`, `POST /api/memory/delete`, and `tern memory [list|show|add|rm]`.
+- **Full-Text Session Search (`tern-session`, `tern-tui`, `tern-serve`, `tern-cli`)**:
+  - Added `Store::search` across session names and replayed transcripts with contextual snippets and match counts, exposed via `/sessions search <query>` (TUI), live debounced search in the Web UI `/sessions` modal (`GET /api/sessions/search`), and `tern sessions search <query>` (CLI).
+- **Background Shell Jobs Panel (`tern-tools`, `tern-tui`, `tern-serve`)**:
+  - Added `JobManager::{list_snapshots, snapshot, kill_job}` and a live clickable `SHELL JOBS` sidebar section + inspector + kill controls in both TUI (`/jobs [kill <id>]`) and Web UI (`GET /api/jobs`, `POST /api/jobs/kill`).
+- **Budget Alerts & Per-Tool / Per-Subagent Cost Breakdown (`tern-config`, `tern-session`, `tern-agent`, `tern-tui`, `tern-serve`)**:
+  - Added `budget_warn_ratio` (default `0.8`), live `budget_ratio`/`budget_limit_usd` on `Usage` events with warning pills in the TUI & Web UI status bars, and `session_breakdown` per-tool call/error and per-subagent token/cost tables in `/stats` and `GET /api/breakdown`.
+- **Quick Wins Across TUI & Web UI**:
+  - **TUI `@file` fuzzy picker & image attachments**: `@path` fuzzy completion backed by the workspace index, plus `/attach <path>` and pasted image-path detection encoded as base64 data URLs for multimodal turns.
+  - **Symbol maps in `<repo-map>`**: enabled `include_symbols: true` in `build_initial_context` so source declarations are injected once on turn 1.
+  - **Cached 24h background update check banner**: non-blocking release check rendered under the TUI and Web UI logos when a newer release is available.
+  - **Interactive `/ext` & `/diff` views** across TUI and Web UI.
+  - **Web UI Voice Input**: push-to-talk / toggle microphone button (`SpeechRecognition` / `webkitSpeechRecognition`) in the `tern serve` composer.
+
 ## [v0.9.3] - 2026-12-04
 
 ### Added

@@ -12,7 +12,10 @@
 use std::path::Path;
 
 use chrono::Utc;
-use tern_context::{Skill, build_initial_context, format_instructions, load_project_instructions};
+use tern_context::{
+    Skill, build_initial_context, format_instructions, format_memories, list_memories,
+    load_project_instructions,
+};
 use tern_provider::ContentPart;
 
 /// tern's stable system prompt.
@@ -97,6 +100,21 @@ pub fn project_instructions(work_dir: &Path, global_config_dir: Option<&Path>) -
     }
 }
 
+/// Loads and renders persistent project and global memories for `work_dir`.
+///
+/// Memories saved in `<work_dir>/.tern/memory/` and in the global config
+/// directory are rendered as one `<project-memory>` block. Missing directories
+/// and unreadable notes are not fatal; they simply yield no block.
+pub fn project_memories(work_dir: &Path, global_config_dir: Option<&Path>) -> String {
+    if work_dir.as_os_str().is_empty() {
+        return String::new();
+    }
+    match list_memories(work_dir, global_config_dir) {
+        Ok(memories) if !memories.is_empty() => format_memories(&memories),
+        _ => String::new(),
+    }
+}
+
 /// Builds the volatile environment block (`<environment>...`) for `work_dir`.
 pub fn environment_block(work_dir: &Path) -> String {
     if work_dir.as_os_str().is_empty() {
@@ -127,6 +145,10 @@ pub fn compose_user_message(
     let instructions = project_instructions(work_dir, global_config_dir);
     if !instructions.is_empty() {
         blocks.push(instructions);
+    }
+    let memories = project_memories(work_dir, global_config_dir);
+    if !memories.is_empty() {
+        blocks.push(memories);
     }
     if !input.is_empty() {
         blocks.push(input.to_string());
@@ -216,6 +238,39 @@ mod tests {
 
         let later = compose_user_message(dir.path(), "again", None, false);
         assert_eq!(later, "again");
+    }
+
+    #[test]
+    fn memories_are_injected_once_on_the_first_turn() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join(".tern").join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::write(memory_dir.join("deploy.md"), "Deploy with make release.").unwrap();
+
+        let rendered = project_memories(dir.path(), None);
+        assert!(rendered.contains("<project-memory>"), "{rendered}");
+        assert!(rendered.contains("Deploy with make release."), "{rendered}");
+
+        let first = compose_user_message(dir.path(), "ship it", None, true);
+        assert!(first.contains("<project-memory>"), "{first}");
+        assert!(first.contains("Deploy with make release."), "{first}");
+        assert_eq!(
+            first.matches("Deploy with make release.").count(),
+            1,
+            "{first}"
+        );
+        assert!(first.ends_with("ship it"), "{first}");
+
+        let later = compose_user_message(dir.path(), "again", None, false);
+        assert_eq!(later, "again");
+        assert!(!later.contains("<project-memory>"), "{later}");
+    }
+
+    #[test]
+    fn project_memories_are_empty_without_a_workspace() {
+        assert_eq!(project_memories(Path::new(""), None), "");
+        let dir = TempDir::new().unwrap();
+        assert_eq!(project_memories(dir.path(), None), "");
     }
 
     #[test]

@@ -7,14 +7,16 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use tempfile::TempDir;
 
-use tern_serve::UI_HTML;
+use tern_serve::{Options, Server, UI_HTML};
+use tern_tools::JobManager;
 
-use common::{header_value, json_body, new_plain_server, request, text_body};
+use common::{header_value, json_body, new_env, new_plain_server, request, text_body};
 
 /// Extracts every literal `/api/…` path used by the UI. Query strings are
 /// dropped and the computed `/api/git/` prefix (used with a sub-command) is
@@ -108,6 +110,7 @@ async fn all_ui_api_paths_have_router_handlers() {
             "/api/ask",
             "/api/auth/status",
             "/api/balance",
+            "/api/breakdown",
             "/api/cancel",
             "/api/changelog",
             "/api/checkpoints",
@@ -127,9 +130,14 @@ async fn all_ui_api_paths_have_router_handlers() {
             "/api/github/action",
             "/api/github/pr",
             "/api/history",
+            "/api/jobs",
+            "/api/jobs/kill",
             "/api/login",
             "/api/logout",
             "/api/mcp",
+            "/api/memory",
+            "/api/memory/delete",
+            "/api/mode",
             "/api/model",
             "/api/models",
             "/api/permission",
@@ -146,6 +154,7 @@ async fn all_ui_api_paths_have_router_handlers() {
             "/api/sessions/new",
             "/api/sessions/rename",
             "/api/sessions/resume",
+            "/api/sessions/search",
             "/api/skills",
             "/api/status",
             "/api/steer",
@@ -332,4 +341,150 @@ async fn subagent_event_handler_broadcasts_sse_updates() {
     assert_eq!(payload["agent_type"], json!("explore"));
     assert_eq!(payload["current_tool"], json!("grep"));
     assert_eq!(payload["step"], json!(3));
+}
+
+#[tokio::test]
+async fn memory_endpoints_round_trip_project_notes() {
+    let dir = TempDir::new().unwrap();
+    let app = new_plain_server(dir.path()).router();
+
+    let response = request(&app, Method::GET, "/api/memory", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["memories"], json!([]));
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/memory",
+        Some(json!({ "name": "notes", "content": "# hello\n", "scope": "project" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = json_body(response).await;
+    assert_eq!(saved["memory"]["name"], json!("notes"));
+    assert_eq!(saved["memory"]["content"], json!("# hello\n"));
+    assert_eq!(saved["memory"]["scope"], json!("project"));
+
+    let response = request(&app, Method::GET, "/api/memory", None, &[]).await;
+    let listed = json_body(response).await;
+    assert_eq!(listed["memories"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["memories"][0]["name"], json!("notes"));
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/memory/delete",
+        Some(json!({ "name": "notes", "scope": "project" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["deleted"], json!(true));
+
+    let response = request(&app, Method::GET, "/api/memory", None, &[]).await;
+    assert_eq!(json_body(response).await["memories"], json!([]));
+}
+
+#[tokio::test]
+async fn session_search_and_breakdown_use_the_active_store() {
+    let env = new_env("");
+    env.session
+        .append_message(tern_provider::Message::user(
+            "deploy the turquoise lighthouse",
+        ))
+        .unwrap();
+    let app = env.app();
+
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/sessions/search?q=turquoise",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let hits = json_body(response).await;
+    let hits = hits["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], json!(env.session.id()));
+    // The auto-derived session title also participates in full-text search.
+    let role = hits[0]["role"].as_str().unwrap();
+    assert!(matches!(role, "name" | "assistant"), "{role}");
+    assert!(hits[0]["match_count"].as_u64().unwrap() >= 1);
+    assert!(!hits[0]["snippet"].as_str().unwrap().is_empty());
+
+    let response = request(&app, Method::GET, "/api/breakdown", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let breakdown = json_body(response).await;
+    assert_eq!(breakdown["session_id"], json!(env.session.id()));
+    assert_eq!(breakdown["turns"], json!(1));
+    assert!(breakdown["tools"].is_array());
+    assert!(breakdown["subagents"].is_array());
+}
+
+#[tokio::test]
+async fn jobs_endpoints_report_snapshots_and_kill_unknown_ids() {
+    let dir = TempDir::new().unwrap();
+    let jobs = Arc::new(JobManager::new());
+    let server = Server::new(Options {
+        version: "test-version".to_string(),
+        work_dir: Some(dir.path().to_path_buf()),
+        jobs: Some(jobs),
+        ..Options::default()
+    });
+    let app = server.router();
+
+    let response = request(&app, Method::GET, "/api/jobs", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["jobs"], json!([]));
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/jobs/kill",
+        Some(json!({ "id": "job-404" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["killed"], json!(false));
+}
+
+#[tokio::test]
+async fn mode_endpoint_supports_hidden_super_yolo_and_restores_sandbox() {
+    let env = new_env("");
+    let app = env.app();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/mode",
+        Some(json!({ "mode": "super-yolo" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    assert_eq!(status["super_yolo"], json!(true));
+    assert_eq!(status["permission"], json!("yolo"));
+    assert_eq!(status["mode"], json!("yolo"));
+    assert!(env.agent.is_super_yolo());
+    assert!(!env.agent.sandbox().enabled);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/mode",
+        Some(json!({ "mode": "ask" })),
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    assert_eq!(status["super_yolo"], json!(false));
+    assert_eq!(status["permission"], json!("ask"));
+    assert!(!env.agent.is_super_yolo());
+    assert!(env.agent.sandbox().enabled);
 }

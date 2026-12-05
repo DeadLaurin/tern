@@ -33,6 +33,9 @@ mod test_util;
 
 pub use session::{
     ChildSpec, CompactionEvent, Record, SESSIONS_DIR_NAME, SESSIONS_EXT, SUB_MARKER, Session,
-    SessionError, SessionMeta, SessionSummary, Store, SubagentLink,
+    SessionError, SessionMeta, SessionSearchHit, SessionSummary, Store, SubagentLink,
 };
-pub use stats::{AggregateStats, MAX_GAP_ESTIMATE, ModelStats, SessionStatRow};
+pub use stats::{
+    AggregateStats, MAX_GAP_ESTIMATE, ModelStats, SessionBreakdown, SessionStatRow,
+    SubagentStatRow, ToolStatRow, session_breakdown,
+};

@@ -41,6 +41,10 @@ pub struct DoctorReport {
     pub api_key: String,
     /// External tool availability.
     pub toolchain: ToolchainReport,
+    /// OS sandbox status.
+    pub sandbox: SandboxReport,
+    /// Detected language servers for the workspace.
+    pub lsp_servers: Vec<LspServerReport>,
     /// Workspace and extension diagnostics.
     pub workspace: WorkspaceReport,
     /// Non-fatal problems found while collecting the report.
@@ -68,6 +72,30 @@ pub struct ToolchainReport {
     pub shell: String,
     /// Where the shell value came from.
     pub shell_source: String,
+}
+
+/// OS sandbox section of the report.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SandboxReport {
+    /// Active backend name (`sandbox-exec`, `bwrap` or `none`).
+    pub backend: String,
+    /// Whether sandboxing is enabled in the effective configuration.
+    pub enabled: bool,
+    /// Whether a supported backend is available on this platform.
+    pub available: bool,
+}
+
+/// One detected language server.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LspServerReport {
+    /// Language identifier.
+    pub language: String,
+    /// Server executable.
+    pub command: String,
+    /// Whether the server binary is installed.
+    pub installed: bool,
+    /// Whether the server is running.
+    pub running: bool,
 }
 
 /// Workspace section of the report.
@@ -149,6 +177,23 @@ pub fn collect(env: &Env, config: &tern_config::Config) -> DoctorReport {
     toolchain.shell = shell;
     toolchain.shell_source = shell_source;
 
+    let backend = tern_tools::sandbox_backend().to_string();
+    let sandbox = SandboxReport {
+        available: backend != "none",
+        enabled: config.sandbox && backend != "none",
+        backend,
+    };
+    let lsp_servers = tern_tools::LspManager::new(&env.work_dir)
+        .status()
+        .into_iter()
+        .map(|server| LspServerReport {
+            language: server.language,
+            command: server.command,
+            installed: server.installed,
+            running: server.running,
+        })
+        .collect();
+
     let mut workspace = WorkspaceReport::default();
     match tern_context::index_repo(&env.work_dir, 0) {
         Ok(index) => {
@@ -215,6 +260,8 @@ pub fn collect(env: &Env, config: &tern_config::Config) -> DoctorReport {
         base_url: config.base_url.clone(),
         api_key: api_key_status(config),
         toolchain,
+        sandbox,
+        lsp_servers,
         workspace,
         warnings,
     }
@@ -282,6 +329,36 @@ pub fn render(report: &DoctorReport) -> String {
         "  {:<18} {} ({})\n",
         "shell", report.toolchain.shell, report.toolchain.shell_source
     ));
+
+    out.push_str("\nSecurity\n");
+    let sandbox = if report.sandbox.available {
+        if report.sandbox.enabled {
+            format!("enabled ({})", report.sandbox.backend)
+        } else {
+            format!("disabled ({} available)", report.sandbox.backend)
+        }
+    } else {
+        "disabled (no OS backend installed)".to_string()
+    };
+    out.push_str(&format!("  {:<18} {}\n", "Sandbox", sandbox));
+    if report.lsp_servers.is_empty() {
+        out.push_str(&format!("  {:<18} none detected\n", "LSP servers"));
+    } else {
+        for (index, server) in report.lsp_servers.iter().enumerate() {
+            let label = if index == 0 { "LSP servers" } else { "" };
+            let state = if server.running {
+                "running"
+            } else if server.installed {
+                "installed"
+            } else {
+                "not installed"
+            };
+            out.push_str(&format!(
+                "  {:<18} {} ({}, {})\n",
+                label, server.language, server.command, state
+            ));
+        }
+    }
 
     out.push_str("\nWorkspace & extensions\n");
     if report.workspace.repo_error.is_empty() {
@@ -442,6 +519,9 @@ mod tests {
         assert!(!text.contains("sk-super-secret"), "{text}");
         assert!(text.contains("tern doctor"), "{text}");
         assert!(text.contains("Saved sessions"), "{text}");
+        assert!(text.contains("Sandbox"), "{text}");
+        assert!(text.contains("LSP servers"), "{text}");
+        assert_eq!(report.sandbox.backend, tern_tools::sandbox_backend());
     }
 
     #[test]

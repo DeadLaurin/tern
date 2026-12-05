@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::Env;
 use crate::cli::{
     SessionsArgs, SessionsCommand, SessionsDeleteArgs, SessionsForkArgs, SessionsListArgs,
-    SessionsRenameArgs, SessionsShowArgs, UndoArgs,
+    SessionsRenameArgs, SessionsSearchArgs, SessionsShowArgs, UndoArgs,
 };
 use crate::util::{
     format_cost, format_count, format_rate, format_time, format_time_seconds, render_table,
@@ -49,6 +49,59 @@ pub fn run(
         SessionsCommand::Delete(args) => delete_session(&store, args, out, err, input, stdin_tty),
         SessionsCommand::Rename(args) => rename(&store, args, out, err),
         SessionsCommand::Fork(args) => fork(&store, args, out, err),
+        SessionsCommand::Search(args) => search(&store, env, args, out, err),
+    }
+}
+
+fn search(
+    store: &tern_session::Store,
+    env: &Env,
+    args: SessionsSearchArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let work_dir = (!args.all).then_some(env.work_dir.as_path());
+    let hits = match store.search(&args.query, work_dir, 25) {
+        Ok(hits) => hits,
+        Err(error) => {
+            let _ = writeln!(err, "tern sessions search: {error}");
+            return 1;
+        }
+    };
+
+    if args.json {
+        match serde_json::to_string_pretty(&hits) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                0
+            }
+            Err(error) => {
+                let _ = writeln!(err, "tern sessions search: encode JSON: {error}");
+                1
+            }
+        }
+    } else if hits.is_empty() {
+        let _ = writeln!(out, "No matching sessions found.");
+        0
+    } else {
+        let rows = hits
+            .iter()
+            .map(|hit| {
+                vec![
+                    truncate(&hit.session_id, 20),
+                    truncate(&hit.name, 24),
+                    hit.role.clone(),
+                    format_count(hit.match_count),
+                    truncate(&hit.snippet, 80),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let table = render_table(&["ID", "NAME", "ROLE", "MATCHES", "SNIPPET"], &rows);
+        if let Err(error) = out.write_all(table.as_bytes()) {
+            let _ = writeln!(err, "tern sessions search: write output: {error}");
+            return 1;
+        }
+        0
     }
 }
 
@@ -620,5 +673,47 @@ mod tests {
             1
         );
         assert!(String::from_utf8(err).unwrap().contains("no session found"));
+    }
+    #[test]
+    fn searches_session_transcripts_scoped_to_the_workspace() {
+        let root = TempDir::new().unwrap();
+        let (env, work) = env_with_work(&root);
+        let id = create_session(&env, &work, "Search Session");
+        let store = tern_session::Store::new(&env.data_dir).unwrap();
+        let session = store.open(&id).unwrap();
+        session
+            .append_message(tern_provider::Message::user(
+                "Please find the hidden needle in this transcript.",
+            ))
+            .unwrap();
+        create_session(&env, root.path(), "Other Workspace");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                SessionsArgs {
+                    command: Some(SessionsCommand::Search(SessionsSearchArgs {
+                        query: "needle".into(),
+                        json: true,
+                        all: false,
+                    })),
+                    json: false,
+                    all: false,
+                },
+                &env,
+                &mut out,
+                &mut err,
+                &mut std::io::Cursor::new(Vec::new()),
+                false,
+            ),
+            0
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert_eq!(value[0]["session_id"], id);
+        assert_eq!(value[0]["role"], "user");
+        assert_eq!(value[0]["match_count"], 1);
+        assert!(value[0]["snippet"].as_str().unwrap().contains("needle"));
     }
 }

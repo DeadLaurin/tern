@@ -301,6 +301,26 @@ pub struct SessionSummary {
     pub preview: String,
 }
 
+/// One full-text search result returned by [`Store::search`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    /// Session id of the matching parent transcript.
+    pub session_id: String,
+    /// Display name of the session.
+    pub name: String,
+    /// Working directory recorded in the session header.
+    pub work_dir: String,
+    /// Timestamp of the newest record in the transcript.
+    pub updated_at: DateTime<Utc>,
+    /// Where the first match was found: `name`, `user`, `assistant`, `tool`
+    /// or `system`.
+    pub role: String,
+    /// Clean single-line snippet around the first match.
+    pub snippet: String,
+    /// Total number of term occurrences across the name and messages.
+    pub match_count: usize,
+}
+
 /// The on-disk envelope for every JSONL line.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Record {
@@ -565,6 +585,94 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Full-text searches parent sessions.
+    ///
+    /// The query is split on whitespace into lowercase terms; a session
+    /// matches when every term occurs in its display name or replayed
+    /// messages (case-insensitive). Results are ordered by total term
+    /// occurrences and then by recency. A `work_dir` limits the search to one
+    /// workspace, normalized the same way as [`Store::latest_for_work_dir`].
+    ///
+    /// Child (`.sub.`) transcripts are never returned as top-level hits. A
+    /// `limit` of `0` defaults to 25 results.
+    pub fn search(
+        &self,
+        query: &str,
+        work_dir: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>, SessionError> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = if limit == 0 { 25 } else { limit };
+        let want_work_dir = work_dir.map(|dir| canonical_work_dir(&dir.to_string_lossy()));
+
+        let mut hits = Vec::new();
+        for entry in self.scan_parents()? {
+            if let Some(want) = &want_work_dir
+                && canonical_work_dir(&entry.meta.work_dir) != *want
+            {
+                continue;
+            }
+
+            // The name participates in the search exactly like a message.
+            let name = entry.display_name();
+            let mut texts: Vec<(&'static str, String)> = Vec::with_capacity(entry.active.len() + 1);
+            texts.push(("name", name.clone()));
+            for message in &entry.active {
+                texts.push((message.role.as_str(), message_text(message)));
+            }
+
+            let mut match_count = 0usize;
+            let mut matches_all = true;
+            for term in &terms {
+                let mut occurrences = 0usize;
+                for (_, text) in &texts {
+                    occurrences += count_occurrences(text, term);
+                }
+                if occurrences == 0 {
+                    matches_all = false;
+                    break;
+                }
+                match_count += occurrences;
+            }
+            if !matches_all {
+                continue;
+            }
+
+            // The first matching text decides the reported role and snippet.
+            let Some((role, snippet)) = texts.iter().find_map(|(role, text)| {
+                let (start, len) = find_term(text, &terms)?;
+                Some((role.to_string(), make_snippet(text, start, len)))
+            }) else {
+                continue;
+            };
+
+            hits.push(SessionSearchHit {
+                session_id: entry.meta.id.clone(),
+                name,
+                work_dir: entry.meta.work_dir.clone(),
+                updated_at: entry.updated.unwrap_or(DateTime::<Utc>::MIN_UTC),
+                role,
+                snippet,
+                match_count,
+            });
+        }
+
+        hits.sort_by(|a, b| {
+            b.match_count
+                .cmp(&a.match_count)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        hits.truncate(limit);
+        Ok(hits)
     }
 
     /// Copies a transcript (and its child transcripts) to a fresh session id.
@@ -1756,6 +1864,90 @@ fn message_text(message: &Message) -> String {
     text
 }
 
+/// Counts non-overlapping case-insensitive occurrences of `term`.
+fn count_occurrences(text: &str, term: &str) -> usize {
+    if term.is_empty() {
+        return 0;
+    }
+    text.to_lowercase().matches(term).count()
+}
+
+/// Finds the earliest occurrence of any term and returns the byte offset and
+/// byte length of the match in `text`.
+fn find_term(text: &str, terms: &[String]) -> Option<(usize, usize)> {
+    let lowered = text.to_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(index) = lowered.find(term.as_str())
+            && best.is_none_or(|(current, _)| index < current)
+        {
+            best = Some((index, term.len()));
+        }
+    }
+    let (index, len) = best?;
+    let start = lower_byte_to_original(text, index)?;
+    let end = lower_byte_to_original(text, index + len).unwrap_or(text.len());
+    Some((start, end.saturating_sub(start)))
+}
+
+/// Maps a byte offset in `text.to_lowercase()` back to `text`.
+///
+/// Lowercasing can change a character's UTF-8 width, so the offset is mapped
+/// to the start of the originating character.
+fn lower_byte_to_original(text: &str, index: usize) -> Option<usize> {
+    if index == 0 {
+        return Some(0);
+    }
+    let mut lowered_pos = 0usize;
+    for (offset, ch) in text.char_indices() {
+        if lowered_pos >= index {
+            return Some(offset);
+        }
+        lowered_pos += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    if lowered_pos >= index {
+        Some(text.len())
+    } else {
+        None
+    }
+}
+
+/// Builds a clean single-line snippet around a match.
+fn make_snippet(text: &str, start: usize, len: usize) -> String {
+    const MAX: usize = 160;
+    const LEAD: usize = 48;
+
+    let chars: Vec<char> = text.chars().collect();
+    let start_char = text[..start].chars().count();
+    let end_char = start_char + text[start..start + len].chars().count();
+    let mut from = start_char.saturating_sub(LEAD);
+    let to = end_char.max(from + MAX).min(chars.len());
+    // Pull the window back so a short tail does not produce a stub.
+    if to == chars.len() && to - from > MAX {
+        from = (to - MAX).min(start_char);
+    }
+
+    let window: String = chars[from..to].iter().collect();
+    let mut flat = window.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat_chars: Vec<char> = flat.chars().collect();
+    if flat_chars.len() > MAX {
+        flat = flat_chars[..MAX].iter().collect();
+    }
+
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.push_str(&flat);
+    if to < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1763,7 +1955,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use tern_provider::{Message, Usage};
+    use tern_provider::{Message, ToolCall, Usage};
 
     use super::*;
     use crate::test_util::{
@@ -2339,6 +2531,219 @@ mod tests {
 
         // Rewinding past the last turn is a no-op.
         assert_eq!(reopened.truncate_to_turn(5).expect("no-op rewind"), 0);
+    }
+
+    #[test]
+    fn search_empty_query_returns_nothing() {
+        let (_dir, store) = new_store();
+        let session = must_create(&store, base_meta("named", "m", "/repo"));
+        must_append(&session, Message::user("needle"));
+
+        assert!(store.search("", None, 0).expect("empty").is_empty());
+        assert!(
+            store
+                .search("  \t\n ", None, 10)
+                .expect("whitespace")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_matches_name_and_messages() {
+        let (_dir, store) = new_store();
+        let session = must_create(&store, base_meta("Alpha Project", "m", "/repo/a"));
+        must_append(
+            &session,
+            Message::user("Please find the needle in\nthis haystack."),
+        );
+        must_append(
+            &session,
+            Message::assistant("The needle is here. needle again."),
+        );
+
+        let hits = store.search("alpha", None, 0).expect("search name");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, session.id());
+        assert_eq!(hits[0].name, "Alpha Project");
+        assert_eq!(hits[0].work_dir, "/repo/a");
+        assert_eq!(hits[0].role, "name");
+        assert!(hits[0].snippet.contains("Alpha"));
+        assert_eq!(hits[0].match_count, 1);
+
+        let hits = store.search("NEEDLE haystack", None, 0).expect("and query");
+        assert_eq!(hits.len(), 1, "all terms must be present");
+        assert_eq!(hits[0].role, "user");
+        assert_eq!(hits[0].match_count, 4, "needle x3 plus haystack");
+        assert!(hits[0].snippet.contains("needle"));
+        assert!(!hits[0].snippet.contains('\n'), "snippet must be one line");
+
+        // The first matching message decides the reported role.
+        let hits = store.search("again", None, 0).expect("assistant");
+        assert_eq!(hits[0].role, "assistant");
+        assert_eq!(hits[0].match_count, 1);
+
+        assert!(
+            store
+                .search("needle absent-term", None, 0)
+                .expect("missing term")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_reports_tool_role_and_snippet_window() {
+        let (_dir, store) = new_store();
+        let session = must_create(&store, base_meta("long", "m", "/repo"));
+        let prefix = "x".repeat(500);
+        let suffix = "y".repeat(500);
+        must_append(
+            &session,
+            Message::user(format!("{prefix} pinpoint {suffix}")),
+        );
+        must_append(
+            &session,
+            Message::assistant("").with_tool_calls(vec![ToolCall::function(
+                "call-1",
+                "bash",
+                r#"{"cmd":"echo locate-me"}"#,
+            )]),
+        );
+
+        let hits = store.search("pinpoint", None, 0).expect("search long");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].role, "user");
+        let snippet_len = hits[0].snippet.chars().count();
+        assert!(snippet_len <= 164, "snippet too long: {snippet_len}");
+        assert!(hits[0].snippet.contains("pinpoint"));
+        assert!(hits[0].snippet.starts_with('…'));
+        assert!(hits[0].snippet.ends_with('…'));
+
+        // Tool call names and arguments are searchable too.
+        let hits = store.search("locate-me", None, 0).expect("tool args");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].role, "assistant");
+        assert!(hits[0].snippet.contains("locate-me"));
+    }
+
+    #[test]
+    fn search_skips_children_and_filters_work_dir() {
+        let (_dir, store) = new_store();
+        let root = tempfile::tempdir().expect("work root");
+        let work_a = root.path().join("a");
+        let work_b = root.path().join("b");
+        fs::create_dir_all(&work_a).expect("create a");
+        fs::create_dir_all(&work_b).expect("create b");
+        let work_a = work_a.to_string_lossy().to_string();
+        let work_b = work_b.to_string_lossy().to_string();
+
+        let parent = must_create(&store, base_meta("parent", "m", &work_a));
+        must_append(&parent, Message::user("shared topic in a"));
+        let child = parent
+            .create_child(ChildSpec {
+                parent_tool_call_id: "call-1".to_string(),
+                agent_id: "agent-1".to_string(),
+                agent_type: "explore".to_string(),
+                description: "child".to_string(),
+                ..ChildSpec::default()
+            })
+            .expect("child");
+        must_append(&child, Message::user("shared topic in child"));
+
+        let other = must_create(&store, base_meta("other", "m", &work_b));
+        must_append(&other, Message::user("shared topic in b"));
+
+        let hits = store.search("shared topic", None, 0).expect("search all");
+        assert_eq!(hits.len(), 2, "child transcripts are not top-level hits");
+        assert!(hits.iter().all(|hit| hit.session_id != child.id()));
+        assert!(hits.iter().any(|hit| hit.session_id == parent.id()));
+
+        // The child's message does not inflate the parent's match count.
+        let parent_hit = hits
+            .iter()
+            .find(|hit| hit.session_id == parent.id())
+            .expect("parent hit");
+        assert_eq!(parent_hit.match_count, 2);
+
+        let filtered = store
+            .search("shared", Some(Path::new(&format!("{work_a}/./"))), 0)
+            .expect("workspace search");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].session_id, parent.id());
+
+        let filtered = store
+            .search("shared", Some(Path::new(&work_b)), 0)
+            .expect("workspace search b");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].session_id, other.id());
+
+        let filtered = store
+            .search("shared", Some(Path::new("/does/not/exist")), 0)
+            .expect("unknown workspace");
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn search_orders_by_matches_then_recency_and_limits() {
+        let (_dir, store) = new_store();
+        let stamp = |raw: &str| ts::parse(raw).expect("timestamp").expect("some timestamp");
+        let append_at = |session: &Session, content: &str, at: DateTime<Utc>| {
+            append_record(
+                session.path(),
+                &Record {
+                    record_type: RECORD_MESSAGE.to_string(),
+                    timestamp: Some(at),
+                    message: Some(Message::user(content)),
+                    ..Record::default()
+                },
+            )
+            .expect("append stamped message");
+        };
+
+        let older = must_create(
+            &store,
+            SessionMeta {
+                created_at: Some(stamp("2024-01-01T00:00:00Z")),
+                ..base_meta("older", "m", "/repo")
+            },
+        );
+        append_at(&older, "topic once", stamp("2024-02-01T00:00:00Z"));
+
+        let newer = must_create(
+            &store,
+            SessionMeta {
+                created_at: Some(stamp("2024-01-01T00:00:00Z")),
+                ..base_meta("newer", "m", "/repo")
+            },
+        );
+        append_at(&newer, "topic once", stamp("2024-03-01T00:00:00Z"));
+
+        let frequent = must_create(
+            &store,
+            SessionMeta {
+                created_at: Some(stamp("2023-01-01T00:00:00Z")),
+                ..base_meta("frequent", "m", "/repo")
+            },
+        );
+        append_at(
+            &frequent,
+            "topic topic topic",
+            stamp("2024-01-15T00:00:00Z"),
+        );
+
+        let hits = store.search("topic", None, 0).expect("search ordered");
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.session_id.as_str()).collect();
+        assert_eq!(ids, vec![frequent.id(), newer.id(), older.id()]);
+        assert_eq!(hits[0].match_count, 3);
+
+        let hits = store.search("topic", None, 2).expect("search limited");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].session_id, frequent.id());
+        assert_eq!(hits[1].session_id, newer.id());
+
+        assert!(
+            store.search("topic", None, 1).expect("one hit").len() == 1,
+            "explicit limit is honored"
+        );
     }
 
     #[test]

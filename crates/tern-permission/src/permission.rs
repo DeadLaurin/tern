@@ -385,6 +385,14 @@ pub struct Policy {
     /// This exists for tests and for embedding the policy in a sandbox that
     /// enforces its own guards; it should not be enabled for normal sessions.
     pub disable_default_deny: bool,
+    /// Hidden "super yolo" escalation.
+    ///
+    /// Only effective in [`Mode::Yolo`]. It bypasses the built-in deny rules
+    /// (destructive bash commands and sensitive write paths) and treats
+    /// [`WebPolicy::Ask`] as [`WebPolicy::Allow`]. Explicit user-configured
+    /// deny rules still win.
+    #[serde(default)]
+    pub super_yolo: bool,
 }
 
 /// Identifies one session-level "always allow" grant.
@@ -455,11 +463,11 @@ where
 
 /// Evaluates tool calls against a [`Policy`] and a set of session grants.
 ///
-/// The engine is safe for concurrent use: the policy is immutable and session
-/// grants are guarded by a lock.
+/// The engine is safe for concurrent use: the policy and session grants are
+/// guarded by locks.
 #[derive(Debug)]
 pub struct Engine {
-    policy: Policy,
+    policy: RwLock<Policy>,
     grants: RwLock<BTreeSet<GrantKey>>,
 }
 
@@ -471,7 +479,7 @@ impl Default for Engine {
 
 impl Clone for Engine {
     fn clone(&self) -> Self {
-        let engine = Self::new(self.policy.clone());
+        let engine = Self::new(self.policy());
         if let (Ok(grants), Ok(mut cloned)) = (self.grants.read(), engine.grants.write()) {
             cloned.extend(grants.iter().cloned());
         }
@@ -483,24 +491,68 @@ impl Engine {
     /// Creates an engine from a policy.
     pub fn new(policy: Policy) -> Self {
         Self {
-            policy,
+            policy: RwLock::new(policy),
             grants: RwLock::new(BTreeSet::new()),
         }
     }
 
-    /// The engine's policy.
-    pub fn policy(&self) -> &Policy {
-        &self.policy
+    /// A snapshot of the engine's policy.
+    ///
+    /// The snapshot is owned so that the engine can update its policy through
+    /// [`Engine::set_mode`] and [`Engine::set_super_yolo`].
+    pub fn policy(&self) -> Policy {
+        match self.policy.read() {
+            Ok(policy) => policy.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// The engine's effective mode.
     pub fn mode(&self) -> Mode {
-        self.policy.mode
+        self.policy().mode
     }
 
     /// The engine's effective web policy.
     pub fn web_policy(&self) -> WebPolicy {
-        self.policy.web
+        self.policy().web
+    }
+
+    /// Switches the engine to `mode`.
+    ///
+    /// Any hidden super-yolo escalation is dropped when the new mode is not
+    /// [`Mode::Yolo`], so a later switch back to YOLO never silently inherits
+    /// the escalation.
+    pub fn set_mode(&self, mode: Mode) {
+        let mut policy = self.write_policy();
+        policy.mode = mode;
+        if mode != Mode::Yolo {
+            policy.super_yolo = false;
+        }
+    }
+
+    /// Enables or disables the hidden super-yolo escalation.
+    ///
+    /// Enabling it also switches the engine to [`Mode::Yolo`]; disabling it
+    /// only clears the escalation flag.
+    pub fn set_super_yolo(&self, enabled: bool) {
+        let mut policy = self.write_policy();
+        policy.super_yolo = enabled;
+        if enabled {
+            policy.mode = Mode::Yolo;
+        }
+    }
+
+    /// Whether super-yolo is enabled in the current YOLO mode.
+    pub fn is_super_yolo(&self) -> bool {
+        let policy = self.policy();
+        policy.super_yolo && policy.mode == Mode::Yolo
+    }
+
+    fn write_policy(&self) -> std::sync::RwLockWriteGuard<'_, Policy> {
+        match self.policy.write() {
+            Ok(policy) => policy,
+            Err(poisoned) => poisoned.into_inner(),
+        }
     }
 
     /// Returns a copy of the engine with a different mode.
@@ -508,15 +560,23 @@ impl Engine {
     /// The new mode is clamped to be no more permissive than the receiver's so
     /// that this helper cannot be used to escalate.
     pub fn with_mode(mut self, mode: Mode) -> Self {
-        if mode.rank() < self.policy.mode.rank() {
-            self.policy.mode = mode;
+        let mut policy = match self.policy.get_mut() {
+            Ok(policy) => policy.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if mode.rank() < policy.mode.rank() {
+            policy.mode = mode;
+            if mode != Mode::Yolo {
+                policy.super_yolo = false;
+            }
         }
+        self.policy = RwLock::new(policy);
         self
     }
 
     /// Returns a copy of the engine with a different workspace root.
-    pub fn with_work_dir(mut self, work_dir: impl Into<PathBuf>) -> Self {
-        self.policy.work_dir = Some(work_dir.into());
+    pub fn with_work_dir(self, work_dir: impl Into<PathBuf>) -> Self {
+        self.write_policy().work_dir = Some(work_dir.into());
         self
     }
 
@@ -612,11 +672,11 @@ impl Engine {
     /// "inherit" and an unknown override is ignored. `force_read_only` always
     /// yields plan mode, which is itself read-only.
     pub fn derive_child(&self, override_mode: Option<&str>, force_read_only: bool) -> Engine {
-        let mut policy = self.policy.clone();
+        let mut policy = self.policy();
         // If the parent is in YOLO mode and web access is "ask" (not explicitly
         // denied), read-only sub-agents with web tools (like `research`) must
         // not re-prompt for web access when their mode is narrowed to Plan.
-        if self.policy.mode == Mode::Yolo && policy.web == WebPolicy::Ask {
+        if policy.mode == Mode::Yolo && policy.web == WebPolicy::Ask {
             policy.web = WebPolicy::Allow;
         }
         if let Some(override_mode) = override_mode.map(str::trim).filter(|m| !m.is_empty()) {
@@ -629,6 +689,9 @@ impl Engine {
         if force_read_only {
             policy.mode = Mode::Plan;
         }
+        if policy.mode != Mode::Yolo {
+            policy.super_yolo = false;
+        }
         let child = Engine::new(policy);
         if let Ok(grants) = self.grants.read() {
             if let Ok(mut child_grants) = child.grants.write() {
@@ -639,8 +702,10 @@ impl Engine {
     }
 
     fn evaluate(&self, request: &CheckRequest) -> Decision {
-        let policy = &self.policy;
+        let policy = self.policy();
+        let policy = &policy;
         let mode = policy.mode;
+        let super_yolo = policy.super_yolo && mode == Mode::Yolo;
         let work_dir = self.effective_work_dir(request);
 
         let tool = request.tool_name.trim();
@@ -677,7 +742,7 @@ impl Engine {
         }
 
         // 3. Built-in safety rules (destructive bash, sensitive write paths).
-        if !policy.disable_default_deny {
+        if !policy.disable_default_deny && !super_yolo {
             if !command.is_empty() {
                 if let Some(reason) = default_bash_deny_reason(command) {
                     return Decision::deny(reason);
@@ -702,7 +767,7 @@ impl Engine {
                     Decision::deny(format!("web access denied by policy for {tool:?}"))
                 }
                 WebPolicy::Ask => {
-                    if mode == Mode::Yolo {
+                    if mode == Mode::Yolo || super_yolo {
                         Decision::allow(format!("yolo mode allows web access for {tool:?}"))
                     } else {
                         Decision::ask(format!("web access for {tool:?} requires confirmation"))
@@ -802,10 +867,11 @@ impl Engine {
     }
 
     fn effective_work_dir(&self, request: &CheckRequest) -> String {
+        let policy = self.policy();
         request
             .work_dir
             .as_ref()
-            .or(self.policy.work_dir.as_ref())
+            .or(policy.work_dir.as_ref())
             .map(|dir| dir.to_string_lossy().into_owned())
             .unwrap_or_else(|| {
                 std::env::current_dir()
@@ -1741,5 +1807,93 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn super_yolo_escalates_to_yolo_and_bypasses_built_in_denies() {
+        let evaluator = engine(Mode::Ask);
+        assert!(!evaluator.is_super_yolo());
+
+        evaluator.set_super_yolo(true);
+        assert!(evaluator.is_super_yolo());
+        assert_eq!(evaluator.mode(), Mode::Yolo);
+        assert!(evaluator.policy().super_yolo);
+        assert_eq!(evaluator.policy().mode, Mode::Yolo);
+
+        // Commands and paths normally blocked by the built-in deny rules are
+        // allowed, and web access no longer prompts.
+        assert!(
+            evaluator
+                .check(&CheckRequest::new("bash").with_command("rm -rf /"))
+                .is_allow()
+        );
+        assert!(
+            evaluator
+                .check(&CheckRequest::new("write").with_path("/etc/passwd"))
+                .is_allow()
+        );
+        assert!(
+            evaluator
+                .check(&CheckRequest::new("web_fetch").web().read_only())
+                .is_allow()
+        );
+    }
+
+    #[test]
+    fn super_yolo_still_respects_explicit_deny_rules() {
+        let evaluator = Engine::new(Policy {
+            mode: Mode::Ask,
+            work_dir: Some(PathBuf::from(WORK_DIR)),
+            deny_bash: vec!["curl *".into()],
+            ..Policy::default()
+        });
+        evaluator.set_super_yolo(true);
+        assert!(
+            evaluator
+                .check(&CheckRequest::new("bash").with_command("curl https://x.test"))
+                .is_deny()
+        );
+    }
+
+    #[test]
+    fn switching_to_a_non_yolo_mode_clears_super_yolo() {
+        for mode in [Mode::Ask, Mode::AutoEdit, Mode::Plan] {
+            let evaluator = engine(Mode::Ask);
+            evaluator.set_super_yolo(true);
+            evaluator.set_mode(mode);
+            assert_eq!(evaluator.mode(), mode);
+            assert!(!evaluator.is_super_yolo(), "{mode}");
+            assert!(!evaluator.policy().super_yolo, "{mode}");
+            assert!(
+                evaluator
+                    .check(&CheckRequest::new("bash").with_command("rm -rf /"))
+                    .is_deny(),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_super_yolo_keeps_the_current_mode() {
+        let evaluator = engine(Mode::Ask);
+        evaluator.set_super_yolo(true);
+        evaluator.set_super_yolo(false);
+        assert!(!evaluator.is_super_yolo());
+        assert_eq!(evaluator.mode(), Mode::Yolo);
+        assert!(
+            evaluator
+                .check(&CheckRequest::new("bash").with_command("rm -rf /"))
+                .is_deny()
+        );
+    }
+
+    #[test]
+    fn derived_children_do_not_keep_super_yolo_when_restricted() {
+        let parent = engine(Mode::Ask);
+        parent.set_super_yolo(true);
+        let child = parent.derive_child(Some("plan"), false);
+        assert_eq!(child.mode(), Mode::Plan);
+        assert!(!child.is_super_yolo());
+        assert!(!child.policy().super_yolo);
     }
 }

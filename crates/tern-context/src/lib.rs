@@ -20,6 +20,7 @@ pub mod agents;
 pub mod commands;
 pub mod env;
 pub mod frontmatter;
+pub mod memory;
 pub mod repomap;
 pub mod skill_install;
 pub mod skills;
@@ -41,6 +42,10 @@ pub use env::{
 pub use error::ContextError;
 pub use frontmatter::{
     FrontMatter, clean_scalar, parse_front_matter_lines, parse_tag_list, split_front_matter,
+};
+pub use memory::{
+    MAX_MEMORY_BYTES, MAX_TOTAL_MEMORY_BYTES, MEMORY_DIR_NAME, MemoryEntry, delete_memory,
+    format_memories, list_memories, load_memory, sanitize_memory_name, save_memory,
 };
 pub use repomap::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, FileSymbols, IndexOptions, MAX_SYMBOL_FILE_BYTES,

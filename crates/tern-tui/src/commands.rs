@@ -31,6 +31,12 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         takes_args: true,
     },
     CommandSpec {
+        name: "attach",
+        description: "Attach image files to the next prompt",
+        usage: "/attach <path|clear>",
+        takes_args: true,
+    },
+    CommandSpec {
         name: "balance",
         description: "Check remaining provider credit balance",
         usage: "/balance",
@@ -85,6 +91,12 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         takes_args: false,
     },
     CommandSpec {
+        name: "diff",
+        description: "View a workspace diff in a scrollable pager",
+        usage: "/diff [file]",
+        takes_args: true,
+    },
+    CommandSpec {
         name: "effort",
         description: "Set reasoning effort immediately",
         usage: "/effort <none|low|high|max>",
@@ -127,10 +139,22 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         takes_args: false,
     },
     CommandSpec {
+        name: "jobs",
+        description: "Inspect or kill background shell jobs",
+        usage: "/jobs [kill <id>]",
+        takes_args: true,
+    },
+    CommandSpec {
         name: "mcp",
         description: "Inspect MCP servers",
         usage: "/mcp",
         takes_args: false,
+    },
+    CommandSpec {
+        name: "memory",
+        description: "Manage persistent project and global memories",
+        usage: "/memory [list|show <name>|add <name> <text>|rm <name>]",
+        takes_args: true,
     },
     CommandSpec {
         name: "mode",
@@ -296,6 +320,16 @@ pub enum Command {
     Provider,
     /// `/effort <level>` and `/thinking <level>`
     Effort(String),
+    /// `/attach <path|clear>`
+    Attach(String),
+    /// `/diff [file]`
+    Diff(String),
+    /// `/jobs [kill <id>]`
+    Jobs(String),
+    /// `/memory [list|show <name>|add <name> <text>|rm <name>]`
+    Memory(String),
+    /// `/super-yolo` (hidden; not listed in [`BUILTIN_COMMANDS`])
+    SuperYolo,
     /// `/mode <mode>`
     Mode(String),
     /// `/yolo`
@@ -371,6 +405,11 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Help => "help",
+            Self::Attach(_) => "attach",
+            Self::Diff(_) => "diff",
+            Self::Jobs(_) => "jobs",
+            Self::Memory(_) => "memory",
+            Self::SuperYolo => "super-yolo",
             Self::Model(_) => "model",
             Self::Provider => "provider",
             Self::Effort(_) => "effort",
@@ -414,7 +453,11 @@ impl Command {
     /// The raw argument string, if the command takes arguments.
     pub fn args(&self) -> &str {
         match self {
-            Self::Model(args)
+            Self::Attach(args)
+            | Self::Diff(args)
+            | Self::Jobs(args)
+            | Self::Memory(args)
+            | Self::Model(args)
             | Self::Effort(args)
             | Self::Mode(args)
             | Self::Compact(args)
@@ -442,6 +485,11 @@ impl Command {
         let args = args.trim().to_string();
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "help" => Self::Help,
+            "attach" => Self::Attach(args),
+            "diff" => Self::Diff(args),
+            "jobs" | "job" => Self::Jobs(args),
+            "memory" | "memories" => Self::Memory(args),
+            "super-yolo" | "superyolo" => Self::SuperYolo,
             "model" => Self::Model(args),
             "provider" | "providers" => Self::Provider,
             "effort" | "thinking" => Self::Effort(args),
@@ -612,10 +660,42 @@ mod tests {
         for required in [
             "help", "model", "effort", "mode", "yolo", "plan", "clear", "compact", "sessions",
             "fork", "rewind", "export", "git", "gh", "cf", "agents", "mcp", "skills", "queue",
-            "cost", "theme", "setup", "plugins", "quit",
+            "cost", "theme", "setup", "plugins", "quit", "attach", "diff", "jobs", "memory",
         ] {
             assert!(find_spec(required).is_some(), "missing {required}");
         }
+        // The hidden super-yolo command stays out of the registry, `/help`
+        // and completion.
+        assert!(find_spec("super-yolo").is_none());
+        assert!(complete("/super").is_empty());
+    }
+
+    #[test]
+    fn parses_hidden_super_yolo_and_new_commands() {
+        assert_eq!(
+            parse("/super-yolo", &[]).unwrap(),
+            Parsed::Builtin(Command::SuperYolo)
+        );
+        assert_eq!(
+            parse("/superyolo", &[]).unwrap(),
+            Parsed::Builtin(Command::SuperYolo)
+        );
+        assert_eq!(
+            parse("/attach shot.png", &[]).unwrap(),
+            Parsed::Builtin(Command::Attach("shot.png".into()))
+        );
+        assert_eq!(
+            parse("/memory add notes hello", &[]).unwrap(),
+            Parsed::Builtin(Command::Memory("add notes hello".into()))
+        );
+        assert_eq!(
+            parse("/jobs kill job-1", &[]).unwrap(),
+            Parsed::Builtin(Command::Jobs("kill job-1".into()))
+        );
+        assert_eq!(
+            parse("/diff src/a.rs", &[]).unwrap(),
+            Parsed::Builtin(Command::Diff("src/a.rs".into()))
+        );
     }
 
     #[test]

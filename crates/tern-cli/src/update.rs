@@ -38,9 +38,14 @@ pub struct ReqwestTransport {
 impl ReqwestTransport {
     /// Builds a transport with a 60 second request timeout.
     pub fn new() -> Self {
+        Self::with_timeout(std::time::Duration::from_secs(60))
+    }
+
+    /// Builds a transport with an explicit request timeout.
+    pub fn with_timeout(timeout: std::time::Duration) -> Self {
         Self {
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
+                .timeout(timeout)
                 .build()
                 .unwrap_or_default(),
         }
@@ -162,6 +167,86 @@ impl UpdateOptions {
             transport: Arc::new(ReqwestTransport::new()),
         }
     }
+}
+
+const UPDATE_CHECK_CACHE_FILE: &str = "update_check.json";
+const UPDATE_CHECK_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+const UPDATE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct CachedUpdateCheck {
+    checked_at: u64,
+    latest: String,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Runs a quiet, cached release check suitable for startup paths.
+///
+/// Returns the newest release tag when it is newer than `current_version`.
+/// Network failures, a disabled environment variable, and development builds
+/// all return `None` without surfacing an error.
+pub async fn check_update_cached(current_version: &str, config_dir: &Path) -> Option<String> {
+    if std::env::var("TERN_NO_UPDATE_CHECK")
+        .map(|value| value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let current = current_version.trim();
+    if current.is_empty() || current.eq_ignore_ascii_case("dev") {
+        return None;
+    }
+
+    let cache_path = config_dir.join(UPDATE_CHECK_CACHE_FILE);
+    if let Ok(text) = std::fs::read_to_string(&cache_path)
+        && let Ok(cache) = serde_json::from_str::<CachedUpdateCheck>(&text)
+    {
+        let fresh = unix_now().saturating_sub(cache.checked_at) < UPDATE_CHECK_MAX_AGE_SECS;
+        let latest = cache.latest.trim();
+        if fresh && !latest.is_empty() {
+            return is_update_available(latest, current, false).then(|| latest.to_string());
+        }
+    }
+
+    let mut options = UpdateOptions::new(current);
+    options.transport = Arc::new(ReqwestTransport::with_timeout(UPDATE_CHECK_TIMEOUT));
+    let release = match tokio::time::timeout(UPDATE_CHECK_TIMEOUT, latest_release(&options)).await {
+        Ok(Ok(release)) => release,
+        _ => return None,
+    };
+    let tag = release.tag_name.trim();
+    if tag.is_empty() {
+        return None;
+    }
+
+    let _ = std::fs::create_dir_all(config_dir);
+    let cache = CachedUpdateCheck {
+        checked_at: unix_now(),
+        latest: tag.to_string(),
+    };
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let _ = std::fs::write(&cache_path, text);
+    }
+
+    is_update_available(tag, current, false).then(|| tag.to_string())
+}
+
+/// Builds the TUI callback that runs [`check_update_cached`] in the background.
+pub fn build_update_checker(
+    current_version: String,
+    config_dir: PathBuf,
+) -> tern_tui::UpdateChecker {
+    Arc::new(move || {
+        let current_version = current_version.clone();
+        let config_dir = config_dir.clone();
+        Box::pin(async move { check_update_cached(&current_version, &config_dir).await })
+    })
 }
 
 /// Runs `tern update` (or `tern update experimental` / `tern experimental update`).
@@ -1268,5 +1353,41 @@ mod tests {
         std::fs::write(&target, b"old-binary").unwrap();
         install_binary(&target, b"new-binary").expect("install");
         assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
+    }
+
+    fn write_cache(dir: &Path, checked_at: u64, latest: &str) {
+        let cache = serde_json::json!({ "checked_at": checked_at, "latest": latest });
+        std::fs::write(
+            dir.join(UPDATE_CHECK_CACHE_FILE),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_update_check_handles_cache_hits_dev_builds_and_no_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_cache(dir.path(), unix_now(), "v99.0.0");
+        assert_eq!(
+            check_update_cached("v0.9.3", dir.path()).await,
+            Some("v99.0.0".to_string())
+        );
+
+        write_cache(dir.path(), unix_now(), "v0.9.2");
+        assert_eq!(check_update_cached("v0.9.3", dir.path()).await, None);
+
+        write_cache(dir.path(), unix_now(), "v99.0.0");
+        assert_eq!(check_update_cached("dev", dir.path()).await, None);
+        assert_eq!(check_update_cached("", dir.path()).await, None);
+
+        // SAFETY: this is the only test that touches this environment variable.
+        unsafe {
+            std::env::set_var("TERN_NO_UPDATE_CHECK", "1");
+        }
+        let result = check_update_cached("v0.9.3", dir.path()).await;
+        unsafe {
+            std::env::remove_var("TERN_NO_UPDATE_CHECK");
+        }
+        assert_eq!(result, None);
     }
 }

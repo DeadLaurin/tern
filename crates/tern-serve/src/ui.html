@@ -1371,6 +1371,43 @@
   .diff-del { color: var(--red); background: color-mix(in srgb, var(--red) 9%, transparent); }
   .diff-hunk { color: var(--blue); }
   .diff-meta { color: var(--dim); }
+
+  /* voice input, update banner, jobs, budget & super-yolo badges */
+  .welcome-update {
+    color: var(--amber);
+    border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+    background: color-mix(in srgb, var(--amber) 9%, transparent);
+    border-radius: 5px;
+    padding: 4px 9px;
+    margin-top: 8px;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    display: inline-block;
+  }
+  .composer-mini.voice.listening {
+    color: var(--red);
+    border-color: var(--red);
+    animation: voicePulse 1.15s ease-in-out infinite;
+  }
+  @keyframes voicePulse {
+    0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--red) 55%, transparent); }
+    50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--red) 10%, transparent); }
+  }
+  .st-super-yolo {
+    color: var(--red);
+    border-color: var(--red);
+    background: color-mix(in srgb, var(--red) 16%, transparent);
+    font-weight: 800;
+    letter-spacing: 0.04em;
+  }
+  .st-budget.warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, transparent); }
+  .st-budget.critical { color: var(--red); border-color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+  .st-sandbox { color: var(--subtle); border-color: var(--border); font-size: 0.86em; }
+  .job-row { align-items: flex-start; }
+  .job-cmd { font-family: var(--mono); font-size: 0.82em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-out { max-height: 44vh; overflow: auto; margin: 0; padding: 9px; border: 1px solid var(--border); border-radius: 5px; background: var(--code-bg, rgba(0,0,0,0.16)); white-space: pre-wrap; word-break: break-word; }
+  .mem-body { white-space: pre-wrap; font-family: var(--mono); font-size: 0.82em; color: var(--muted); }
+  mark.match { background: color-mix(in srgb, var(--amber) 38%, transparent); color: var(--text); border-radius: 2px; }
 </style>
 <link rel="stylesheet" href="/theme.css">
 </head>
@@ -1423,6 +1460,7 @@
         <div class="welcome-model" id="wModel"><span class="w-model">deepseek-flash</span><span class="w-effort">high</span></div>
         <div class="welcome-dir" id="wDir"></div>
         <div class="welcome-index hidden" id="wIndex"></div>
+        <div class="welcome-update hidden" id="wUpdate"></div>
         <div class="welcome-hints">
           <span class="hint-pill"><b>Ctrl+P</b> models</span>
           <span class="hint-dot">·</span>
@@ -1473,6 +1511,7 @@
         <textarea id="input" rows="1" placeholder="Ask tern anything… (Enter steers while running · Ctrl/Cmd+Enter queues)" autocomplete="off" spellcheck="false"></textarea>
       </div>
       <div class="composer-actions">
+        <button class="composer-mini voice hidden" id="voiceBtn" type="button" aria-pressed="false" title="Voice input">🎙</button>
         <button class="composer-mini hidden" id="queueBtn" type="button" title="Queue message for after this turn (Ctrl/Cmd+Enter)">+ queue</button>
         <button class="composer-mini stop hidden" id="cancelBtn" type="button">^C stop</button>
         <button class="composer-mini" id="sendBtn" type="button" title="Send (Enter steers while running · hold Ctrl/Cmd/Alt to queue)">↵</button>
@@ -1538,6 +1577,11 @@
     <div id="sbTodosWrap" class="hidden">
       <div class="sb-head">TASKS</div>
       <div class="sb-list" id="sbTodos"></div>
+    </div>
+
+    <div id="sbJobsWrap" class="hidden">
+      <div class="sb-head">BACKGROUND JOBS</div>
+      <div class="sb-list" id="sbJobs"></div>
     </div>
 
     <div id="sbGitWrap" class="hidden">
@@ -1607,16 +1651,18 @@
     { name: "compact",   desc: "Compact conversation context" },
     { name: "config",    desc: "Show effective settings" },
     { name: "context",   desc: "Show context token usage" },
+    { name: "diff",      desc: "View the current git diff" },
     { name: "copy",      desc: "Copy last assistant response" },
     { name: "cost",      desc: "Show session cost & cache" },
     { name: "effort",    desc: "Cycle or set reasoning effort" },
     { name: "export",    desc: "Export session transcript (/export [md|html])" },
-    { name: "ext",       desc: "List loaded plugins (alias)" },
+    { name: "ext",       desc: "Extensions & runtime (sandbox, LSP, MCP, skills)" },
     { name: "fork",      desc: "Fork current session into a new branch" },
     { name: "gh",        desc: "GitHub status, PRs, issues & releases" },
     { name: "git",       desc: "Git diff, stage, commit & push" },
     { name: "help",      desc: "Show commands & keyboard shortcuts" },
     { name: "mcp",       desc: "Inspect connected MCP servers" },
+    { name: "memory",    desc: "Manage project & global memory notes" },
     { name: "mode",      desc: "Set permission mode (/mode ask|auto-edit|plan|yolo)" },
     { name: "model",     desc: "Browse & switch models (/model free)" },
     { name: "name",      desc: "Rename current session" },
@@ -1652,6 +1698,8 @@
     wModel: document.getElementById("wModel"),
     wDir: document.getElementById("wDir"),
     wIndex: document.getElementById("wIndex"),
+    wUpdate: document.getElementById("wUpdate"),
+    voiceBtn: document.getElementById("voiceBtn"),
     approval: document.getElementById("approval"),
     apprDetail: document.getElementById("apprDetail"),
     apprReason: document.getElementById("apprReason"),
@@ -1670,6 +1718,8 @@
     sbAgents: document.getElementById("sbAgents"),
     sbTodosWrap: document.getElementById("sbTodosWrap"),
     sbTodos: document.getElementById("sbTodos"),
+    sbJobsWrap: document.getElementById("sbJobsWrap"),
+    sbJobs: document.getElementById("sbJobs"),
     viewTabs: document.getElementById("viewTabs"),
     subagentView: document.getElementById("subagentView"),
     liveStatus: document.getElementById("liveStatus"),
@@ -1747,7 +1797,16 @@
       total_cost_usd: 0,
       tokens_per_sec: 0,
       uptime_sec: 0,
-      usage: {}
+      usage: {},
+      update_available: "",
+      super_yolo: false,
+      sandbox: false,
+      sandbox_backend: "",
+      max_cost_usd: 0,
+      budget_warn_ratio: 0.8,
+      budget_ratio: 0,
+      jobs: [],
+      lsp_servers: []
     },
     prevPerm: "ask",
     pendingApproval: null,
@@ -1967,6 +2026,15 @@
         el.wIndex.classList.add("hidden");
       }
     }
+    if (el.wUpdate) {
+      if (st.update_available) {
+        el.wUpdate.textContent = "update " + st.update_available + " available · run tern update";
+        el.wUpdate.classList.remove("hidden");
+      } else {
+        el.wUpdate.textContent = "";
+        el.wUpdate.classList.add("hidden");
+      }
+    }
     el.sbModel.innerHTML = '<span class="w-model">' + escapeHTML(model) + '</span>' +
       (effort ? ' <span class="w-effort">' + escapeHTML(effort) + '</span>' : '');
     el.sbVer.textContent = "tern " + ver;
@@ -1995,6 +2063,7 @@
       hideAsk();
     }
     renderSidebarAgentsAndTodos(st);
+    renderSidebarJobs(st);
     renderViewTabs();
     maybeOpenDeepLinkedAgent(st);
   }
@@ -2324,6 +2393,106 @@
     }
   }
 
+  function jobDurationMs(job) {
+    var d = (job && job.duration) || {};
+    return Math.max(0, (d.secs || 0) * 1000 + Math.floor((d.nanos || 0) / 1000000));
+  }
+
+  function jobGlyph(status) {
+    if (status === "running") { return "◐"; }
+    if (status === "completed") { return "✓"; }
+    return "✗";
+  }
+
+  function jobStatusClass(status) {
+    if (status === "running") { return " running"; }
+    if (status === "completed") { return " done"; }
+    return " failed";
+  }
+
+  function renderSidebarJobs(st) {
+    if (!el.sbJobsWrap || !el.sbJobs) { return; }
+    var jobs = (st && st.jobs) || [];
+    el.sbJobsWrap.classList.toggle("hidden", jobs.length === 0);
+    el.sbJobs.innerHTML = "";
+    jobs.forEach(function (job) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sb-item clickable job-row" + jobStatusClass(job.status);
+      var cmd = job.command || job.id || "job";
+      if (cmd.length > 38) { cmd = cmd.slice(0, 35) + "…"; }
+      btn.innerHTML = escapeHTML(jobGlyph(job.status) + " " + cmd) +
+        ' <span class="sb-dim">' + escapeHTML(compactDuration(jobDurationMs(job) / 1000)) + '</span>';
+      btn.title = job.command || job.id || "";
+      btn.addEventListener("click", function () {
+        closeDrawer();
+        openJobModal(job.id);
+      });
+      el.sbJobs.appendChild(btn);
+    });
+  }
+
+  function openJobsModal() {
+    var jobs = (state.status && state.status.jobs) || [];
+    if (!jobs.length) {
+      openModal("Background Jobs", '<div class="sb-dim">No background shell jobs in this session yet.</div>', "");
+      return;
+    }
+    var html = '<div class="modal-list">' + jobs.map(function (job) {
+      var cmd = job.command || job.id || "job";
+      return '<button type="button" class="modal-row job-row" data-job-id="' + escapeHTML(job.id) + '">' +
+        '<span class="modal-row-main"><span class="modal-row-name job-cmd">' +
+        escapeHTML(jobGlyph(job.status) + " " + cmd) + '</span></span>' +
+        '<span class="modal-row-meta">' + escapeHTML(job.status || "") +
+        ' · ' + escapeHTML(compactDuration(jobDurationMs(job) / 1000)) + '</span></button>';
+    }).join("") + '</div>';
+    openModal("Background Jobs (" + jobs.length + ")", html, "Click a job to inspect its output");
+    el.modalBody.querySelectorAll("[data-job-id]").forEach(function (btn) {
+      btn.addEventListener("click", function () { openJobModal(btn.getAttribute("data-job-id")); });
+    });
+  }
+
+  function openJobModal(id) {
+    api("/api/jobs").then(function (r) {
+      var jobs = r.jobs || [];
+      var job = null;
+      for (var i = 0; i < jobs.length; i += 1) {
+        if (jobs[i].id === id) { job = jobs[i]; break; }
+      }
+      if (!job) {
+        openModal("Job " + id, '<div class="sb-dim">This job is no longer known to the server.</div>', "");
+        return;
+      }
+      var output = job.output || "";
+      var lines = output.split("\n");
+      var tail = lines.slice(-80).join("\n");
+      var meta = 'command: ' + (job.command || "") + '\nstatus: ' + (job.status || "") +
+        '\nexit code: ' + (job.exit_code === undefined ? "-" : job.exit_code) +
+        '\nelapsed: ' + compactDuration(jobDurationMs(job) / 1000);
+      var body = '<div class="modal-field"><label>Details</label><pre class="job-out" style="max-height:130px;">' +
+        escapeHTML(meta) + '</pre></div>' +
+        '<div class="modal-field"><label>Recent stdout / stderr</label><pre class="job-out">' +
+        escapeHTML(tail || "(no output yet)") + '</pre></div>';
+      var foot = job.status === "running"
+        ? '<button class="cli-btn no" id="jobKillBtn" type="button">Kill job</button><span>Press Esc to close</span>'
+        : '<span>Press Esc to close</span>';
+      openModal("Job · " + (job.id || id), body, foot);
+      var killBtn = document.getElementById("jobKillBtn");
+      if (killBtn) {
+        killBtn.addEventListener("click", function () {
+          killBtn.disabled = true;
+          api("/api/jobs/kill", { method: "POST", body: { id: job.id } }).then(function (res) {
+            addInfo(res.killed ? ("Killed " + job.id + ".") : ("Job " + job.id + " is no longer running."));
+            refreshStatus();
+            openJobModal(job.id);
+          }).catch(function (err) { addError(err.message); killBtn.disabled = false; });
+        });
+      }
+    }).catch(function (err) {
+      openModal("Job " + id, '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
+    });
+  }
+
   function shortPath(p) {
     var parts = p.split(/[\\/]/).filter(Boolean);
     if (parts.length <= 2) { return p; }
@@ -2396,6 +2565,22 @@
     var modeLabel = mode === "yolo" ? "YOLO !" : mode;
     var modeClass = mode === "yolo" ? "st-mode yolo" : (mode === "plan" ? "st-mode plan" : (mode === "auto-edit" ? "st-mode auto-edit" : "st-mode"));
     parts.push({ text: modeLabel, cls: modeClass, click: toggleYolo, title: "Permission mode (Ctrl+Y toggles YOLO)" });
+    if (st.super_yolo) {
+      parts.push({ text: "SUPER YOLO !!", cls: "st-super-yolo", click: toggleSuperYolo, title: "Super-yolo is active — click to disable" });
+    }
+    if (st.sandbox && st.sandbox_backend && st.sandbox_backend !== "none") {
+      parts.push({ text: "sandbox", cls: "st-sandbox", title: "Shell commands sandboxed via " + st.sandbox_backend });
+    }
+    var budgetRatio = st.budget_ratio || 0;
+    var budgetWarn = st.budget_warn_ratio || 0.8;
+    if (st.max_cost_usd > 0 && budgetRatio >= budgetWarn) {
+      var budgetPct = Math.round(budgetRatio * 100);
+      parts.push({
+        text: "⚠ " + budgetPct + "% budget",
+        cls: "st-budget " + (budgetRatio >= 1 ? "critical" : "warn"),
+        title: "$" + (st.total_cost_usd || 0).toFixed(3) + " of $" + st.max_cost_usd.toFixed(2) + " budget spent"
+      });
+    }
     var branch = state.gitData && state.gitData.git && state.gitData.git.branch;
     if (branch) {
       parts.push({ text: "⎇ " + branch, cls: "st-branch", title: "Current git branch" });
@@ -2540,12 +2725,28 @@
 
   function toggleYolo() {
     var cur = state.status.permission || "ask";
+    if (state.status.super_yolo) {
+      setPermission("ask");
+      return;
+    }
     if (cur === "yolo") {
       setPermission(state.prevPerm || "ask");
     } else {
       state.prevPerm = cur;
       setPermission("yolo");
     }
+  }
+
+  function toggleSuperYolo() {
+    if (state.status.super_yolo) {
+      setPermission("ask");
+      return;
+    }
+    state.prevPerm = state.status.permission || "ask";
+    api("/api/mode", { method: "POST", body: { mode: "super-yolo" } }).then(function (st) {
+      applyStatus(st);
+      addInfo("SUPER YOLO enabled — all prompts bypassed and the sandbox is off.");
+    }).catch(function (err) { addError(err.message); refreshStatus(); });
   }
 
   el.sbModel.addEventListener("click", cycleModel);
@@ -3053,6 +3254,10 @@
         break;
       case "usage":
         if (ev.tokens_per_sec > 0) { state.status.tokens_per_sec = ev.tokens_per_sec; }
+        if (typeof ev.total_cost_usd === "number") { state.status.total_cost_usd = ev.total_cost_usd; }
+        if (typeof ev.budget_ratio === "number") { state.status.budget_ratio = ev.budget_ratio; }
+        if (typeof ev.budget_limit_usd === "number") { state.status.max_cost_usd = ev.budget_limit_usd; }
+        renderStatusBar(state.status);
         scheduleStatus();
         break;
       case "compact":
@@ -3541,6 +3746,7 @@
       var list = r.sessions || [];
       var body = '<div class="filter-bar"><input class="modal-input" id="sessSearch" type="text" placeholder="Search sessions by name, model, or preview…"></div>' +
         '<div class="modal-list" id="sessList"></div>' +
+        '<div id="sessHits"></div>' +
         '<div id="sessPreview" class="sa-thought" style="margin-top:4px;min-height:38px;"><span class="sb-dim">Hover a session to preview · click to open</span></div>';
       var foot = '<div style="display:flex;gap:8px;align-items:center;">' +
         '<button class="cli-btn ok" id="sessNewBtn" type="button">+ New</button>' +
@@ -3549,9 +3755,66 @@
         '</div><span id="sessCount">' + list.length + ' session(s)</span>';
       openModal("Sessions", body, foot);
       var box = document.getElementById("sessList");
+      var hitsBox = document.getElementById("sessHits");
       var preview = document.getElementById("sessPreview");
       var searchInput = document.getElementById("sessSearch");
       var countEl = document.getElementById("sessCount");
+      var searchTimer = null;
+
+      function highlightSnippet(text, q) {
+        var html = escapeHTML(text || "");
+        q.trim().split(/\s+/).filter(Boolean).forEach(function (term) {
+          var safe = escapeHTML(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (!safe) { return; }
+          try {
+            html = html.replace(new RegExp("(" + safe + ")", "ig"), '<mark class="match">$1</mark>');
+          } catch (e) {}
+        });
+        return html;
+      }
+
+      function openSessionById(id) {
+        if (id === r.current) { closeModal(); return; }
+        api("/api/sessions/resume", { method: "POST", body: { id: id } }).then(function (st) {
+          closeModal();
+          applyStatus(st);
+          loadHistory();
+          addInfo("Resumed session: " + id);
+        }).catch(function (err) { addError(err.message); });
+      }
+
+      function renderHits(hits, q) {
+        if (!hitsBox) { return; }
+        if (!hits.length) {
+          hitsBox.innerHTML = '<div class="sb-dim" style="margin-top:6px;">No transcript matches.</div>';
+          return;
+        }
+        var html = '<div class="sb-head" style="margin-top:10px;">TRANSCRIPT MATCHES</div><div class="modal-list">' +
+          hits.map(function (hit) {
+            return '<button type="button" class="modal-row" data-hit-id="' + escapeHTML(hit.session_id) + '">' +
+              '<span class="modal-row-main"><span class="modal-row-name">' + escapeHTML(hit.name || hit.session_id) + '</span>' +
+              '<span class="badge">' + escapeHTML(hit.role || "match") + '</span>' +
+              '<span class="badge">' + (hit.match_count || 0) + ' match(es)</span></span>' +
+              '<span class="modal-row-meta">' + highlightSnippet(hit.snippet || "", q) + '</span></button>';
+          }).join("") + '</div>';
+        hitsBox.innerHTML = html;
+        hitsBox.querySelectorAll("[data-hit-id]").forEach(function (btn) {
+          btn.addEventListener("click", function () { openSessionById(btn.getAttribute("data-hit-id")); });
+        });
+      }
+
+      function loadHits(q) {
+        if (!q) {
+          if (hitsBox) { hitsBox.innerHTML = ""; }
+          return;
+        }
+        api("/api/sessions/search?q=" + encodeURIComponent(q)).then(function (res) {
+          if ((searchInput.value || "").trim() !== q) { return; }
+          renderHits(res.hits || [], q);
+        }).catch(function (err) {
+          if (hitsBox) { hitsBox.innerHTML = '<div class="modal-err">' + escapeHTML(err.message) + '</div>'; }
+        });
+      }
 
       function showPreview(s) {
         if (!preview || !s) { return; }
@@ -3619,7 +3882,16 @@
         showPreview(filtered[0]);
       }
 
-      searchInput.addEventListener("input", renderList);
+      searchInput.addEventListener("input", function () {
+        renderList();
+        if (searchTimer) { clearTimeout(searchTimer); }
+        var q = (searchInput.value || "").trim();
+        if (!q) {
+          if (hitsBox) { hitsBox.innerHTML = ""; }
+          return;
+        }
+        searchTimer = setTimeout(function () { loadHits(q); }, 220);
+      });
       renderList();
 
       document.getElementById("sessNewBtn").addEventListener("click", function () {
@@ -3785,6 +4057,151 @@
     });
   }
 
+  function openStatsModal() {
+    openModal("Session Breakdown", '<div class="sb-dim">Loading usage breakdown…</div>', "");
+    api("/api/breakdown").then(function (b) {
+      var u = (state.status && state.status.usage) || {};
+      var summary = '<div class="sa-thought" style="margin-bottom:8px;">' +
+        '<div class="sa-thought-head">' + escapeHTML(b.name || b.session_id || "session") + '</div>' +
+        'Turns: ' + (b.turns || 0) + ' · Tokens: ' + compactTokens(b.total_tokens || 0) +
+        ' · Cost: $' + (b.total_cost_usd || 0).toFixed(4) +
+        '<br>Prompt: ' + (u.prompt_tokens || 0) + ' · Completion: ' + (u.completion_tokens || 0) +
+        ' · Cache: ' + Math.round((state.status.cache_hit_rate || 0) * 100) + '%' +
+        ' · uptime ' + compactDuration(state.status.uptime_sec || 0) +
+        '</div>';
+      var tools = b.tools || [];
+      var toolsHTML = tools.length
+        ? '<div class="modal-list">' + tools.map(function (t) {
+            var errs = t.errors || 0;
+            return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
+              escapeHTML(t.name || "tool") + '</span></span><span class="modal-row-meta">' +
+              (t.calls || 0) + ' call(s)' + (errs ? (' · <span style="color:var(--red)">' + errs + ' error(s)</span>') : '') +
+              '</span></div>';
+          }).join("") + '</div>'
+        : '<div class="sb-dim">No tool calls recorded yet.</div>';
+      var subs = b.subagents || [];
+      var subsHTML = subs.length
+        ? '<div class="modal-list">' + subs.map(function (a) {
+            return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
+              escapeHTML((a.agent_type || "agent") + " · " + (a.description || a.agent_id)) + '</span>' +
+              '<span class="badge">' + escapeHTML(a.status || "") + '</span></span>' +
+              '<span class="modal-row-meta">' + compactTokens(a.tokens || 0) + ' tok · $' +
+              (a.cost_usd || 0).toFixed(4) + '</span></div>';
+          }).join("") + '</div>'
+        : '<div class="sb-dim">No sub-agent usage in this session.</div>';
+      openModal("Session Breakdown", summary +
+        '<div class="sb-head">TOOLS</div>' + toolsHTML +
+        '<div class="sb-head" style="margin-top:12px;">SUB-AGENTS</div>' + subsHTML,
+        "Live figures from the current transcript");
+    }).catch(function (err) {
+      openModal("Session Breakdown", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
+    });
+  }
+
+  function openMemoryModal() {
+    openModal("Project Memory", '<div class="sb-dim">Loading memories…</div>', "");
+    api("/api/memory").then(function (r) {
+      var list = r.memories || [];
+      var rows = list.length ? '<div class="modal-list">' + list.map(function (m) {
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
+          escapeHTML(m.name) + '</span><span class="badge">' + escapeHTML(m.scope || "project") + '</span>' +
+          '<span class="mem-body">' + escapeHTML((m.content || "").slice(0, 90)) + '</span></span>' +
+          '<button type="button" class="cli-btn no" data-mem-del="' + escapeHTML(m.name) +
+          '" data-mem-scope="' + escapeHTML(m.scope || "project") + '" style="padding:1px 6px;font-size:0.8em;">✕</button></div>';
+      }).join("") + '</div>' : '<div class="sb-dim">No memories saved yet.</div>';
+      var form = '<div class="modal-field"><label>Name</label><input class="modal-input" id="memName" type="text" placeholder="notes"></div>' +
+        '<div class="modal-field"><label>Content</label><textarea class="modal-input" id="memContent" rows="4" placeholder="What should tern remember?"></textarea></div>' +
+        '<div class="modal-field"><label>Scope</label><select class="modal-input" id="memScope">' +
+        '<option value="project">project (.tern/memory)</option><option value="global">global</option></select></div>' +
+        '<div class="modal-err" id="memErr"></div>';
+      openModal("Project Memory (" + list.length + ")",
+        '<div class="sb-head">SAVED MEMORIES</div>' + rows +
+        '<div class="sb-head" style="margin-top:12px;">ADD / UPDATE</div>' + form,
+        '<button class="cli-btn ok" id="memSaveBtn" type="button">Save memory</button><span>Project notes override global notes with the same name.</span>');
+      document.getElementById("memSaveBtn").addEventListener("click", function () {
+        var name = (document.getElementById("memName").value || "").trim();
+        var content = document.getElementById("memContent").value || "";
+        var scope = document.getElementById("memScope").value || "project";
+        var errEl = document.getElementById("memErr");
+        if (!name) { errEl.textContent = "Name is required."; return; }
+        errEl.textContent = "Saving…";
+        api("/api/memory", { method: "POST", body: { name: name, content: content, scope: scope } })
+          .then(function () { addInfo("Saved memory: " + name); openMemoryModal(); })
+          .catch(function (err) { errEl.textContent = err.message; });
+      });
+      el.modalBody.querySelectorAll("[data-mem-del]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var name = btn.getAttribute("data-mem-del");
+          var scope = btn.getAttribute("data-mem-scope");
+          api("/api/memory/delete", { method: "POST", body: { name: name, scope: scope } })
+            .then(function (res) {
+              addInfo(res.deleted ? ("Deleted memory: " + name) : ("Memory not found: " + name));
+              openMemoryModal();
+            })
+            .catch(function (err) { addError(err.message); });
+        });
+      });
+    }).catch(function (err) {
+      openModal("Project Memory", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', "");
+    });
+  }
+
+  function openExtensionsModal() {
+    openModal("Extensions & Runtime", '<div class="sb-dim">Loading runtime state…</div>', "");
+    Promise.all([
+      api("/api/plugins").catch(function () { return { plugins: [] }; }),
+      api("/api/mcp").catch(function () { return { servers: [] }; }),
+      api("/api/skills").catch(function () { return { skills: [] }; })
+    ]).then(function (results) {
+      var plugins = (results[0] && results[0].plugins) || [];
+      var servers = (results[1] && results[1].servers) || [];
+      var skills = (results[2] && results[2].skills) || [];
+      var st = state.status || {};
+      var lsp = st.lsp_servers || [];
+      var cmds = Object.keys(state.customCommands || {});
+      var section = function (title, body) {
+        return '<div class="sb-head" style="margin-top:12px;">' + title + '</div>' + body;
+      };
+      var runtime = '<div class="modal-list">' +
+        '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">Sandbox</span></span>' +
+        '<span class="modal-row-meta">' + escapeHTML(st.sandbox ? (st.sandbox_backend || "enabled") : "disabled") + '</span></div>' +
+        '</div>';
+      var lspHTML = lsp.length ? '<div class="modal-list">' + lsp.map(function (server) {
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
+          escapeHTML(server.language || server.command) + '</span><span class="badge">' +
+          (server.running ? "running" : (server.installed ? "installed" : "missing")) + '</span></span>' +
+          '<span class="modal-row-meta">' + escapeHTML(server.command || "") + '</span></div>';
+      }).join("") + '</div>' : '<div class="sb-dim">No language servers detected.</div>';
+      var mcpHTML = servers.length ? '<div class="modal-list">' + servers.map(function (sv) {
+        var name = sv.Name || sv.name || "server";
+        var ok = sv.Connected !== undefined ? sv.Connected : sv.connected;
+        var tools = sv.ToolCount !== undefined ? sv.ToolCount : (sv.tool_count || 0);
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
+          escapeHTML(name) + '</span><span class="badge">' + (ok ? (tools + " tools") : "offline") +
+          '</span></span></div>';
+      }).join("") + '</div>' : '<div class="sb-dim">No MCP servers configured.</div>';
+      var skillsHTML = skills.length ? '<div class="modal-list">' + skills.map(function (skill) {
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
+          escapeHTML(skill.name || skill.Name || "skill") + '</span></span><span class="modal-row-meta">' +
+          escapeHTML(skill.description || skill.Description || "") + '</span></div>';
+      }).join("") + '</div>' : '<div class="sb-dim">No skills discovered.</div>';
+      var pluginsHTML = plugins.length ? '<div class="modal-list">' + plugins.map(function (plugin) {
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">' +
+          escapeHTML(plugin.name) + '</span><span class="badge">' + (plugin.enabled ? "enabled" : "disabled") +
+          '</span></span><span class="modal-row-meta">' + escapeHTML(plugin.description || "") + '</span></div>';
+      }).join("") + '</div>' : '<div class="sb-dim">No plugins installed.</div>';
+      var cmdsHTML = cmds.length ? '<div class="modal-list">' + cmds.map(function (name) {
+        return '<div class="modal-row"><span class="modal-row-main"><span class="modal-row-name">/' +
+          escapeHTML(name) + '</span></span></div>';
+      }).join("") + '</div>' : '<div class="sb-dim">No custom commands loaded.</div>';
+      openModal("Extensions & Runtime",
+        section("RUNTIME", runtime) + section("LSP SERVERS", lspHTML) +
+        section("MCP SERVERS", mcpHTML) + section("SKILLS", skillsHTML) +
+        section("PLUGINS", pluginsHTML) + section("CUSTOM COMMANDS", cmdsHTML),
+        "Esc to close");
+    });
+  }
+
   function handleSlashCommand(line) {
     var parts = line.slice(1).trim().split(/\s+/);
     var cmd = (parts[0] || "").toLowerCase();
@@ -3799,6 +4216,20 @@
         return true;
       case "mcp":
         openMCPModal();
+        return true;
+      case "jobs":
+        if (arg) { openJobModal(arg.trim()); } else { openJobsModal(); }
+        return true;
+      case "memory":
+        openMemoryModal();
+        return true;
+      case "diff":
+        openDiffModal(arg.trim(), false);
+        return true;
+      case "super-yolo":
+      case "superyolo":
+        if (state.status.super_yolo) { setPermission("ask"); }
+        else { toggleSuperYolo(); }
         return true;
       case "rewind":
         openRewindModal();
@@ -3886,13 +4317,15 @@
         addInfo("Context: " + t + " / " + w + " tokens (" + ((t / w) * 100).toFixed(1) + "%)");
         return true;
       case "cost":
-      case "stats":
         var u = state.status.usage || {};
         addInfo("Provider: " + (state.status.provider || "deepseek") + " · Model: " + (state.status.model || "") +
           "\nCost: $" + (state.status.total_cost_usd || 0).toFixed(4) +
           " · " + (u.prompt_tokens || 0) + " prompt, " + (u.completion_tokens || 0) + " completion" +
           " · " + Math.round((state.status.cache_hit_rate || 0) * 100) + "% cache" +
           " · uptime " + compactDuration(state.status.uptime_sec || 0));
+        return true;
+      case "stats":
+        openStatsModal();
         return true;
       case "config":
         api("/api/config").then(function (c) {
@@ -3916,7 +4349,6 @@
         }).catch(function (err) { openModal("Skills", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', ""); });
         return true;
       case "plugins":
-      case "ext":
         openModal("Plugins", '<div class="sb-dim">Loading plugins…</div>', "");
         api("/api/plugins").then(function (r) {
           var p = r.plugins || [];
@@ -3927,6 +4359,9 @@
           }).join("") + '</div>';
           openModal("Plugins (" + p.length + ")", html, "Manage via: tern plugin list|new|install|remove");
         }).catch(function (err) { openModal("Plugins", '<div class="modal-err">' + escapeHTML(err.message) + '</div>', ""); });
+        return true;
+      case "ext":
+        openExtensionsModal();
         return true;
       case "sessions":
         openSessionsModal();
@@ -4388,6 +4823,70 @@
   function autosize() {
     el.input.style.height = "auto";
     el.input.style.height = Math.min(el.input.scrollHeight, window.innerHeight * 0.3) + "px";
+  }
+
+  /* ---------------- voice input ---------------- */
+
+  var SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var voiceRec = null;
+  var voiceListening = false;
+
+  function setVoiceListening(on) {
+    voiceListening = !!on;
+    if (!el.voiceBtn) { return; }
+    el.voiceBtn.classList.toggle("listening", voiceListening);
+    el.voiceBtn.setAttribute("aria-pressed", voiceListening ? "true" : "false");
+    el.voiceBtn.title = voiceListening ? "Stop voice input" : "Voice input";
+  }
+
+  function toggleVoice() {
+    if (!SpeechRecognitionCtor) { return; }
+    if (voiceListening) {
+      if (voiceRec) { try { voiceRec.stop(); } catch (e) {} }
+      setVoiceListening(false);
+      return;
+    }
+    if (!voiceRec) {
+      voiceRec = new SpeechRecognitionCtor();
+      voiceRec.lang = navigator.language || "en-US";
+      voiceRec.interimResults = false;
+      voiceRec.continuous = false;
+      voiceRec.onresult = function (event) {
+        var heard = "";
+        for (var i = event.resultIndex; i < event.results.length; i += 1) {
+          heard += event.results[i][0].transcript || "";
+        }
+        heard = heard.trim();
+        if (!heard) { return; }
+        var current = el.input.value || "";
+        el.input.value = current + (current && !/\s$/.test(current) ? " " : "") + heard;
+        autosize();
+        el.input.focus();
+      };
+      voiceRec.onend = function () { setVoiceListening(false); };
+      voiceRec.onerror = function (event) {
+        setVoiceListening(false);
+        if (event && event.error && event.error !== "aborted" && event.error !== "no-speech") {
+          addError("Voice input: " + event.error);
+        }
+      };
+    }
+    try {
+      voiceRec.start();
+      setVoiceListening(true);
+    } catch (err) {
+      setVoiceListening(false);
+      addError("Voice input could not start.");
+    }
+  }
+
+  if (el.voiceBtn) {
+    if (SpeechRecognitionCtor) {
+      el.voiceBtn.classList.remove("hidden");
+      el.voiceBtn.addEventListener("click", toggleVoice);
+    } else {
+      el.voiceBtn.classList.add("hidden");
+    }
   }
 
   function renderQueue(items) {

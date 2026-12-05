@@ -5,14 +5,16 @@
 //! parent row, and derives cache-hit rates and completion throughput from the
 //! recorded usage and duration.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tern_provider::Usage;
+use serde::{Deserialize, Serialize};
+use tern_provider::{Role, Usage};
 
 use crate::session::{
-    RECORD_MESSAGE, RECORD_META, RECORD_RENAME, RECORD_USAGE, SESSIONS_EXT, SUB_MARKER,
+    RECORD_MESSAGE, RECORD_META, RECORD_RENAME, RECORD_USAGE, SESSIONS_EXT, SUB_MARKER, Session,
     SessionError, SessionMeta, Store, add_usage, read_record_lines, validate_id,
 };
 
@@ -76,6 +78,199 @@ pub struct SessionStatRow {
     pub duration: Duration,
     /// Completion tokens per second of active time.
     pub avg_tokens_per_sec: f64,
+}
+
+/// Per-tool call and error counts in one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolStatRow {
+    /// Tool (function) name.
+    pub name: String,
+    /// Number of assistant tool calls for this tool.
+    pub calls: usize,
+    /// Number of tool results that reported an error.
+    pub errors: usize,
+}
+
+/// One sub-agent's metadata and usage inside a session breakdown.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubagentStatRow {
+    /// Sub-agent id (the transcript suffix after `.sub.`).
+    pub agent_id: String,
+    /// Sub-agent type, for example `explore`.
+    pub agent_type: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Lifecycle status.
+    pub status: String,
+    /// Token usage recorded by the sub-agent transcript itself.
+    pub tokens: usize,
+    /// Estimated cost recorded by the sub-agent transcript itself.
+    pub cost_usd: f64,
+}
+
+/// Per-session activity breakdown: turns, tools and sub-agents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionBreakdown {
+    /// Session id.
+    pub session_id: String,
+    /// Display name.
+    pub name: String,
+    /// Token usage across the session and its descendants.
+    pub total_tokens: usize,
+    /// Estimated cost across the session and its descendants.
+    pub total_cost_usd: f64,
+    /// Number of user messages (turns) in the replayed transcript.
+    pub turns: usize,
+    /// Tool usage, busiest first.
+    pub tools: Vec<ToolStatRow>,
+    /// Sub-agent usage, most expensive first.
+    pub subagents: Vec<SubagentStatRow>,
+}
+
+/// Builds the activity breakdown for one session.
+///
+/// Tool calls come from the replayed assistant messages; a matching tool
+/// result counts as an error when its content starts with a failure marker.
+/// Token and cost totals include every descendant transcript, while each
+/// sub-agent row reports only its own recorded usage.
+pub fn session_breakdown(session: &Session) -> SessionBreakdown {
+    let messages = session.replay_messages();
+    let (usage, cost) = session.total_usage();
+
+    let mut turns = 0usize;
+    let mut tools: Vec<ToolStatRow> = Vec::new();
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    for message in &messages {
+        match message.role {
+            Role::User => turns += 1,
+            Role::Assistant => {
+                for call in &message.tool_calls {
+                    let name = call.function.name.trim();
+                    let name = if name.is_empty() { "unknown" } else { name };
+                    match tools.iter_mut().find(|row| row.name == name) {
+                        Some(row) => row.calls += 1,
+                        None => tools.push(ToolStatRow {
+                            name: name.to_string(),
+                            calls: 1,
+                            errors: 0,
+                        }),
+                    }
+                    if !call.id.is_empty() {
+                        call_names.insert(call.id.clone(), name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for message in &messages {
+        if message.role != Role::Tool || !tool_result_is_error(&message.content) {
+            continue;
+        }
+        let Some(name) = call_names.get(&message.tool_call_id) else {
+            continue;
+        };
+        if let Some(row) = tools.iter_mut().find(|row| row.name == *name) {
+            row.errors += 1;
+        }
+    }
+
+    tools.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.name.cmp(&b.name)));
+
+    let prefix = format!("{}{}", session.id(), SUB_MARKER);
+    let mut children: Vec<(String, Session)> = session
+        .list_children()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|child| {
+            let agent_id = child
+                .id()
+                .strip_prefix(&prefix)
+                .unwrap_or(child.id())
+                .to_string();
+            (agent_id, child)
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let links = session.subagents();
+    let mut subagents: Vec<SubagentStatRow> = Vec::with_capacity(links.len() + children.len());
+    let mut linked: Vec<String> = Vec::with_capacity(links.len());
+    for link in &links {
+        let child = children
+            .iter()
+            .find(|(agent_id, _)| *agent_id == link.agent_id);
+        let (tokens, cost_usd) = match child {
+            Some((_, child)) => {
+                let (usage, cost) = child.usage();
+                (usage.total_tokens, cost)
+            }
+            None => (0, 0.0),
+        };
+        let description = if link.description.is_empty() {
+            child.map(|(_, child)| child.name()).unwrap_or_default()
+        } else {
+            link.description.clone()
+        };
+        subagents.push(SubagentStatRow {
+            agent_id: link.agent_id.clone(),
+            agent_type: link.agent_type.clone(),
+            description,
+            status: link.status.clone(),
+            tokens,
+            cost_usd,
+        });
+        linked.push(link.agent_id.clone());
+    }
+
+    // A child transcript without a link record still reports its usage.
+    for (agent_id, child) in &children {
+        if linked.contains(agent_id) {
+            continue;
+        }
+        let (usage, cost) = child.usage();
+        subagents.push(SubagentStatRow {
+            agent_id: agent_id.clone(),
+            agent_type: child.meta().agent_type.clone(),
+            description: child.name(),
+            status: "unknown".to_string(),
+            tokens: usage.total_tokens,
+            cost_usd: cost,
+        });
+    }
+
+    subagents.sort_by(|a, b| {
+        b.cost_usd
+            .total_cmp(&a.cost_usd)
+            .then_with(|| b.tokens.cmp(&a.tokens))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+
+    SessionBreakdown {
+        session_id: session.id().to_string(),
+        name: session.name(),
+        total_tokens: usage.total_tokens,
+        total_cost_usd: cost,
+        turns,
+        tools,
+        subagents,
+    }
+}
+
+impl Session {
+    /// Builds this session's activity [`SessionBreakdown`].
+    pub fn breakdown(&self) -> SessionBreakdown {
+        session_breakdown(self)
+    }
+}
+
+/// Whether a tool result reports a failure.
+fn tool_result_is_error(content: &str) -> bool {
+    let lowered = content.trim_start().to_lowercase();
+    ["error", "failed", "failure", "exception", "panic"]
+        .iter()
+        .any(|marker| lowered.starts_with(marker))
 }
 
 /// Historical usage/activity rollup for a store.
@@ -429,10 +624,12 @@ mod tests {
 
     use chrono::DateTime;
     use chrono::Utc;
-    use tern_provider::{Message, Usage};
+    use tern_provider::{Message, ToolCall, Usage};
 
     use super::*;
-    use crate::session::{ChildSpec, RECORD_USAGE, Record, SessionMeta, append_record};
+    use crate::session::{
+        ChildSpec, RECORD_USAGE, Record, SessionMeta, SubagentLink, append_record,
+    };
     use crate::test_util::{must_append, must_append_usage_with_duration, must_create, new_store};
 
     fn timestamp(raw: &str) -> DateTime<Utc> {
@@ -707,6 +904,174 @@ mod tests {
         let stats = store.stats().expect("stats");
         let want = Duration::from_secs(60) + MAX_GAP_ESTIMATE;
         assert_eq!(stats.sessions[0].duration, want);
+    }
+
+    #[test]
+    fn breakdown_counts_turns_tools_and_errors() {
+        let (_dir, store) = new_store();
+        let session = must_create(&store, meta("breakdown", "Breakdown", "m", "/w"));
+        must_append(&session, Message::user("first turn"));
+        must_append(&session, Message::user("second turn"));
+        must_append(
+            &session,
+            Message::assistant("").with_tool_calls(vec![
+                ToolCall::function("c1", "bash", r#"{"cmd":"ls"}"#),
+                ToolCall::function("c2", "read_file", r#"{"path":"a"}"#),
+            ]),
+        );
+        must_append(&session, Message::tool("c1", "Error: command failed"));
+        must_append(&session, Message::tool("c2", "file contents fine"));
+        must_append(
+            &session,
+            Message::assistant("").with_tool_calls(vec![
+                ToolCall::function("c3", "bash", r#"{"cmd":"cat b"}"#),
+                ToolCall::function("c4", "grep", r#"{"pattern":"x"}"#),
+            ]),
+        );
+        must_append(&session, Message::tool("c3", "error: not found"));
+        must_append(&session, Message::tool("c4", "Failed to read"));
+        session
+            .append_usage(usage(100, 20, 120), 0.5, "h")
+            .expect("usage");
+
+        let breakdown = session.breakdown();
+        assert_eq!(breakdown, session_breakdown(&session));
+        assert_eq!(breakdown.session_id, session.id());
+        assert_eq!(breakdown.name, "Breakdown");
+        assert_eq!(breakdown.turns, 2);
+        assert_eq!(breakdown.total_tokens, 120);
+        assert_approx("total cost", breakdown.total_cost_usd, 0.5);
+        assert_eq!(
+            breakdown.tools,
+            vec![
+                ToolStatRow {
+                    name: "bash".to_string(),
+                    calls: 2,
+                    errors: 2,
+                },
+                ToolStatRow {
+                    name: "grep".to_string(),
+                    calls: 1,
+                    errors: 1,
+                },
+                ToolStatRow {
+                    name: "read_file".to_string(),
+                    calls: 1,
+                    errors: 0,
+                },
+            ]
+        );
+        assert!(breakdown.subagents.is_empty());
+    }
+
+    #[test]
+    fn breakdown_empty_session() {
+        let (_dir, store) = new_store();
+        let session = must_create(&store, meta("empty", "", "m", ""));
+        let breakdown = session.breakdown();
+        assert_eq!(breakdown.session_id, session.id());
+        assert_eq!(breakdown.turns, 0);
+        assert_eq!(breakdown.total_tokens, 0);
+        assert_eq!(breakdown.total_cost_usd, 0.0);
+        assert!(breakdown.tools.is_empty());
+        assert!(breakdown.subagents.is_empty());
+    }
+
+    #[test]
+    fn breakdown_includes_subagents_and_rollup() {
+        let (_dir, store) = new_store();
+        let parent = must_create(&store, meta("parent", "Parent", "m", "/w"));
+        must_append(&parent, Message::user("delegate work"));
+        parent
+            .append_usage(usage(100, 20, 120), 0.5, "p")
+            .expect("parent usage");
+
+        let cheap = parent
+            .create_child(ChildSpec {
+                parent_tool_call_id: "call-1".to_string(),
+                agent_id: "agent-1".to_string(),
+                agent_type: "explore".to_string(),
+                description: "Cheap scout".to_string(),
+                ..ChildSpec::default()
+            })
+            .expect("child one");
+        must_append(&cheap, Message::user("look around"));
+        cheap
+            .append_usage(usage(20, 10, 30), 0.2, "c")
+            .expect("child one usage");
+        parent
+            .append_subagent_link(SubagentLink {
+                parent_tool_call_id: "call-1".to_string(),
+                agent_id: "agent-1".to_string(),
+                agent_type: "explore".to_string(),
+                description: "Cheap scout".to_string(),
+                status: "done".to_string(),
+                ..SubagentLink::default()
+            })
+            .expect("update link");
+
+        let expensive = parent
+            .create_child(ChildSpec {
+                parent_tool_call_id: "call-2".to_string(),
+                agent_id: "agent-2".to_string(),
+                agent_type: "plan".to_string(),
+                description: "Expensive planner".to_string(),
+                ..ChildSpec::default()
+            })
+            .expect("child two");
+        must_append(&expensive, Message::user("plan it"));
+        expensive
+            .append_usage(usage(50, 10, 60), 0.4, "c")
+            .expect("child two usage");
+
+        // A child transcript with no link record is still reported.
+        let orphan = must_create(
+            &store,
+            SessionMeta {
+                id: format!("{}{}agent-3", parent.id(), SUB_MARKER),
+                name: "Orphan scout".to_string(),
+                parent_session_id: parent.id().to_string(),
+                agent_type: "scout".to_string(),
+                ..SessionMeta::default()
+            },
+        );
+        must_append(&orphan, Message::user("orphan turn"));
+        orphan
+            .append_usage(usage(5, 5, 10), 0.05, "o")
+            .expect("orphan usage");
+
+        let breakdown = parent.breakdown();
+        assert_eq!(breakdown.turns, 1, "only parent user messages count");
+        assert_eq!(breakdown.total_tokens, 220, "parent plus every child");
+        assert_approx("rollup cost", breakdown.total_cost_usd, 1.15);
+
+        assert_eq!(breakdown.subagents.len(), 3);
+        let ids: Vec<&str> = breakdown
+            .subagents
+            .iter()
+            .map(|row| row.agent_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["agent-2", "agent-1", "agent-3"]);
+
+        let planner = &breakdown.subagents[0];
+        assert_eq!(planner.agent_type, "plan");
+        assert_eq!(planner.description, "Expensive planner");
+        assert_eq!(planner.status, "running");
+        assert_eq!(planner.tokens, 60);
+        assert_approx("planner cost", planner.cost_usd, 0.4);
+
+        let scout = &breakdown.subagents[1];
+        assert_eq!(scout.description, "Cheap scout");
+        assert_eq!(scout.status, "done");
+        assert_eq!(scout.tokens, 30);
+        assert_approx("scout cost", scout.cost_usd, 0.2);
+
+        let orphan_row = &breakdown.subagents[2];
+        assert_eq!(orphan_row.agent_type, "scout");
+        assert_eq!(orphan_row.description, "Orphan scout");
+        assert_eq!(orphan_row.status, "unknown");
+        assert_eq!(orphan_row.tokens, 10);
+        assert_approx("orphan cost", orphan_row.cost_usd, 0.05);
     }
 
     #[test]

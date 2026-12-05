@@ -49,6 +49,8 @@ pub enum Modal {
     Mcp(McpModal),
     /// What's new.
     Changelog(TextModal),
+    /// Scrollable diff pager for `/diff`.
+    Diff(TextModal),
 }
 
 /// What the app should do after a modal consumes a key.
@@ -115,6 +117,7 @@ impl Modal {
             Self::Skills(_) => "Skills",
             Self::Mcp(_) => "MCP",
             Self::Changelog(_) => "What's new",
+            Self::Diff(_) => "Diff",
         }
     }
 
@@ -169,7 +172,7 @@ impl Modal {
                 SetupAction::Back => ModalAction::Back,
                 SetupAction::Commit(result) => ModalAction::CommitSetup(result),
             },
-            Self::Stats(modal) | Self::Changelog(modal) => {
+            Self::Stats(modal) | Self::Changelog(modal) | Self::Diff(modal) => {
                 if modal.handle_key(key) {
                     ModalAction::Close
                 } else {
@@ -202,7 +205,9 @@ impl Modal {
             Self::Peek(modal) => modal.view(width, rows, styles),
             Self::Help(modal) => modal.view(width, rows, styles),
             Self::Setup(modal) => modal.view(width, styles),
-            Self::Stats(modal) | Self::Changelog(modal) => modal.view(width, rows, styles),
+            Self::Stats(modal) | Self::Changelog(modal) | Self::Diff(modal) => {
+                modal.view(width, rows, styles)
+            }
             Self::Skills(modal) => modal.view(width, styles),
             Self::Mcp(modal) => modal.view(width, styles),
         }

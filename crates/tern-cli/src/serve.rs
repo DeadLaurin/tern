@@ -18,6 +18,7 @@ use crate::Env;
 use crate::cli::{DEFAULT_LOCAL_BASE_URL, ServeArgs};
 use crate::provider_factory::{build_provider, is_loopback_base_url, provider_needs_no_key};
 use crate::runtime::{Runtime, RuntimeOptions, resolve_config_api_key};
+use crate::update::check_update_cached;
 
 /// Resolved authentication settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -236,6 +237,7 @@ pub async fn prepare(
     provider: Option<Arc<dyn Provider>>,
     resume: Option<&str>,
     continue_latest: bool,
+    super_yolo: bool,
     stdin_tty: bool,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
@@ -299,6 +301,7 @@ pub async fn prepare(
         on_approve: Some(slot.approval_handler()),
         on_ask_user: Some(slot.ask_user()),
         cancel: Some(cancel),
+        super_yolo,
         ..RuntimeOptions::new(config.clone(), env.work_dir.clone(), provider.clone())
     })
     .await?;
@@ -354,6 +357,8 @@ pub async fn prepare(
         subagents: Some(runtime.subagents.clone()),
         mcp: Some(runtime.mcp.clone()),
         todos: Some(runtime.todos.clone()),
+        jobs: Some(runtime.jobs.clone()),
+        lsp: Some(runtime.lsp.clone()),
         store: Some(runtime.session_store.clone()),
         provider: Some(runtime.provider.clone()),
         on_configure_provider: Some(on_configure_provider),
@@ -366,6 +371,19 @@ pub async fn prepare(
     });
     slot.install(&server);
     server.attach_agent(runtime.agent.clone());
+
+    // Quiet background update check; the banner appears when it completes and
+    // never delays server startup.
+    {
+        let server = server.clone();
+        let version = env.version.clone();
+        let config_dir = env.config_dir.clone();
+        tokio::spawn(async move {
+            if let Some(latest) = check_update_cached(&version, &config_dir).await {
+                server.set_update_available(latest);
+            }
+        });
+    }
 
     let banner = banner(
         &env.version,
@@ -386,12 +404,14 @@ pub async fn prepare(
 }
 
 /// Runs `tern serve`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     args: ServeArgs,
     env: &Env,
     flags: &FlagOverrides,
     resume: Option<&str>,
     continue_latest: bool,
+    super_yolo: bool,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> i32 {
@@ -403,6 +423,7 @@ pub async fn run(
         None,
         resume,
         continue_latest,
+        super_yolo,
         stdin_tty,
         out,
         err,
@@ -547,6 +568,7 @@ mod tests {
             &FlagOverrides::default(),
             Some(provider),
             None,
+            false,
             false,
             false,
             &mut out,

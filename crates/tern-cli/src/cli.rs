@@ -111,6 +111,14 @@ pub struct GlobalFlags {
     #[arg(long = "yolo", global = true)]
     pub yolo: bool,
 
+    /// Hidden: enable yolo mode, bypass safety guards and the OS sandbox.
+    #[arg(long = "super-yolo", global = true, hide = true)]
+    pub super_yolo: bool,
+
+    /// Hidden: disable the OS sandbox while keeping the current permission mode.
+    #[arg(long = "no-sandbox", global = true, hide = true)]
+    pub no_sandbox: bool,
+
     /// Permission mode: ask, auto-edit, yolo or plan.
     #[arg(long = "permission", global = true, value_name = "MODE")]
     pub permission: Option<String>,
@@ -172,13 +180,16 @@ impl GlobalFlags {
         }
         flags.permission_mode = if self.plan {
             Some("plan".to_string())
-        } else if self.yolo {
+        } else if self.yolo || self.super_yolo {
             Some("yolo".to_string())
         } else {
             self.mode.clone().or_else(|| self.permission.clone())
         };
         if self.debug_cache {
             flags.debug_cache = Some(true);
+        }
+        if self.super_yolo || self.no_sandbox {
+            flags.sandbox = Some(false);
         }
         flags
     }
@@ -239,6 +250,8 @@ pub enum Command {
     Log,
     /// Show the effective permission policy.
     Policy,
+    /// List, show, add or remove persistent memories.
+    Memory(MemoryArgs),
     /// Print the version and check for updates.
     Version(VersionArgs),
     /// Update the tern binary (use `tern update experimental` for the Rust build).
@@ -524,6 +537,8 @@ pub enum SessionsCommand {
     Rename(SessionsRenameArgs),
     /// Fork a session into a new transcript.
     Fork(SessionsForkArgs),
+    /// Full-text search across saved session transcripts.
+    Search(SessionsSearchArgs),
 }
 
 /// `tern sessions list` arguments.
@@ -576,6 +591,69 @@ pub struct SessionsForkArgs {
     pub id: String,
     /// Name for the forked session.
     #[arg(long = "name", value_name = "NAME", default_value = "")]
+    pub name: String,
+}
+
+/// `tern sessions search` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct SessionsSearchArgs {
+    /// Search terms (all must match).
+    pub query: String,
+    /// Emit JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+    /// Search sessions from every workspace.
+    #[arg(long = "all")]
+    pub all: bool,
+}
+
+/// `tern memory` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryArgs {
+    #[command(subcommand)]
+    pub command: Option<MemoryCommand>,
+    /// Act on the global memory directory instead of the project one.
+    #[arg(long = "global", global = true)]
+    pub global: bool,
+    /// Emit JSON for list/show.
+    #[arg(long = "json", global = true)]
+    pub json: bool,
+}
+
+/// Memory subcommands.
+#[derive(Subcommand, Debug, Clone)]
+pub enum MemoryCommand {
+    /// List memories (default).
+    List,
+    /// Print one memory's contents.
+    Show(MemoryShowArgs),
+    /// Create or overwrite a memory.
+    Add(MemoryAddArgs),
+    /// Delete a memory.
+    #[command(visible_aliases = ["remove", "delete"])]
+    Rm(MemoryRemoveArgs),
+}
+
+/// `tern memory show` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryShowArgs {
+    /// Memory name.
+    pub name: String,
+}
+
+/// `tern memory add` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryAddArgs {
+    /// Memory name (`[A-Za-z0-9_-]`).
+    pub name: String,
+    /// Memory contents.
+    pub content: String,
+}
+
+/// `tern memory rm` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryRemoveArgs {
+    /// Memory name.
     pub name: String,
 }
 
@@ -865,5 +943,63 @@ mod tests {
             cli.flags.work_dir.as_deref(),
             Some(std::path::Path::new("/tmp/x"))
         );
+    }
+
+    #[test]
+    fn hidden_super_yolo_parses_without_appearing_in_help() {
+        let cli = parse(&["--super-yolo"]);
+        assert!(cli.flags.super_yolo);
+        assert_eq!(
+            cli.flags.flag_overrides().permission_mode,
+            Some("yolo".to_string())
+        );
+        assert_eq!(cli.flags.flag_overrides().sandbox, Some(false));
+
+        let cli = parse(&["--no-sandbox", "--permission", "ask"]);
+        assert!(cli.flags.no_sandbox);
+        assert_eq!(
+            cli.flags.flag_overrides().permission_mode,
+            Some("ask".to_string())
+        );
+        assert_eq!(cli.flags.flag_overrides().sandbox, Some(false));
+
+        let help = Cli::try_parse_from(["tern", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(!help.contains("--super-yolo"), "{help}");
+        assert!(!help.contains("--no-sandbox"), "{help}");
+    }
+
+    #[test]
+    fn parses_sessions_search_and_memory_subcommands() {
+        assert!(matches!(
+            parse(&["sessions", "search", "needle", "--json"]).command,
+            Some(Command::Sessions(SessionsArgs {
+                command: Some(SessionsCommand::Search(SessionsSearchArgs {
+                    json: true,
+                    ..
+                })),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&["memory"]).command,
+            Some(Command::Memory(MemoryArgs { command: None, .. }))
+        ));
+        assert!(matches!(
+            parse(&["memory", "add", "note", "hello", "--global"]).command,
+            Some(Command::Memory(MemoryArgs {
+                command: Some(MemoryCommand::Add(MemoryAddArgs { .. })),
+                global: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&["memory", "rm", "note"]).command,
+            Some(Command::Memory(MemoryArgs {
+                command: Some(MemoryCommand::Rm(MemoryRemoveArgs { .. })),
+                ..
+            }))
+        ));
     }
 }

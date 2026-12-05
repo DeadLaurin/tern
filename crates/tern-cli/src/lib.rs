@@ -11,6 +11,7 @@ pub mod cli;
 pub mod commands_cli;
 pub mod config_cmd;
 pub mod doctor;
+pub mod memory;
 pub mod modes;
 pub mod plugin;
 pub mod provider_factory;
@@ -131,6 +132,7 @@ async fn dispatch_subcommand(
                 &flags,
                 cli.flags.resume.as_deref(),
                 cli.flags.continue_session,
+                cli.flags.super_yolo,
                 out,
                 err,
             )
@@ -173,6 +175,7 @@ async fn dispatch_subcommand(
         Command::Undo(args) => sessions::undo(args, env, out, err),
         Command::Log => sessions::log(env, out, err),
         Command::Policy => commands_cli::policy(env, &flags, out, err),
+        Command::Memory(args) => memory::run(args, env, out, err),
         Command::Version(args) => update::version(args, env, out, err).await,
         Command::Update(args) => update::run(args, env, out, err).await,
         Command::Experimental(args) => match args.action {

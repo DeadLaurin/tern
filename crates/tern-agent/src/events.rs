@@ -170,6 +170,14 @@ pub struct Event {
     /// Cumulative session cost in USD.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub total_cost_usd: f64,
+    /// Fraction of the configured cost budget already spent (`0.0..`), set on
+    /// `usage` events when a positive budget is configured.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub budget_ratio: f64,
+    /// Configured session cost budget in USD, set on `usage` events when a
+    /// positive budget is configured.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub budget_limit_usd: f64,
     /// Prompt-cache hit rate (`0.0..=1.0`).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub cache_hit_rate: f64,
@@ -311,6 +319,8 @@ mod tests {
             "args",
             "duration_ms",
             "cost_usd",
+            "budget_ratio",
+            "budget_limit_usd",
             "reason",
             "message",
             "diff",
@@ -346,6 +356,31 @@ mod tests {
 
         let back: Event = serde_json::from_value(value).unwrap();
         assert_eq!(back, event);
+    }
+
+    #[test]
+    fn usage_events_carry_budget_metadata() {
+        let event = Event {
+            event_type: EventType::Usage,
+            total_cost_usd: 1.5,
+            budget_ratio: 0.3,
+            budget_limit_usd: 5.0,
+            ..Event::default()
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["budget_ratio"], 0.3);
+        assert_eq!(value["budget_limit_usd"], 5.0);
+        assert_eq!(serde_json::from_value::<Event>(value).unwrap(), event);
+
+        let unbudgeted = Event {
+            event_type: EventType::Usage,
+            total_cost_usd: 1.5,
+            ..Event::default()
+        };
+        let value = serde_json::to_value(&unbudgeted).unwrap();
+        assert!(value.get("budget_ratio").is_none(), "{value}");
+        assert!(value.get("budget_limit_usd").is_none(), "{value}");
+        assert_eq!(serde_json::from_value::<Event>(value).unwrap(), unbudgeted);
     }
 
     #[test]
