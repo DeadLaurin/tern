@@ -4,6 +4,15 @@ All notable changes to tern are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and tern adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.0.1] - 2026-12-14
+
+### Fixed
+
+- **Windows TUI Keyboard Input (`tern-tui`)**:
+  - Ignored `crossterm` `KeyEventKind::Release` events in `App::handle_key` so Windows terminals no longer fire every keystroke twice (fixing doubled characters, `/` turning into `//`, arrow keys skipping every other item, and `Ctrl+P` / `Ctrl+B` / `Ctrl+Y` / `Ctrl+C` shortcuts toggling twice or immediately cancelling on key release).
+  - Normalized Windows `AltGr` (`CONTROL | ALT`) printable characters so `@`, `\`, `{`, `}`, `[`, `]`, `|`, `~`, and `€` type normally on German and other European keyboard layouts instead of being swallowed as control shortcuts.
+  - Lowercased ASCII letters when `CONTROL` or `ALT` is held so `Ctrl+*` shortcuts (including `Ctrl+P` with Caps Lock on and `Ctrl+Shift+Y` yank) work reliably on Windows.
+
 ## [v1.0.0] - 2026-12-06
 
 `tern` reaches **v1.0.0** — a major milestone combining a **32% smaller single native Rust binary** (`12.2 MiB`), **O(1) cached TUI streaming**, a **visual 3-tab `/stats` analytics dashboard**, **categorized multi-provider support with native Anthropic Claude**, **multi-account automatic rate-limit failover**, **built-in Whisper voice input**, **enriched T3 Code ACP integration**, **direct sub-agent steering & git worktree isolation**, **shell completions**, and a comprehensive **18-crate security & reliability audit** (`1,303` passing tests, `0` clippy warnings under `-D warnings`).

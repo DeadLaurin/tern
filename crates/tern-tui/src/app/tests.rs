@@ -2725,3 +2725,98 @@ fn clear_invalidates_the_transcript_cache() {
     assert!(rendered.contains("Cleared"), "{rendered}");
     assert!(!rendered.contains("alpha"), "{rendered}");
 }
+
+#[test]
+fn windows_key_release_events_do_not_double_input_or_break_shortcuts() {
+    let press_and_release = |app: &mut App, code: KeyCode, modifiers: KeyModifiers| {
+        app.handle_key(KeyEvent::new_with_kind(
+            code,
+            modifiers,
+            KeyEventKind::Press,
+        ));
+        app.handle_key(KeyEvent::new_with_kind(
+            code,
+            modifiers,
+            KeyEventKind::Release,
+        ));
+    };
+
+    let mut app = App::new(TuiOptions::default());
+
+    // Typing `/` must not become `//`, and Down arrow must advance by 1 item.
+    press_and_release(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    assert_eq!(app.editor.value(), "/");
+    assert!(!app.editor.suggestions().is_empty());
+    assert_eq!(app.editor.suggestion_index(), 0);
+    press_and_release(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.editor.suggestion_index(), 1);
+
+    // Normal text typing must not double characters.
+    app.editor.reset();
+    app.clear_slash_menu();
+    for ch in "hello".chars() {
+        press_and_release(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    assert_eq!(app.editor.value(), "hello");
+
+    // Held-key Repeat events still insert/backspace normally.
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Backspace,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert_eq!(app.editor.value(), "hell");
+
+    // Ctrl+P opens the model picker and stays open on key release.
+    press_and_release(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(matches!(app.modal, Some(Modal::Model(_))));
+    // Releasing Esc / closing works cleanly once.
+    press_and_release(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+
+    // Ctrl+B toggles sidebar once (does not toggle back on release).
+    assert!(!app.sidebar_hidden);
+    press_and_release(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert!(app.sidebar_hidden);
+
+    // Ctrl+Y toggles YOLO once.
+    assert_ne!(app.config.permission_mode, "yolo");
+    press_and_release(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(app.config.permission_mode, "yolo");
+
+    // Ctrl+C arms quit once and does NOT immediately quit on release.
+    press_and_release(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(app.quit_armed);
+    assert!(!app.should_quit());
+}
+
+#[test]
+fn windows_altgr_and_capslock_ctrl_shortcuts_work() {
+    let mut app = App::new(TuiOptions::default());
+
+    // Windows AltGr (German keyboard) sends CONTROL | ALT for @, \, {, [, etc.
+    for ch in ['@', '\\', '{', '[', ']', '}', '|', '~'] {
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+    }
+    assert_eq!(app.editor.value(), "@\\{[]}|~");
+
+    // Caps Lock on Windows sends uppercase 'P' with CONTROL for Ctrl+P.
+    app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL));
+    assert!(matches!(app.modal, Some(Modal::Model(_))));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+
+    // Ctrl+Shift+Y sends uppercase 'Y' with CONTROL | SHIFT and should yank, not toggle YOLO.
+    app.editor.set_value("hello");
+    app.handle_key(ctrl('u')); // kill line into kill ring
+    assert_eq!(app.editor.value(), "");
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char('Y'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.editor.value(), "hello");
+    assert_ne!(app.config.permission_mode, "yolo");
+}

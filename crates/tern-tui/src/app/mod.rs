@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::text::{Line, Span};
@@ -2268,8 +2270,11 @@ impl App {
         }
     }
 
-    /// Handles one key press.
+    /// Handles one key event.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let Some(key) = normalize_key_event(key) else {
+            return;
+        };
         self.expire_quit_arm();
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
@@ -4049,6 +4054,41 @@ pub fn display_path(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Normalizes a `crossterm` [`KeyEvent`] across platforms and keyboard layouts.
+///
+/// * Drops [`KeyEventKind::Release`] events. Windows console terminals (and
+///   terminals speaking the Kitty keyboard protocol) emit a release event for
+///   every keypress; acting on releases causes doubled characters (`/` → `//`),
+///   arrow keys skipping items, and `Ctrl+*` toggles immediately undoing
+///   themselves.
+/// * Strips `CONTROL | ALT` from printable characters so Windows `AltGr`
+///   combinations (e.g. `@`, `\`, `{`, `}`, `[`, `]`, `|`, `~`, `€` on
+///   German/European layouts) type normally instead of being swallowed as
+///   control shortcuts.
+/// * Lowercases ASCII letters when `CONTROL` or `ALT` is held so shortcuts like
+///   `Ctrl+P` and `Ctrl+Shift+Y` work regardless of Caps Lock or shift casing.
+fn normalize_key_event(mut key: KeyEvent) -> Option<KeyEvent> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    if key
+        .modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char(ch) if !ch.is_control())
+    {
+        key.modifiers
+            .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    } else if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && let KeyCode::Char(ch) = key.code
+        && ch.is_ascii_uppercase()
+    {
+        key.code = KeyCode::Char(ch.to_ascii_lowercase());
+    }
+    Some(key)
 }
 
 #[cfg(test)]
