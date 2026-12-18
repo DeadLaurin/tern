@@ -1,0 +1,51 @@
+name = "tern-web"
+main = "src/worker.ts"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# -----------------------------------------------------------------------------
+# Optional Worker Secrets (configure via `npx wrangler secret put <NAME>`)
+# -----------------------------------------------------------------------------
+# Pure BYOK mode (default):
+#   Leave all provider secrets unset. Users supply their own API key in the
+#   browser UI, which is forwarded per-request via the `X-Tern-Api-Key` header
+#   and never persisted on Cloudflare.
+#
+# Keyless public / team hosting mode:
+#   Set one or more provider secrets below so users can chat immediately
+#   without entering a key. When both a user key and a Worker secret exist,
+#   the user's `X-Tern-Api-Key` takes precedence.
+#
+#   npx wrangler secret put DEEPSEEK_API_KEY
+#   npx wrangler secret put OPENROUTER_API_KEY
+#   npx wrangler secret put OPENAI_API_KEY
+#   npx wrangler secret put ANTHROPIC_API_KEY
+#   npx wrangler secret put GEMINI_API_KEY
+#   npx wrangler secret put XAI_API_KEY
+#   npx wrangler secret put GROQ_API_KEY
+#   npx wrangler secret put MISTRAL_API_KEY
+#   npx wrangler secret put TOGETHER_API_KEY
+#
+# Optional custom-provider host allowlist (comma-separated hosts or *.domain):
+#   When set, requests with `provider: "custom"` are restricted to these
+#   HTTPS hosts in addition to the built-in private/metadata IP SSRF guard.
+#
+#   npx wrangler secret put TERN_CUSTOM_ALLOWLIST
+#
+# Optional local password authentication (off unless TERN_AUTH_PASSWORD is set):
+#   When TERN_AUTH_PASSWORD is non-empty, all /api/proxy/* routes require a
+#   signed `tern_web_session` cookie issued by `POST /api/auth/login`.
+#   Users sign in through the browser UI; credentials are never stored in the
+#   browser bundle.
+#
+#   npx wrangler secret put TERN_AUTH_PASSWORD
+#   npx wrangler secret put TERN_AUTH_SECRET          # optional explicit HMAC signing secret
+#   npx wrangler secret put TERN_AUTH_SESSION_HOURS   # optional session TTL in hours (default 168, clamp 1..720)
+#
+#   If TERN_AUTH_SECRET is unset, a deterministic signing key is derived from
+#   TERN_AUTH_PASSWORD via HMAC-SHA256. Set TERN_AUTH_SECRET explicitly to allow
+#   rotating the password without immediately invalidating existing sessions.

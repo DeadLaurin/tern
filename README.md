@@ -1,3 +1,20 @@
+> [!WARNING]
+> **You are on the `exp/wasm-cloudflare` experimental branch — not `main`!**
+> This is an **EXPERIMENTAL Rust/WASM + Cloudflare Workers cloud edition of `tern`**. For the stable native CLI / TUI / `tern serve` / ACP version (`v1.0.1`), go to **[`main`](https://github.com/DeadLaurin/tern/tree/main)**.
+>
+> **What is experimental on this branch:**
+> - A Rust/WASM browser agent engine (`crates/tern-wasm`) compiled with `wasm-bindgen` and served as static assets.
+> - A Cloudflare Workers backend (`cloudflare/`) providing static-asset hosting, an SSRF-hardened web-fetch proxy, and a streaming SSE proxy for LLM providers.
+> - An **in-browser virtual workspace** — files live in browser memory + `localStorage` (exportable as `.zip`); there is **no local shell/`bash`, LSP, or `git` CLI**.
+> - Optional **password authentication** (`TERN_AUTH_PASSWORD`) with signed `HttpOnly` cookies, plus signed-out redaction of server-side key status, for safely exposing an instance to the open web.
+>
+> **Quickstart (from the repo root):**
+> 1. `cd cloudflare`
+> 2. `npm install`
+> 3. `npm run build:wasm` (requires `wasm32-unknown-unknown` + `wasm-bindgen-cli`)
+> 4. `npx wrangler secret put TERN_AUTH_PASSWORD` (required before exposing any server-side provider keys publicly)
+> 5. `npm run deploy` or `npm run dev` — see **[`cloudflare/README.md`](cloudflare/README.md)** for full setup, local auth, security, and deployment instructions.
+
 ```text
 ▄▄▄▄                                 ▄
  ▀████▄                           ▄███

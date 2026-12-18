@@ -1,0 +1,23 @@
+[package]
+name = "tern-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tern-theme.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+globset.workspace = true
+regex.workspace = true
+similar.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+hex.workspace = true
+url.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"

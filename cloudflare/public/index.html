@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>tern · WASM Cloud Edition</title>
+  <meta name="description" content="Zero-install coding agent running in Rust/WASM inside your browser with a virtual workspace and Cloudflare Worker proxy.">
+  <meta name="color-scheme" content="dark light">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("tern-theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app">
+    <!-- Mobile compact header -->
+    <header class="mobile-bar">
+      <button class="mob-menu-btn" id="mobFilesBtn" type="button" aria-label="Toggle workspace files" title="Workspace Files (Ctrl+E)">
+        <span class="icon-glyph" aria-hidden="true">▤</span>
+      </button>
+      <div class="mob-center">
+        <div class="mob-brand">tern<span class="mob-ver" id="mobVer"></span><span class="exp-pill">EXPERIMENTAL</span></div>
+        <div class="mob-meta" id="mobMeta">0% · $0.000</div>
+      </div>
+      <button class="mob-menu-btn" id="mobSidebarBtn" type="button" aria-label="Toggle session sidebar" title="Session &amp; Settings (Ctrl+B)">
+        <span class="icon-glyph" aria-hidden="true">☰</span>
+      </button>
+    </header>
+
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+
+    <!-- LEFT RAIL: Virtual Workspace Explorer -->
+    <aside class="pane-files" id="paneFiles" aria-label="Virtual Workspace Explorer">
+      <div class="rail-header">
+        <div class="rail-title-wrap">
+          <span class="sb-head-inline">WORKSPACE</span>
+          <span class="pill-count" id="wsFileCount">0</span>
+        </div>
+        <button class="icon-btn" id="btnCloseFiles" type="button" title="Collapse workspace (Ctrl+E)" aria-label="Collapse workspace">✕</button>
+      </div>
+
+      <div class="ws-toolbar">
+        <button class="ws-btn accent" id="btnNewFile" type="button" title="Create a new file">+ New</button>
+        <button class="ws-btn" id="btnUploadFiles" type="button" title="Upload files into WASM VFS">Upload</button>
+        <button class="ws-btn" id="btnUploadDir" type="button" title="Upload a folder into WASM VFS">Folder</button>
+        <button class="ws-btn sage" id="btnDownloadZip" type="button" title="Export workspace as tern-workspace.zip">↓ .zip</button>
+      </div>
+
+      <div class="ws-template-row">
+        <label class="ws-template-label" for="wsTemplateSelect">Template</label>
+        <select class="sb-select ws-template-select" id="wsTemplateSelect" aria-label="Starter workspace template"></select>
+      </div>
+
+      <input type="file" id="fileUploadInput" multiple class="hidden">
+      <input type="file" id="dirUploadInput" webkitdirectory multiple class="hidden">
+
+      <div class="ws-dropzone" id="wsDropZone">
+        <div class="ws-drop-overlay" aria-hidden="true">
+          <div class="ws-drop-card">Drop files or folders into WASM VFS</div>
+        </div>
+        <div class="file-tree" id="fileTree" role="tree" aria-label="Workspace files"></div>
+        <div class="ws-empty-hint hidden" id="wsEmptyHint">
+          No files yet.<br>Drop files here, click <b>+ New</b>, or choose a starter template.
+        </div>
+      </div>
+
+      <div class="ws-footer">
+        <span class="ws-mod-badge" id="wsModifiedBadge">Clean workspace</span>
+        <button class="ws-link-btn" id="btnWsDiff" type="button" title="Inspect workspace diff">Diff</button>
+      </div>
+    </aside>
+
+    <div class="pane-divider divider-left" aria-hidden="true"></div>
+
+    <!-- CENTER PANE: Chat & Agent Stream -->
+    <main class="pane-main">
+      <div class="top-strip">
+        <div class="top-strip-left">
+          <button class="strip-btn" id="btnToggleFiles" type="button" title="Toggle Workspace Explorer (Ctrl+E)">
+            <span>▤</span>
+            <span class="strip-label">Files</span>
+            <span class="strip-badge" id="topFileCount">0</span>
+          </button>
+          <button class="strip-session" id="activeSessionTitle" type="button" title="Manage sessions (/sessions)">
+            Untitled session
+          </button>
+          <button class="strip-btn subtle" id="btnQuickNewSession" type="button" title="Start a fresh session">+ New</button>
+        </div>
+        <div class="top-strip-right">
+          <button class="strip-pill" id="topProviderPill" type="button" title="Configure provider &amp; API key (/provider)">
+            <span class="key-dot" id="topKeyDot"></span>
+            <span id="topProviderText">deepseek</span>
+          </button>
+          <button class="strip-btn subtle" id="btnTopTheme" type="button" title="Toggle dark / light theme" aria-label="Toggle theme">◐</button>
+          <button class="strip-btn" id="btnToggleSidebar" type="button" title="Toggle Session Sidebar (Ctrl+B)">
+            <span class="strip-label">Panel</span>
+            <span>◧</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="transcript" role="log" aria-live="polite" aria-label="Conversation transcript">
+        <div class="welcome" id="welcome">
+          <pre class="emblem" aria-hidden="true">▄▄▄▄                                 ▄
+ ▀████▄                           ▄███
+   ▀██████▄                    ▄█████
+     ▀▀██████▄▄▄            ▄▄█████▀
+       ▀▀████████▄      ▄▄███████▀
+          ▀████████▄ ▄▄██████▀▀
+            ███████████████▀
+             ▀███████████████▄▄
+      ██████████████████████▀▀▀█▄▄
+       ██████▀▀▀▀████▀▀▀▀▀</pre>
+          <div class="welcome-title">
+            tern<span class="welcome-ver" id="wVer"></span>
+            <span class="welcome-edition">WASM Cloud Edition</span>
+            <span class="exp-pill">EXPERIMENTAL</span>
+          </div>
+          <p class="welcome-sub">Zero-install coding agent · runs natively in Rust/WASM inside your browser</p>
+          <div class="welcome-badges">
+            <span class="w-badge accent" id="wModelBadge">deepseek</span>
+            <span class="w-badge teal" id="wWorkspaceBadge">0 files · Virtual VFS</span>
+            <span class="w-badge sage" id="wRuntimeBadge">Rust/WASM</span>
+          </div>
+
+          <div class="welcome-section">
+            <div class="welcome-section-label">STARTER WORKSPACE</div>
+            <div class="template-pills" id="wTemplatePills"></div>
+          </div>
+
+          <div class="welcome-section">
+            <div class="welcome-section-label">TRY ASKING</div>
+            <div class="prompt-chips" id="wQuickPrompts">
+              <button class="prompt-chip" type="button" data-prompt="Explore the workspace files and explain the architecture.">Explain this workspace</button>
+              <button class="prompt-chip" type="button" data-prompt="Review the code for bugs, edge cases, or improvements and apply clean fixes.">Review &amp; improve code</button>
+              <button class="prompt-chip" type="button" data-prompt="Add comprehensive unit tests and clean documentation for the project.">Add tests &amp; docs</button>
+            </div>
+          </div>
+
+          <div class="welcome-hints">
+            <span class="hint-pill"><b>/help</b> commands</span>
+            <span class="hint-pill"><b>Ctrl+E</b> files</span>
+            <span class="hint-pill"><b>Ctrl+B</b> sidebar</span>
+            <span class="hint-pill"><b>Shift+Enter</b> newline</span>
+          </div>
+        </div>
+
+        <div id="messages"></div>
+      </div>
+
+      <button id="jumpBtn" type="button">↓ Jump to latest</button>
+
+      <!-- Inline Tool Approval Banner -->
+      <section id="approval" class="hidden" aria-label="Tool approval required">
+        <div class="appr-head" id="apprHead">⚠ Approval required</div>
+        <div class="appr-detail" id="apprDetail"></div>
+        <div class="appr-reason" id="apprReason"></div>
+        <pre class="appr-diff hidden" id="apprDiff"></pre>
+        <div class="appr-actions">
+          <button class="cli-btn ok" id="btnApprAllow" type="button">Allow</button>
+          <button class="cli-btn warn" id="btnApprYolo" type="button">Allow All (YOLO)</button>
+          <button class="cli-btn no" id="btnApprDeny" type="button">Deny</button>
+        </div>
+      </section>
+
+      <div class="live-status" id="liveStatus" aria-live="polite"></div>
+
+      <!-- Slash-Command Autocomplete Popup -->
+      <div id="slashMenu" class="hidden" role="listbox" aria-label="Slash commands"></div>
+
+      <!-- Attached Images Strip -->
+      <div class="attach-bar hidden" id="attachBar"></div>
+
+      <!-- Composer -->
+      <div class="composer-box" id="composerBox">
+        <span class="composer-prompt" aria-hidden="true">›</span>
+        <div class="composer-input-wrap">
+          <textarea
+            id="input"
+            rows="1"
+            placeholder="Ask tern to read, edit, or build in your virtual workspace… (type / for commands)"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Message input"
+          ></textarea>
+        </div>
+        <input type="file" id="imageInput" accept="image/*" multiple class="hidden">
+        <div class="composer-actions">
+          <button class="composer-mini" id="btnAttachImage" type="button" title="Attach image (or paste into box)" aria-label="Attach image">Img</button>
+          <button class="composer-mini send" id="btnSend" type="button" title="Send (Enter)">Send</button>
+          <button class="composer-mini stop hidden" id="btnStop" type="button" title="Stop streaming (Esc)">Stop</button>
+        </div>
+      </div>
+
+      <!-- Bottom CLI Status Bar -->
+      <footer class="status-bar" aria-label="Status bar">
+        <button class="st-seg click st-model" id="stModel" type="button" title="Switch provider or model">deepseek</button>
+        <span class="st-sep">·</span>
+        <button class="st-seg click st-effort" id="stEffort" type="button" title="Reasoning effort">high</button>
+        <span class="st-sep">·</span>
+        <button class="st-seg click st-mode" id="stMode" type="button" title="Cycle permission mode">auto-edit</button>
+        <span class="st-sep">·</span>
+        <button class="st-seg click st-branch" id="stWorkspace" type="button" title="Toggle workspace files">0 files</button>
+        <span class="st-sep">·</span>
+        <button class="st-seg click" id="stCtx" type="button" title="Open token &amp; cost stats">0% ctx</button>
+        <span class="st-sep">·</span>
+        <span class="st-seg" id="stCost">$0.000</span>
+        <span class="st-spacer"></span>
+        <span class="st-seg st-runtime" id="stRuntime">Booting WASM…</span>
+      </footer>
+    </main>
+
+    <div class="pane-divider divider-right" aria-hidden="true"></div>
+
+    <!-- RIGHT SIDEBAR: Session, Provider & Gauges -->
+    <aside class="pane-sidebar" id="paneSidebar" aria-label="Session and provider controls">
+      <button class="sb-close" id="btnCloseSidebar" type="button" aria-label="Close sidebar">✕ Close</button>
+
+      <!-- Provider & API Key Card -->
+      <section class="sb-section">
+        <div class="sb-head">PROVIDER &amp; KEYS</div>
+        <div class="sb-provider-card">
+          <div class="sb-provider-top">
+            <span class="provider-pill" id="sbProviderPill">deepseek</span>
+            <button class="cli-btn small" id="btnOpenProviders" type="button">Keys / Switch</button>
+          </div>
+          <div class="key-status-row">
+            <span class="key-badge" id="keyStatusBadge">Checking keys…</span>
+          </div>
+          <div class="sb-controls">
+            <div class="sb-field">
+              <div class="sb-field-head">
+                <label for="selModel">Model</label>
+                <button class="icon-btn tiny" id="btnRefreshModels" type="button" title="Fetch live model list from /api/proxy/models">↻</button>
+              </div>
+              <select class="sb-select full" id="selModel" aria-label="Select model"></select>
+              <input class="sb-input hidden" id="customModelInput" type="text" placeholder="Custom model ID…" aria-label="Custom model ID">
+            </div>
+
+            <div class="sb-row">
+              <label class="sb-dim" for="selEffort">Reasoning</label>
+              <select class="sb-select" id="selEffort" aria-label="Reasoning effort">
+                <option value="none">none</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high" selected>high</option>
+                <option value="max">max</option>
+              </select>
+            </div>
+
+            <div class="sb-row">
+              <label class="sb-dim" for="selMode">Permissions</label>
+              <select class="sb-select" id="selMode" aria-label="Permission mode">
+                <option value="ask">ask</option>
+                <option value="auto-edit" selected>auto-edit</option>
+                <option value="yolo">yolo</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Context & Cost Gauges -->
+      <section class="sb-section">
+        <div class="sb-head">CONTEXT &amp; COST</div>
+        <div class="gauge-block">
+          <div class="gauge-row">
+            <span class="sb-dim">Context</span>
+            <span id="ctxPctLabel">0%</span>
+          </div>
+          <div class="gauge-track">
+            <div class="gauge-fill sage" id="ctxBarFill" style="width: 0%"></div>
+          </div>
+          <div class="gauge-sub" id="ctxTokensLabel">0 / 128k tokens</div>
+        </div>
+
+        <div class="gauge-block">
+          <div class="gauge-row">
+            <span class="sb-dim">Cache hit</span>
+            <span id="cachePctLabel">0%</span>
+          </div>
+          <div class="gauge-track">
+            <div class="gauge-fill blue" id="cacheBarFill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="sb-metrics-grid">
+          <div class="metric-cell">
+            <div class="metric-label">Tokens</div>
+            <div class="metric-val" id="sbTotalTokens">0</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">Est. Cost</div>
+            <div class="metric-val accent" id="sbCostUsd">$0.0000</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">Turns</div>
+            <div class="metric-val" id="sbTurnsCount">0</div>
+          </div>
+        </div>
+
+        <div class="sb-btn-row">
+          <button class="cli-btn small flex-1" id="btnOpenStats" type="button">📊 Stats</button>
+          <button class="cli-btn small flex-1" id="btnCompact" type="button" title="Compact conversation context (/compact)">Compact</button>
+        </div>
+      </section>
+
+      <!-- Live Todos Panel -->
+      <section class="sb-section">
+        <div class="sb-head">TODOS <span class="pill-count small" id="todoCount">0</span></div>
+        <div class="sb-list" id="todoList">
+          <div class="sb-empty">No active tasks yet.</div>
+        </div>
+      </section>
+
+      <!-- Quick Actions -->
+      <section class="sb-section">
+        <div class="sb-head">QUICK ACTIONS</div>
+        <div class="quick-actions-grid">
+          <button class="qa-btn" id="btnOpenDiff" type="button">Diff &amp; Rewind</button>
+          <button class="qa-btn" id="btnUndoTurn" type="button">Undo Turn</button>
+          <button class="qa-btn" id="btnOpenSessions" type="button">Sessions</button>
+          <button class="qa-btn" id="btnExportMd" type="button">Export MD</button>
+          <button class="qa-btn" id="btnExportHtml" type="button">Export HTML</button>
+          <button class="qa-btn" id="btnToggleTheme" type="button">Theme: Dark</button>
+          <button class="qa-btn" id="btnOpenHelp" type="button">Help / Slash</button>
+          <button class="qa-btn danger" id="btnClearChat" type="button">Clear Chat</button>
+        </div>
+        <button class="cli-btn no auth-signout-btn" id="signOutBtn" type="button" hidden>Sign out</button>
+      </section>
+    </aside>
+  </div>
+
+  <!-- MODAL 1: Live Code Viewer / Editor -->
+  <div class="modal-backdrop hidden" id="fileModal" role="dialog" aria-modal="true" aria-labelledby="fileModalPath">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div class="modal-title-group">
+          <h2 id="fileModalPath">src/main.ts</h2>
+          <span class="modal-meta" id="fileModalMeta">0 B</span>
+        </div>
+        <div class="modal-tabs" role="tablist">
+          <button class="tab-btn active" id="tabFileEdit" type="button" role="tab" aria-selected="true">Edit</button>
+          <button class="tab-btn" id="tabFilePreview" type="button" role="tab" aria-selected="false">Preview</button>
+          <button class="tab-btn" id="tabFileDiff" type="button" role="tab" aria-selected="false">Diff</button>
+        </div>
+        <button class="icon-btn" id="btnFileCloseX" type="button" aria-label="Close file modal">✕</button>
+      </div>
+      <div class="modal-body file-modal-body">
+        <textarea id="fileEditorTextarea" class="code-editor" spellcheck="false" aria-label="File editor"></textarea>
+        <pre id="filePreviewCode" class="code-preview hidden"></pre>
+        <div id="fileDiffView" class="diff-viewer hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <div class="modal-foot-left">
+          <button class="cli-btn no" id="btnFileDelete" type="button">Delete</button>
+          <span class="modal-status-note" id="fileEditorStats">0 lines</span>
+        </div>
+        <div class="modal-foot-right">
+          <button class="cli-btn" id="btnFileCopy" type="button">Copy</button>
+          <button class="cli-btn ok" id="btnFileSave" type="button">Save to WASM VFS</button>
+          <button class="cli-btn" id="btnFileClose" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: New File -->
+  <div class="modal-backdrop hidden" id="newFileModal" role="dialog" aria-modal="true" aria-labelledby="newFileModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h2 id="newFileModalTitle">New Virtual File</h2>
+        <button class="icon-btn" id="btnNewFileCloseX" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="newFilePath">File path (relative to workspace)</label>
+        <input class="field-input" id="newFilePath" type="text" placeholder="src/utils.ts" autocomplete="off" spellcheck="false">
+        <label class="field-label" for="newFileContent">Initial content (optional)</label>
+        <textarea class="field-textarea" id="newFileContent" rows="8" placeholder="// Start typing..." spellcheck="false"></textarea>
+      </div>
+      <div class="modal-foot">
+        <span class="modal-status-note">Stored in browser WASM VFS</span>
+        <div class="modal-foot-right">
+          <button class="cli-btn" id="btnCancelNewFile" type="button">Cancel</button>
+          <button class="cli-btn ok" id="btnCreateFile" type="button">Create File</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: Provider & API Keys -->
+  <div class="modal-backdrop hidden" id="providerModal" role="dialog" aria-modal="true" aria-labelledby="providerModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2 id="providerModalTitle">Providers &amp; BYOK API Keys</h2>
+        <button class="icon-btn" id="btnProviderCloseX" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body provider-modal-body">
+        <div class="privacy-banner">
+          <b>Bring Your Own Key (BYOK) Privacy:</b> Keys you enter are saved <b>only in your browser's localStorage</b>
+          (<code>tern-wasm-keys</code>) and forwarded per-request via <code>X-Tern-Api-Key</code> through the stateless Cloudflare Worker proxy.
+          They are never stored on Cloudflare.
+        </div>
+
+        <div class="provider-grid" id="providerGrid"></div>
+
+        <div class="provider-config-panel" id="providerConfigPanel">
+          <div class="provider-config-head">
+            <div>
+              <strong id="cfgProviderName">DeepSeek</strong>
+              <span class="modal-meta" id="cfgProviderMeta">openai-compatible</span>
+            </div>
+            <span class="key-badge" id="cfgProviderStatus">Key required</span>
+          </div>
+
+          <div class="cfg-field" id="customBaseUrlWrap">
+            <label class="field-label" for="providerBaseUrlInput">Base URL <span class="sb-dim">(optional override / required for custom)</span></label>
+            <input class="field-input" id="providerBaseUrlInput" type="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+          </div>
+
+          <div class="cfg-field">
+            <label class="field-label" for="providerKeyInput">API Key (stored locally in browser)</label>
+            <div class="input-with-btn">
+              <input class="field-input" id="providerKeyInput" type="password" placeholder="Paste API key (sk-..., etc.)" autocomplete="off" spellcheck="false">
+              <button class="cli-btn" id="btnToggleKeyVis" type="button">Show</button>
+              <button class="cli-btn ok" id="btnSaveKey" type="button">Save Key</button>
+              <button class="cli-btn no" id="btnClearKey" type="button">Clear Key</button>
+            </div>
+          </div>
+
+          <div class="cfg-actions-row">
+            <button class="cli-btn" id="btnTestProvider" type="button">↻ Fetch Models</button>
+            <span class="modal-status-note" id="providerTestStatus"></span>
+            <button class="cli-btn ok" id="btnApplyProvider" type="button">Use This Provider</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: Sessions -->
+  <div class="modal-backdrop hidden" id="sessionsModal" role="dialog" aria-modal="true" aria-labelledby="sessionsModalTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-head">
+        <h2 id="sessionsModalTitle">Saved Browser Sessions</h2>
+        <div class="modal-foot-right">
+          <button class="cli-btn ok small" id="btnModalNewSession" type="button">+ New Session</button>
+          <button class="icon-btn" id="btnSessionsCloseX" type="button" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="sessions-list" id="sessionsList"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="modal-status-note">Persisted in browser localStorage</span>
+        <div class="modal-foot-right">
+          <button class="cli-btn" id="btnSessExportMd" type="button">Export Markdown</button>
+          <button class="cli-btn" id="btnSessExportHtml" type="button">Export HTML</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 5: Diff & Checkpoints -->
+  <div class="modal-backdrop hidden" id="diffModal" role="dialog" aria-modal="true" aria-labelledby="diffModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2 id="diffModalTitle">Workspace Diff &amp; Checkpoints</h2>
+        <div class="modal-tabs" role="tablist">
+          <button class="tab-btn active" id="tabModalDiff" type="button" role="tab" aria-selected="true">Unified Diff</button>
+          <button class="tab-btn" id="tabModalCheckpoints" type="button" role="tab" aria-selected="false">Checkpoints</button>
+        </div>
+        <button class="icon-btn" id="btnDiffCloseX" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body diff-modal-body">
+        <div id="modalDiffContent" class="diff-viewer"></div>
+        <div id="modalCheckpointsList" class="checkpoints-list hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="cli-btn warn" id="btnModalUndo" type="button">↶ Undo Last Turn</button>
+        <div class="modal-foot-right">
+          <button class="cli-btn" id="btnCopyFullDiff" type="button">Copy Diff</button>
+          <button class="cli-btn" id="btnDiffClose" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 6: Stats Modal -->
+  <div class="modal-backdrop hidden" id="statsModal" role="dialog" aria-modal="true" aria-labelledby="statsModalTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-head">
+        <h2 id="statsModalTitle">Session Telemetry &amp; Token Stats</h2>
+        <button class="icon-btn" id="btnStatsCloseX" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="stats-rings-grid" id="statsRings"></div>
+        <div class="stats-kpi-grid" id="statsKpis"></div>
+        <div class="stats-breakdown" id="statsBreakdown"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="modal-status-note" id="statsFootNote">Computed locally by Rust/WASM</span>
+        <button class="cli-btn" id="btnStatsClose" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 7: Help / Slash Commands -->
+  <div class="modal-backdrop hidden" id="helpModal" role="dialog" aria-modal="true" aria-labelledby="helpModalTitle">
+    <div class="modal-card modal-md">
+      <div class="modal-head">
+        <h2 id="helpModalTitle">Slash Commands &amp; Shortcuts</h2>
+        <button class="icon-btn" id="btnHelpCloseX" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="help-section">
+          <div class="sb-head">SLASH COMMANDS</div>
+          <div class="help-cmd-list" id="helpCmdList"></div>
+        </div>
+        <div class="help-section">
+          <div class="sb-head">KEYBOARD SHORTCUTS</div>
+          <div class="shortcut-grid">
+            <div><kbd>Enter</kbd> Send message</div>
+            <div><kbd>Shift+Enter</kbd> Insert newline</div>
+            <div><kbd>Ctrl+E</kbd> Toggle workspace files</div>
+            <div><kbd>Ctrl+B</kbd> Toggle right sidebar</div>
+            <div><kbd>↑ / ↓ / Tab</kbd> Navigate slash commands</div>
+            <div><kbd>Esc</kbd> Stop stream / close modal</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="modal-status-note">tern · Rust/WASM + Cloudflare Worker Proxy</span>
+        <button class="cli-btn" id="btnHelpClose" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Coastal-Tern Local Auth Overlay -->
+  <div id="authOverlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="authTitle" hidden>
+    <div class="auth-card">
+      <pre class="emblem auth-emblem" aria-hidden="true">▄▄▄▄                                 ▄
+ ▀████▄                           ▄███
+   ▀██████▄                    ▄█████
+     ▀▀██████▄▄▄            ▄▄█████▀
+       ▀▀████████▄      ▄▄███████▀
+          ▀████████▄ ▄▄██████▀▀
+            ███████████████▀
+             ▀███████████████▄▄
+      ██████████████████████▀▀▀█▄▄
+       ██████▀▀▀▀████▀▀▀▀▀</pre>
+      <div class="auth-badges">
+        <span class="exp-pill auth-exp-pill">EXPERIMENTAL · CLOUD AUTH</span>
+      </div>
+      <h1 class="auth-title" id="authTitle">Sign in to tern</h1>
+      <p class="auth-sub">This Cloudflare deployment is password-protected.</p>
+      <form id="authForm" class="auth-form" novalidate>
+        <label class="auth-label" for="authPasswordInput">Deployment password</label>
+        <div class="auth-input-row">
+          <input id="authPasswordInput" class="auth-input" type="password" autocomplete="current-password" placeholder="Enter password…" spellcheck="false">
+          <button id="authToggleVisibility" class="cli-btn auth-toggle" type="button" aria-label="Show password" aria-pressed="false">Show</button>
+        </div>
+        <div id="authError" class="auth-error" role="alert" hidden></div>
+        <button id="authSubmitBtn" class="cli-btn ok auth-submit" type="submit">Sign in</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

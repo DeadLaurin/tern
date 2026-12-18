@@ -19,6 +19,7 @@ members = [
     "crates/tern-serve",
     "crates/tern-tui",
     "crates/tern-cli",
+    "crates/tern-wasm",
 ]
 
 [workspace.package]
