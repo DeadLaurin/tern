@@ -20,6 +20,10 @@
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
+  <div id="storageBanner" class="storage-banner hidden" role="alert">
+    <span class="storage-banner-msg">Browser storage full — changes won't survive reload.</span>
+    <button class="cli-btn small ok" id="btnStorageDownload" type="button">Download .zip</button>
+  </div>
   <div id="app">
     <!-- Mobile compact header -->
     <header class="mobile-bar">
@@ -31,7 +35,7 @@
         <div class="mob-meta" id="mobMeta">0% · $0.000</div>
       </div>
       <div class="mob-actions">
-        <button class="mob-menu-btn mob-provider-mini" id="mobProviderBtn" type="button" aria-label="Provider and API key settings" title="Provider &amp; API key">
+        <button class="mob-menu-btn mob-provider-mini" id="mobProviderBtn" type="button" aria-label="Provider &amp; keys" title="Provider &amp; keys">
           <span class="key-dot" id="mobKeyDot"></span>
           <span class="mob-provider-text" id="mobProviderText">deepseek</span>
         </button>
@@ -43,11 +47,6 @@
         </button>
       </div>
     </header>
-
-    <div id="storageBanner" class="storage-banner hidden" role="alert">
-      <span>Browser storage full — changes won't survive reload.</span>
-      <button class="cli-btn small ok" id="btnStorageDownload" type="button">Download .zip</button>
-    </div>
 
     <div class="drawer-backdrop" id="drawerBackdrop"></div>
 
@@ -104,13 +103,13 @@
             <span class="strip-label">Files</span>
             <span class="strip-badge" id="topFileCount">0</span>
           </button>
-          <button class="strip-session" id="activeSessionTitle" type="button" title="Manage sessions (/sessions)">
+          <button class="strip-session" id="activeSessionTitle" type="button" title="Sessions (/sessions)" aria-label="Sessions">
             Untitled session
           </button>
-          <button class="strip-btn subtle" id="btnQuickNewSession" type="button" title="Start a fresh session">+ New</button>
+          <button class="strip-btn subtle" id="btnQuickNewSession" type="button" title="New session" aria-label="New session">New session</button>
         </div>
         <div class="top-strip-right">
-          <button class="strip-pill" id="topProviderPill" type="button" title="Configure provider &amp; API key (/provider)">
+          <button class="strip-pill" id="topProviderPill" type="button" title="Provider &amp; keys (/provider)" aria-label="Provider &amp; keys">
             <span class="key-dot" id="topKeyDot"></span>
             <span id="topProviderText">deepseek</span>
           </button>
@@ -174,15 +173,17 @@
       <button id="jumpBtn" type="button">↓ Jump to latest</button>
 
       <!-- Inline Tool Approval Banner -->
-      <section id="approval" class="hidden" aria-label="Tool approval required">
-        <div class="appr-head" id="apprHead">⚠ Approval required</div>
-        <div class="appr-detail" id="apprDetail"></div>
-        <div class="appr-reason" id="apprReason"></div>
+      <section id="approval" class="hidden" role="alertdialog" aria-modal="false" aria-labelledby="apprTitle" aria-describedby="apprSummary">
+        <div class="appr-head" id="apprTitle">⚠ Approval required</div>
+        <div id="apprSummary">
+          <div class="appr-detail" id="apprDetail"></div>
+          <div class="appr-reason" id="apprReason"></div>
+        </div>
         <pre class="appr-diff hidden" id="apprDiff"></pre>
         <div class="appr-actions">
-          <button class="cli-btn ok" id="btnApprAllow" type="button">Allow</button>
-          <button class="cli-btn warn" id="btnApprYolo" type="button">Allow All (this session)</button>
-          <button class="cli-btn no" id="btnApprDeny" type="button">Deny</button>
+          <button class="cli-btn ok" id="btnApprAllow" type="button" title="Allow once (A)">Allow <span class="key-hint" aria-hidden="true">[A]</span></button>
+          <button class="cli-btn no" id="btnApprDeny" type="button" title="Deny (D or Esc)">Deny <span class="key-hint" aria-hidden="true">[D]</span></button>
+          <button class="cli-btn warn appr-allow-all" id="btnApprAllowAll" type="button" title="Allow all tool calls for this session">Allow All (this session)</button>
         </div>
       </section>
 
@@ -193,6 +194,12 @@
 
       <!-- Attached Images Strip -->
       <div class="attach-bar hidden" id="attachBar"></div>
+
+      <!-- Session allow-all indicator -->
+      <div id="allowAllNotice" class="composer-readiness warn hidden" role="status">
+        <span>Session allow-all active</span>
+        <button class="composer-readiness-action" id="btnResetAllowAll" type="button">Reset to Ask</button>
+      </div>
 
       <!-- Composer readiness -->
       <div id="composerReadiness" class="composer-readiness hidden">
@@ -227,20 +234,20 @@
       </div>
 
       <!-- Bottom CLI Status Bar -->
-      <footer class="status-bar" aria-label="Status bar">
-        <button class="st-seg click st-model" id="stModel" type="button" title="Switch provider or model">deepseek</button>
-        <span class="st-sep">·</span>
-        <button class="st-seg click st-effort" id="stEffort" type="button" title="Reasoning effort">high</button>
-        <span class="st-sep">·</span>
-        <button class="st-seg click st-mode" id="stMode" type="button" title="Cycle permission mode">auto-edit</button>
-        <span class="st-sep">·</span>
-        <button class="st-seg click st-branch" id="stWorkspace" type="button" title="Toggle workspace files">0 files</button>
-        <span class="st-sep">·</span>
-        <button class="st-seg click" id="stCtx" type="button" title="Open token &amp; cost stats">0% ctx</button>
-        <span class="st-sep">·</span>
-        <span class="st-seg" id="stCost">$0.000</span>
+      <footer class="status-bar" aria-label="Status telemetry">
+        <span class="st-seg st-model" id="stModel" aria-label="Current model" title="Current model">deepseek</span>
+        <span class="st-sep" aria-hidden="true">·</span>
+        <span class="st-seg st-effort" id="stEffort" aria-label="Reasoning effort" title="Reasoning effort">high</span>
+        <span class="st-sep" aria-hidden="true">·</span>
+        <span class="st-seg st-mode" id="stMode" aria-label="Permission mode" title="Permission mode">auto-edit</span>
+        <span class="st-sep" aria-hidden="true">·</span>
+        <span class="st-seg st-branch" id="stWorkspace" aria-label="Workspace files" title="Workspace files">0 files</span>
+        <span class="st-sep" aria-hidden="true">·</span>
+        <span class="st-seg" id="stCtx" aria-label="Context usage" title="Context usage">0% ctx</span>
+        <span class="st-sep" aria-hidden="true">·</span>
+        <span class="st-seg" id="stCost" aria-label="Estimated cost" title="Estimated cost">$0.000</span>
         <span class="st-spacer"></span>
-        <span class="st-seg st-runtime" id="stRuntime">Booting WASM…</span>
+        <span class="st-seg st-runtime" id="stRuntime" aria-label="WASM runtime status">Booting WASM…</span>
       </footer>
     </main>
 
@@ -256,7 +263,7 @@
         <div class="sb-provider-card">
           <div class="sb-provider-top">
             <span class="provider-pill" id="sbProviderPill">deepseek</span>
-            <button class="cli-btn small" id="btnOpenProviders" type="button">Keys / Switch</button>
+            <button class="cli-btn small" id="btnOpenProviders" type="button">Provider &amp; keys</button>
           </div>
           <div class="key-status-row">
             <span class="key-badge" id="keyStatusBadge">Checking keys…</span>

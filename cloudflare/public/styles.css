@@ -85,6 +85,8 @@ body {
 }
 
 body {
+  display: flex;
+  flex-direction: column;
   font-size: 13.5px;
 }
 
@@ -153,7 +155,8 @@ code {
 
 /* ---------- 3-column collapsible shell ---------- */
 #app {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   width: 100%;
   display: flex;
   position: relative;
@@ -1318,6 +1321,17 @@ code {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
+}
+
+.appr-allow-all {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+
+.key-hint {
+  color: var(--muted);
+  font-size: 0.85em;
 }
 
 .cli-btn {
@@ -1599,12 +1613,7 @@ code {
   display: inline-flex;
   align-items: center;
   white-space: nowrap;
-}
-
-.st-seg.click:hover {
-  color: var(--text);
-  background: var(--surface);
-  border-color: var(--border);
+  cursor: default;
 }
 
 .st-model {
@@ -2970,11 +2979,13 @@ kbd {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
-  padding: 7px 11px;
-  border: 1px solid var(--amber);
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--amber) 8%, var(--surface));
+  flex: none;
+  margin: 0;
+  padding: 7px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--amber);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--amber) 10%, var(--surface));
   color: var(--amber);
   font-size: 12px;
   line-height: 1.45;
@@ -3073,7 +3084,6 @@ kbd {
   .tab-btn,
   .ws-link-btn,
   .attach-chip button,
-  .st-seg,
   .copy-btn,
   .composer-readiness-action,
   .storage-banner button {

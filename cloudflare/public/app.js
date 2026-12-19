@@ -95,6 +95,7 @@ const state = {
   isStreaming: false,
   abortController: null,
   pendingApproval: null, // { resolve }
+  approvalReturnFocus: null,
   activeFilePath: null,
   activeFileTab: "edit",
   selectedModalProvider: "deepseek",
@@ -692,6 +693,9 @@ function renderAllControlsAndStatus() {
   const mobKeyDot = $("mobKeyDot");
   if (mobKeyDot) mobKeyDot.className = dot.className;
 
+  // Session allow-all indicator
+  renderAllowAllNotice();
+
   // Composer readiness strip
   const readiness = $("composerReadiness");
   const readinessText = $("composerReadinessText");
@@ -718,12 +722,20 @@ function renderAllControlsAndStatus() {
   $("selEffort").value = state.config.reasoning_effort || "high";
   $("selMode").value = state.config.permission_mode || "auto-edit";
 
-  // Bottom status bar
-  $("stModel").textContent = state.config.model || providerId;
-  $("stEffort").textContent = state.config.reasoning_effort || "high";
+  // Bottom status bar (read-only telemetry)
+  const modelLabel = state.config.model || providerId;
+  const stModelEl = $("stModel");
+  stModelEl.textContent = modelLabel;
+  stModelEl.setAttribute("aria-label", `Current model: ${modelLabel}`);
+  const effortLabel = state.config.reasoning_effort || "high";
+  const stEffortEl = $("stEffort");
+  stEffortEl.textContent = effortLabel;
+  stEffortEl.setAttribute("aria-label", `Reasoning effort: ${effortLabel}`);
+  const modeLabel = state.config.permission_mode || "auto-edit";
   const stMode = $("stMode");
-  stMode.textContent = state.config.permission_mode || "auto-edit";
-  stMode.className = `st-seg click st-mode ${state.config.permission_mode}`;
+  stMode.textContent = modeLabel;
+  stMode.className = `st-seg st-mode ${state.config.permission_mode}`;
+  stMode.setAttribute("aria-label", `Permission mode: ${modeLabel}`);
 
   const composer = $("composerBox");
   composer.classList.toggle("yolo", state.config.permission_mode === "yolo");
@@ -746,8 +758,12 @@ function renderAllControlsAndStatus() {
   $("sbCostUsd").textContent = formatUsd(metrics.costUsd);
   $("sbTurnsCount").textContent = String(metrics.turns);
 
-  $("stCtx").textContent = `${ctxPctRound}% ctx`;
-  $("stCost").textContent = formatUsd(metrics.costUsd);
+  const stCtxEl = $("stCtx");
+  stCtxEl.textContent = `${ctxPctRound}% ctx`;
+  stCtxEl.setAttribute("aria-label", `Context usage: ${ctxPctRound}%`);
+  const stCostEl = $("stCost");
+  stCostEl.textContent = formatUsd(metrics.costUsd);
+  stCostEl.setAttribute("aria-label", `Estimated cost: ${formatUsd(metrics.costUsd)}`);
   $("mobMeta").textContent = `${ctxPctRound}% · ${formatUsd(metrics.costUsd)}`;
 
   renderTodos();
@@ -884,7 +900,12 @@ function renderWorkspaceTree() {
 
   $("wsFileCount").textContent = String(count);
   $("topFileCount").textContent = String(count);
-  $("stWorkspace").textContent = dirtyCount > 0 ? `${count} files (${dirtyCount}*)` : `${count} files`;
+  const stWorkspaceEl = $("stWorkspace");
+  stWorkspaceEl.textContent = dirtyCount > 0 ? `${count} files (${dirtyCount}*)` : `${count} files`;
+  stWorkspaceEl.setAttribute(
+    "aria-label",
+    `Workspace files: ${count}${dirtyCount > 0 ? ` (${dirtyCount} modified)` : ""}`,
+  );
 
   const tpl = state.templates.find((t) => t.id === state.currentTemplateId);
   const tplLabel = tpl ? tpl.name : "Virtual VFS";
@@ -1549,11 +1570,20 @@ function buildPreviewDiff(toolName, argsObj) {
   return "";
 }
 
+function renderAllowAllNotice() {
+  const el = $("allowAllNotice");
+  if (!el) return;
+  el.classList.toggle("hidden", !state.allowAllSession);
+}
+
 function requestUserApproval(toolName, argsObj, diffText = "") {
   return new Promise((resolve) => {
     state.pendingApproval = { resolve };
+    state.approvalReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const banner = $("approval");
-    $("apprHead").textContent = `⚠ Approval required · ${toolName}`;
+    const titleEl = $("apprTitle");
+    if (titleEl) titleEl.textContent = `⚠ Approval required · ${toolName}`;
     $("apprDetail").textContent = summarizeToolArgs(toolName, argsObj) || JSON.stringify(argsObj || {});
     $("apprReason").textContent =
       state.config.permission_mode === "ask"
@@ -1571,23 +1601,48 @@ function requestUserApproval(toolName, argsObj, diffText = "") {
     }
 
     banner.classList.remove("hidden");
+    const live = $("liveStatus");
+    if (live) live.textContent = `Approval required: ${toolName}`;
     scrollToBottom(true);
+    const allowBtn = $("btnApprAllow");
+    if (allowBtn) {
+      try { allowBtn.focus(); } catch (_) {}
+    }
   });
 }
 
 function resolvePendingApproval(decision) {
   const pending = state.pendingApproval;
+  const wasVisible = !$("approval").classList.contains("hidden");
+  const returnFocus = state.approvalReturnFocus;
+  state.approvalReturnFocus = null;
   state.pendingApproval = null;
   $("approval").classList.add("hidden");
+  if (wasVisible && returnFocus && document.contains(returnFocus) && !returnFocus.closest("[inert]")) {
+    try { returnFocus.focus(); } catch (_) {}
+  }
   if (!pending) return;
 
   if (decision === "yolo") {
     state.allowAllSession = true;
+    renderAllowAllNotice();
     showToast("Allow All enabled for this session", "warn");
     pending.resolve(true);
   } else {
     pending.resolve(decision === "allow");
   }
+}
+
+function resetAllowAllToAsk() {
+  state.allowAllSession = false;
+  state.config.permission_mode = "ask";
+  if (state.engine) {
+    syncEngineConfig();
+  } else {
+    renderAllControlsAndStatus();
+  }
+  renderAllowAllNotice();
+  showToast("Permission mode: ask");
 }
 
 // ---------------------------------------------------------------------------
@@ -2483,6 +2538,7 @@ async function handleSlashCommand(raw) {
           if (!ok) return;
         }
         state.config.permission_mode = arg;
+        if (arg === "ask") state.allowAllSession = false;
         syncEngineConfig();
         appendInfoEntry(`Permission mode set to ${arg}`);
       } else {
@@ -3324,6 +3380,7 @@ async function cyclePermissionMode() {
     if (!ok) return;
   }
   state.config.permission_mode = next;
+  if (next === "ask") state.allowAllSession = false;
   syncEngineConfig();
   showToast(`Permission mode: ${state.config.permission_mode}`, state.config.permission_mode === "yolo" ? "warn" : "ok");
 }
@@ -3390,7 +3447,6 @@ function wireEvents() {
   $("btnCloseSidebar").addEventListener("click", toggleSidebarPane);
   $("mobSidebarBtn").addEventListener("click", toggleSidebarPane);
   $("drawerBackdrop").addEventListener("click", closeMobileDrawers);
-  $("stWorkspace").addEventListener("click", toggleFilesPane);
 
   // Theme toggles
   $("btnToggleTheme").addEventListener("click", toggleTheme);
@@ -3547,8 +3603,26 @@ function wireEvents() {
 
   // Approval banner buttons
   $("btnApprAllow").addEventListener("click", () => resolvePendingApproval("allow"));
-  $("btnApprYolo").addEventListener("click", () => resolvePendingApproval("yolo"));
+  $("btnApprAllowAll").addEventListener("click", async () => {
+    const ok = await openConfirmDialog({
+      title: "Allow all for this session?",
+      message:
+        "Allow all tool calls for the rest of this session without asking? You can reset to Ask at any time.",
+      confirmLabel: "Allow all",
+      cancelLabel: "Cancel",
+      danger: true,
+    });
+    if (ok) {
+      resolvePendingApproval("yolo");
+    } else if (state.pendingApproval) {
+      const allowBtn = $("btnApprAllow");
+      if (allowBtn) {
+        try { allowBtn.focus(); } catch (_) {}
+      }
+    }
+  });
   $("btnApprDeny").addEventListener("click", () => resolvePendingApproval("deny"));
+  $("btnResetAllowAll").addEventListener("click", resetAllowAllToAsk);
 
   // Composer input, paste images, slash navigation, Send / Stop
   const input = $("input");
@@ -3656,6 +3730,7 @@ function wireEvents() {
       }
     }
     state.config.permission_mode = next;
+    if (next === "ask") state.allowAllSession = false;
     syncEngineConfig();
   });
   $("btnRefreshModels").addEventListener("click", async () => {
@@ -3673,23 +3748,6 @@ function wireEvents() {
 
   $("btnOpenProviders").addEventListener("click", () => openProviderModal(state.config.provider));
   $("topProviderPill").addEventListener("click", () => openProviderModal(state.config.provider));
-  $("stModel").addEventListener("click", () => openProviderModal(state.config.provider));
-  $("stEffort").addEventListener("click", () => {
-    const app = $("app");
-    if (isMobileViewport()) {
-      if (!app.classList.contains("drawer-sidebar")) {
-        closeMobileDrawers();
-        app.classList.add("drawer-sidebar");
-        syncDrawerAria();
-      }
-    } else if (app.classList.contains("sidebar-hidden")) {
-      app.classList.remove("sidebar-hidden");
-      syncDrawerAria();
-    }
-    setTimeout(() => { try { $("selEffort").focus(); } catch (_) {} }, 30);
-  });
-  $("stMode").addEventListener("click", cyclePermissionMode);
-  $("stCtx").addEventListener("click", openStatsModal);
 
   $("btnOpenStats").addEventListener("click", openStatsModal);
   $("btnCompact").addEventListener("click", compactConversation);
@@ -3954,6 +4012,36 @@ function wireEvents() {
 
   // Global keyboard shortcuts
   window.addEventListener("keydown", (e) => {
+    const approvalEl = $("approval");
+    if (
+      approvalEl &&
+      !approvalEl.classList.contains("hidden") &&
+      modalStack.length === 0 &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey
+    ) {
+      const active = document.activeElement;
+      const inApproval = Boolean(active && approvalEl.contains(active));
+      const inField = Boolean(
+        active &&
+          active.closest &&
+          active.closest('input, textarea, select, [contenteditable="true"]'),
+      );
+      if (inApproval || !inField) {
+        const key = e.key;
+        if (key === "a" || key === "A") {
+          e.preventDefault();
+          resolvePendingApproval("allow");
+          return;
+        }
+        if (key === "d" || key === "D" || key === "Escape") {
+          e.preventDefault();
+          resolvePendingApproval("deny");
+          return;
+        }
+      }
+    }
     if (e.key === "Tab") {
       const authOverlay = $("authOverlay");
       const authOpen = Boolean(authOverlay && !authOverlay.hidden);

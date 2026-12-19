@@ -79,8 +79,8 @@
       "fog-dim": {
         "role": "neutral",
         "displayName": "Fog Dim",
-        "canonical": "#6e7a8e",
-        "tonalRamp": ["#1a1e24", "#2e3440", "#465061", "#6e7a8e", "#8793a6", "#a8b2c2", "#cdd4de", "#eff2f5"]
+        "canonical": "#8b97aa",
+        "tonalRamp": ["#1a1e24", "#2e3440", "#465061", "#6e7a8e", "#8b97aa", "#a8b2c2", "#cdd4de", "#eff2f5"]
       },
       "sea-salt-bg": {
         "role": "neutral",

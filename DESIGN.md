@@ -14,7 +14,7 @@ colors:
   storm-border: "#2c3647"
   mist-white: "#e6ecf5"
   pebble-muted: "#9eaabd"
-  fog-dim: "#6e7a8e"
+  fog-dim: "#8b97aa"
   sea-salt-bg: "#f8f9fb"
   driftwood-surface: "#eef2f6"
   shoal-surface: "#e4eaf1"
@@ -111,7 +111,6 @@ components:
     textColor: "{colors.pebble-muted}"
     rounded: "{rounded.pill}"
     padding: "0 6px"
-    height: "18px"
   pill-experimental:
     backgroundColor: "{colors.harbor-slate}"
     textColor: "{colors.lighthouse-amber}"
@@ -167,7 +166,7 @@ A cool maritime dark palette anchored in deep pelagic slate, punctuated by high-
 
 ### Tertiary
 - **Seafoam Sage** (`#8bd59c`, `--sage`; light `#1e7a4c`): Completed tool calls, affirmative approval buttons (`.cli-btn.ok`), and positive diff additions.
-- **Lighthouse Amber** (`#f2c16b`, `--amber`; light `#b4690e`): Running tool spinners, streaming composer border, experimental badges (`.exp-pill`), stop buttons, and caution states.
+- **Lighthouse Amber** (`#f2c16b`, `--amber`; light `#8a4f08`): Running tool spinners, streaming composer border, experimental badges (`.exp-pill`), stop buttons, and caution states.
 - **Coral Reef** (`#f07a86`, `--red` / `--coral`; light `#c82829`): Failed tool calls, error outputs, YOLO/allow-all danger borders, destructive actions (`.cli-btn.no`, `.qa-btn.danger`), and negative diff deletions.
 - **Twilight Violet** (`#a69bd4`, `--reasoning`; light `#694ea3`): Collapsible model reasoning and thinking blocks.
 
@@ -178,7 +177,7 @@ A cool maritime dark palette anchored in deep pelagic slate, punctuated by high-
 - **Storm Border** (`#2c3647`, `--border`; light **Chalk Border** `#cfd7e3`): Crisp 1px structural dividers, pane separators, and component outlines.
 - **Mist White** (`#e6ecf5`, `--text`; light **Ink Slate** `#16181d`): Primary foreground copy and code.
 - **Pebble Muted** (`#9eaabd`, `--muted`; light `#4a5260`): Secondary labels, tool summaries, inactive buttons, and supporting prose.
-- **Fog Dim** (`#6e7a8e`, `--dim`; light `#757e8c`): Metadata, timestamps, line numbers, placeholders, and bottom status bar chrome.
+- **Fog Dim** (`#8b97aa`, `--dim`; light `#5f6876`): Metadata, timestamps, line numbers, placeholders, and bottom status bar chrome (calibrated for >=4.5:1 WCAG AA contrast across all surfaces).
 
 ### Named Rules
 **The Cascade Layer Rule.** All built-in Coastal-Tern tokens live inside `@layer tern-tokens` (above `@layer tern-wasm-base`), so unlayered user `~/.config/tern/theme.css` or `.tern/theme.css` overrides always win without `!important`.
@@ -241,7 +240,7 @@ Tactile, border-framed monochrome controls that reveal semantic color on intent 
 
 ### Status & Count Pills (`.pill-count`, `.exp-pill`)
 Compact, full-pill (`999px`) telemetry indicators that stay quiet beside headings and file counts.
-- **Anatomy:** `.pill-count` uses `18px` height (`16px` `.small`), `0 6px` padding, Harbor Slate fill, `1px solid var(--border)`, Pebble Muted text (`0.76em`). `.exp-pill` uses `1px 7px` padding, uppercase `0.09em` tracking, Lighthouse Amber text with `45%` amber border and `10%` amber wash.
+- **Anatomy:** `.pill-count` uses `min-height: 20px` (`18px` `.small`), `0 6px` padding, Harbor Slate fill, `1px solid var(--border)`, Pebble Muted text (`11.5px`). `.exp-pill` uses `2px 8px` padding, uppercase `0.09em` tracking, Lighthouse Amber text with `45%` amber border and `10%` amber wash.
 
 ### Composer & Form Inputs (`.composer-box`, `.field-input`)
 Terminal-inspired input frames that communicate run state directly through border and ring color.
