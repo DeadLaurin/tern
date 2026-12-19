@@ -38,7 +38,7 @@ const FALLBACK_SLASH_COMMANDS = [
   { name: "/clear", description: "Clear conversation history" },
   { name: "/compact", description: "Compact conversation context now" },
   { name: "/model", description: "Switch model (/model <id>)" },
-  { name: "/provider", description: "Open provider & BYOK key settings (/provider <id>)" },
+  { name: "/provider", description: "Open provider & API key settings (/provider <id>)" },
   { name: "/mode", description: "Switch permission mode: ask | auto-edit | yolo" },
   { name: "/diff", description: "Inspect workspace unified diff (/diff [path])" },
   { name: "/rewind", description: "Rewind to a turn checkpoint (/rewind [id])" },
@@ -987,6 +987,10 @@ async function switchTemplate(templateId, skipConfirm = false) {
   if (!state.engine) return;
   const dirtyCount = state.files.filter((f) => f.modified || f.created).length;
   if (!skipConfirm) {
+    if (!(await guardActiveTurn("switch workspace templates"))) {
+      $("wsTemplateSelect").value = state.currentTemplateId;
+      return;
+    }
     const tplMeta = state.templates.find((t) => t.id === templateId) || FALLBACK_TEMPLATES.find((t) => t.id === templateId);
     const tplName = tplMeta?.name || templateId;
     const changedNote =
@@ -2031,6 +2035,7 @@ function setStreamingUI(active, statusText = "") {
 }
 
 function stopStreaming() {
+  state.pendingFollowUp = null;
   if (state.abortController) {
     state.abortController.abort();
     state.abortController = null;
@@ -2038,6 +2043,24 @@ function stopStreaming() {
   if (state.pendingApproval) {
     resolvePendingApproval("deny");
   }
+}
+
+async function guardActiveTurn(actionLabel) {
+  if (!state.isStreaming && !state.pendingApproval) return true;
+  const ok = await openConfirmDialog({
+    title: "Stop active turn?",
+    message: `A turn is still running. Stop it and ${actionLabel}?`,
+    confirmLabel: "Stop & continue",
+    cancelLabel: "Keep running",
+    danger: true,
+  });
+  if (!ok) return false;
+  stopStreaming();
+  state.pendingFollowUp = null;
+  const approval = $("approval");
+  if (approval) approval.classList.add("hidden");
+  await new Promise((r) => setTimeout(r, 0));
+  return true;
 }
 
 function processSseEvents(events) {
@@ -2122,7 +2145,7 @@ async function sendUserMessage(rawText) {
   const providerId = state.config.provider;
   if (!getProviderKey(providerId) && !hasServerKey(providerId)) {
     appendInfoEntry(
-      `No API key configured for ${providerId}. Add your local BYOK key (stored only in your browser) or switch to a provider with a Cloudflare demo key.`,
+      `No API key configured for ${providerId}. Add your own API key (saved only in this browser) or switch to a provider with a Cloudflare demo key.`,
       true,
     );
     showToast(`No API key configured for ${providerId}`, "warn");
@@ -2827,10 +2850,15 @@ function persistActiveSession() {
   saveSessionsStore();
 }
 
-function switchSession(sessionId) {
+async function switchSession(sessionId, skipGuard = false) {
   if (!state.engine) return;
   const target = state.sessions.find((s) => s.id === sessionId);
   if (!target) return;
+  if (target.id === state.activeSessionId) {
+    closeModal("sessionsModal");
+    return;
+  }
+  if (!skipGuard && !(await guardActiveTurn("switch sessions"))) return;
 
   persistActiveSession();
   state.activeSessionId = target.id;
@@ -2862,8 +2890,9 @@ function switchSession(sessionId) {
   showToast(`Switched to "${target.title}"`);
 }
 
-function startFreshSession() {
+async function startFreshSession(skipGuard = false) {
   if (!state.engine) return;
+  if (!skipGuard && !(await guardActiveTurn("start a new session"))) return;
   persistActiveSession();
   state.engine.clear_history();
   state.transcriptLog = [];
@@ -2944,49 +2973,88 @@ function openProviderModal(providerId = state.config.provider) {
   openModal("providerModal");
 }
 
+function formatProviderType(dialect) {
+  return dialect === "anthropic" ? "Anthropic API" : "OpenAI-compatible";
+}
+
 function renderProviderModal() {
-  const grid = $("providerGrid");
   const selectedId = state.selectedModalProvider;
   const list = state.providers.length > 0 ? state.providers : FALLBACK_PROVIDERS;
+  const primaryIds = new Set();
+  const primaryProviders = [];
 
-  grid.innerHTML = list
-    .map((p) => {
-      const hasLocal = Boolean(getProviderKey(p.id));
-      const hasDemo = hasServerKey(p.id);
-      const isSel = p.id === selectedId;
-      return (
-        `<button class="provider-card${isSel ? " selected" : ""}" type="button" data-pick-provider="${escapeHtml(p.id)}">` +
-        `<div class="provider-card-name">${escapeHtml(p.name || p.id)}</div>` +
-        `<div class="provider-card-sub">${escapeHtml(p.id)} · ${escapeHtml(p.dialect || "openai")}</div>` +
-        `<div class="provider-badges">` +
-        (hasLocal ? `<span class="mini-tag local">Local key</span>` : "") +
-        (hasDemo ? `<span class="mini-tag demo">Cloudflare demo</span>` : "") +
-        (!hasLocal && !hasDemo ? `<span class="mini-tag">BYOK</span>` : "") +
-        `</div></button>`
-      );
-    })
-    .join("");
+  for (const p of list) {
+    if (primaryProviders.length >= 4) break;
+    if (getProviderKey(p.id) || hasServerKey(p.id)) {
+      primaryProviders.push(p);
+      primaryIds.add(p.id);
+    }
+  }
+  for (const id of ["deepseek", "openai", "claude", "openrouter"]) {
+    if (primaryProviders.length >= 4) break;
+    if (primaryIds.has(id)) continue;
+    const p = list.find((item) => item.id === id);
+    if (p) {
+      primaryProviders.push(p);
+      primaryIds.add(id);
+    }
+  }
+  for (const p of list) {
+    if (primaryProviders.length >= 4) break;
+    if (!primaryIds.has(p.id)) {
+      primaryProviders.push(p);
+      primaryIds.add(p.id);
+    }
+  }
+  const otherProviders = list.filter((p) => !primaryIds.has(p.id));
+
+  const renderCard = (p) => {
+    const hasLocal = Boolean(getProviderKey(p.id));
+    const hasDemo = hasServerKey(p.id);
+    const isSel = p.id === selectedId;
+    return (
+      `<button class="provider-card${isSel ? " selected" : ""}" type="button" data-pick-provider="${escapeHtml(p.id)}">` +
+      `<div class="provider-card-name">${escapeHtml(p.name || p.id)}</div>` +
+      `<div class="provider-card-sub">${escapeHtml(p.id)} · ${escapeHtml(formatProviderType(p.dialect))}</div>` +
+      `<div class="provider-badges">` +
+      (hasLocal ? `<span class="mini-tag local">Saved</span>` : "") +
+      (hasDemo ? `<span class="mini-tag demo">Demo ready</span>` : "") +
+      (!hasLocal && !hasDemo ? `<span class="mini-tag">Key needed</span>` : "") +
+      `</div></button>`
+    );
+  };
+
+  $("providerGrid").innerHTML = primaryProviders.map(renderCard).join("");
+  $("providerMoreGrid").innerHTML = otherProviders.map(renderCard).join("");
+
+  const moreWrap = $("providerMoreWrap");
+  $("providerMoreSummary").textContent = `Other providers (${otherProviders.length})`;
+  moreWrap.hidden = otherProviders.length === 0;
+  if (otherProviders.some((p) => p.id === selectedId)) {
+    moreWrap.open = true;
+  }
 
   const meta = getProviderMeta(selectedId);
   const localKey = getProviderKey(selectedId);
   const demoKey = hasServerKey(selectedId);
 
   $("cfgProviderName").textContent = meta.name || selectedId;
-  $("cfgProviderMeta").textContent = `${meta.id} · ${meta.dialect || "openai"}`;
+  $("cfgProviderMeta").textContent = `${meta.id} · ${formatProviderType(meta.dialect)}`;
 
   const statusEl = $("cfgProviderStatus");
   if (localKey) {
-    statusEl.textContent = "Local key saved";
+    statusEl.textContent = "API key saved";
     statusEl.className = "key-badge local";
   } else if (demoKey) {
-    statusEl.textContent = "Cloudflare demo key available";
+    statusEl.textContent = "Demo key ready";
     statusEl.className = "key-badge demo";
   } else {
-    statusEl.textContent = "BYOK key required";
+    statusEl.textContent = "API key needed";
     statusEl.className = "key-badge required";
   }
 
   const draft = getProviderDraft(selectedId);
+  $("cfgAdvancedWrap").open = selectedId === "custom" || Boolean(draft.baseUrl);
   $("providerKeyInput").value = draft.key || "";
   $("providerKeyInput").type = "password";
   $("btnToggleKeyVis").textContent = "Show";
@@ -3439,6 +3507,13 @@ function autoResizeInput() {
 // Event Listeners Wiring
 // ---------------------------------------------------------------------------
 function wireEvents() {
+  window.addEventListener("beforeunload", (e) => {
+    if (state.fileEditorDirty || state.isStreaming || Boolean(state.pendingApproval)) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
   // Layout toggles & mobile drawers
   $("btnToggleFiles").addEventListener("click", toggleFilesPane);
   $("btnCloseFiles").addEventListener("click", toggleFilesPane);
@@ -3557,6 +3632,12 @@ function wireEvents() {
     const chip = e.target.closest("[data-prompt]");
     if (!chip) return;
     $("input").value = chip.dataset.prompt;
+    autoResizeInput();
+    $("input").focus();
+  });
+  $("btnWelcomeStart").addEventListener("click", () => {
+    const prompt = $("btnWelcomeStart").dataset.prompt || "";
+    $("input").value = prompt;
     autoResizeInput();
     $("input").focus();
   });
@@ -3800,8 +3881,8 @@ function wireEvents() {
   $("btnCancelNewFile").addEventListener("click", () => closeModal("newFileModal"));
   $("btnNewFileCloseX").addEventListener("click", () => closeModal("newFileModal"));
 
-  // Modal 3: Providers & BYOK Keys
-  $("providerGrid").addEventListener("click", (e) => {
+  // Modal 3: Providers & API Keys
+  $("providerModal").addEventListener("click", (e) => {
     const card = e.target.closest("[data-pick-provider]");
     if (!card) return;
     const nextId = card.dataset.pickProvider;
@@ -3869,10 +3950,10 @@ function wireEvents() {
   $("btnSessExportMd").addEventListener("click", () => exportTranscript("md"));
   $("btnSessExportHtml").addEventListener("click", () => exportTranscript("html"));
   $("btnSessionsCloseX").addEventListener("click", () => closeModal("sessionsModal"));
-  $("sessionsList").addEventListener("click", (e) => {
+  $("sessionsList").addEventListener("click", async (e) => {
     const sw = e.target.closest("[data-sess-switch]");
     if (sw) {
-      switchSession(sw.dataset.sessSwitch);
+      await switchSession(sw.dataset.sessSwitch);
       return;
     }
     const ren = e.target.closest("[data-sess-rename]");
@@ -3898,26 +3979,28 @@ function wireEvents() {
     if (del) {
       const id = del.dataset.sessDelete;
       const target = state.sessions.find((item) => item.id === id);
-      openConfirmDialog({
+      const ok = await openConfirmDialog({
         title: "Delete saved session?",
         message: `Delete "${target?.title || "this session"}" from this browser? This cannot be undone.`,
         confirmLabel: "Delete session",
         cancelLabel: "Cancel",
         danger: true,
-      }).then((ok) => {
-        if (!ok) return;
-        state.sessions = state.sessions.filter((item) => item.id !== id);
-        saveSessionsStore();
-        if (id === state.activeSessionId) {
-          if (state.sessions.length > 0) {
-            switchSession(state.sessions[0].id);
-          } else {
-            startFreshSession();
-          }
-        } else {
-          renderSessionsModalList();
-        }
       });
+      if (!ok) return;
+      if (id === state.activeSessionId) {
+        if (!(await guardActiveTurn("delete this session"))) return;
+      }
+      state.sessions = state.sessions.filter((item) => item.id !== id);
+      saveSessionsStore();
+      if (id === state.activeSessionId) {
+        if (state.sessions.length > 0) {
+          await switchSession(state.sessions[0].id, true);
+        } else {
+          await startFreshSession(true);
+        }
+      } else {
+        renderSessionsModalList();
+      }
     }
   });
 

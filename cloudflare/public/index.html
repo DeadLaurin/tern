@@ -135,36 +135,37 @@
        ██████▀▀▀▀████▀▀▀▀▀</pre>
           <div class="welcome-title">
             tern<span class="welcome-ver" id="wVer"></span>
-            <span class="welcome-edition">WASM Cloud Edition</span>
             <span class="exp-pill">EXPERIMENTAL</span>
           </div>
-          <p class="welcome-sub">Zero-install coding agent · runs natively in Rust/WASM inside your browser</p>
-          <div class="welcome-badges">
+          <p class="welcome-sub">WASM Cloud Edition · Zero-install coding agent · runs natively in Rust/WASM inside your browser</p>
+          <div class="welcome-meta-line">
             <span class="w-badge accent" id="wModelBadge">deepseek</span>
+            <span class="welcome-meta-sep" aria-hidden="true">·</span>
             <span class="w-badge teal" id="wWorkspaceBadge">0 files · Virtual VFS</span>
+            <span class="welcome-meta-sep" aria-hidden="true">·</span>
             <span class="w-badge sage" id="wRuntimeBadge">Rust/WASM</span>
           </div>
 
-          <div class="welcome-section">
-            <div class="welcome-section-label">STARTER WORKSPACE</div>
-            <div class="template-pills" id="wTemplatePills"></div>
+          <div class="welcome-primary-cta">
+            <button class="cli-btn ok" id="btnWelcomeStart" type="button" data-prompt="Explore the workspace files and explain the architecture.">Explore this workspace</button>
           </div>
 
-          <div class="welcome-section">
-            <div class="welcome-section-label">USE PROMPT</div>
-            <div class="prompt-chips" id="wQuickPrompts">
-              <button class="prompt-chip" type="button" data-prompt="Explore the workspace files and explain the architecture.">Explain this workspace</button>
-              <button class="prompt-chip" type="button" data-prompt="Review the code for bugs, edge cases, or improvements and apply clean fixes.">Review &amp; improve code</button>
-              <button class="prompt-chip" type="button" data-prompt="Add comprehensive unit tests and clean documentation for the project.">Add tests &amp; docs</button>
+          <details class="welcome-more" id="welcomeMore">
+            <summary>Switch template or prompt</summary>
+            <div class="welcome-more-body">
+              <div class="welcome-section">
+                <div class="welcome-sub-label">Starter workspace</div>
+                <div class="template-pills" id="wTemplatePills"></div>
+              </div>
+              <div class="welcome-section">
+                <div class="welcome-sub-label">Use prompt</div>
+                <div class="prompt-chips" id="wQuickPrompts">
+                  <button class="prompt-chip" type="button" data-prompt="Review the code for bugs, edge cases, or improvements and apply clean fixes.">Review &amp; improve code</button>
+                  <button class="prompt-chip" type="button" data-prompt="Add comprehensive unit tests and clean documentation for the project.">Add tests &amp; docs</button>
+                </div>
+              </div>
             </div>
-          </div>
-
-          <div class="welcome-hints">
-            <span class="hint-pill"><b>/help</b> commands</span>
-            <span class="hint-pill"><b>Ctrl+E</b> files</span>
-            <span class="hint-pill"><b>Ctrl+B</b> sidebar</span>
-            <span class="hint-pill"><b>Shift+Enter</b> newline</span>
-          </div>
+          </details>
         </div>
 
         <div id="messages"></div>
@@ -357,17 +358,24 @@
       <!-- Quick Actions -->
       <section class="sb-section">
         <h2 class="sb-head">QUICK ACTIONS</h2>
-        <div class="quick-actions-grid">
+        <div class="quick-actions-primary">
           <button class="qa-btn" id="btnOpenDiff" type="button">Diff &amp; Rewind</button>
-          <button class="qa-btn" id="btnUndoTurn" type="button">Undo Turn</button>
           <button class="qa-btn" id="btnOpenSessions" type="button">Sessions</button>
-          <button class="qa-btn" id="btnExportMd" type="button">Export MD</button>
-          <button class="qa-btn" id="btnExportHtml" type="button">Export HTML</button>
-          <button class="qa-btn" id="btnToggleTheme" type="button">Theme: Dark</button>
-          <button class="qa-btn" id="btnOpenHelp" type="button">Help / Slash</button>
-          <button class="qa-btn danger" id="btnClearChat" type="button">Clear Chat</button>
         </div>
-        <button class="cli-btn no auth-signout-btn" id="signOutBtn" type="button" hidden>Sign out</button>
+        <details class="qa-more" id="qaMore">
+          <summary class="qa-more-summary">More actions</summary>
+          <div class="qa-more-grid">
+            <button class="qa-btn" id="btnUndoTurn" type="button">Undo Turn</button>
+            <button class="qa-btn" id="btnExportMd" type="button">Export MD</button>
+            <button class="qa-btn" id="btnExportHtml" type="button">Export HTML</button>
+            <button class="qa-btn" id="btnToggleTheme" type="button">Theme: Dark</button>
+            <button class="qa-btn" id="btnOpenHelp" type="button">Help / Slash</button>
+          </div>
+        </details>
+        <div class="qa-danger-zone">
+          <button class="qa-btn danger" id="btnClearChat" type="button">Clear Chat</button>
+          <button class="cli-btn no auth-signout-btn" id="signOutBtn" type="button" hidden>Sign out</button>
+        </div>
       </section>
     </aside>
   </div>
@@ -433,34 +441,40 @@
   <div class="modal-backdrop hidden" id="providerModal" role="dialog" aria-modal="true" aria-labelledby="providerModalTitle">
     <div class="modal-card modal-wide">
       <div class="modal-head">
-        <h2 id="providerModalTitle">Providers &amp; BYOK API Keys</h2>
+        <h2 id="providerModalTitle">Providers &amp; API Keys</h2>
         <button class="icon-btn" id="btnProviderCloseX" type="button" aria-label="Close">✕</button>
       </div>
       <div class="modal-body provider-modal-body">
         <div class="privacy-banner">
-          <b>Bring Your Own Key (BYOK) Privacy:</b> Keys you enter are saved <b>only in your browser's localStorage</b>
-          (<code>tern-wasm-keys</code>) and forwarded per-request via <code>X-Tern-Api-Key</code> through the stateless Cloudflare Worker proxy.
-          They are never stored on Cloudflare.
+          Keys you enter are saved only in this browser (<code>tern-wasm-keys</code>) and sent per request via the Cloudflare Worker proxy. They are never stored on Cloudflare.
         </div>
 
         <div class="provider-grid" id="providerGrid"></div>
+
+        <details class="provider-more" id="providerMoreWrap">
+          <summary class="provider-more-summary" id="providerMoreSummary">Other providers</summary>
+          <div class="provider-grid" id="providerMoreGrid"></div>
+        </details>
 
         <div class="provider-config-panel" id="providerConfigPanel">
           <div class="provider-config-head">
             <div>
               <strong id="cfgProviderName">DeepSeek</strong>
-              <span class="modal-meta" id="cfgProviderMeta">openai-compatible</span>
+              <span class="modal-meta" id="cfgProviderMeta">OpenAI-compatible</span>
             </div>
-            <span class="key-badge" id="cfgProviderStatus">Key required</span>
+            <span class="key-badge" id="cfgProviderStatus">API key needed</span>
           </div>
 
-          <div class="cfg-field" id="customBaseUrlWrap">
-            <label class="field-label" for="providerBaseUrlInput">Base URL <span class="sb-dim">(optional override / required for custom)</span></label>
-            <input class="field-input" id="providerBaseUrlInput" type="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
-          </div>
+          <details class="cfg-advanced" id="cfgAdvancedWrap">
+            <summary class="cfg-advanced-summary">Advanced (custom endpoint URL)</summary>
+            <div class="cfg-field" id="customBaseUrlWrap">
+              <label class="field-label" for="providerBaseUrlInput">Base URL <span class="sb-dim">(optional override / required for custom)</span></label>
+              <input class="field-input" id="providerBaseUrlInput" type="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+            </div>
+          </details>
 
           <div class="cfg-field">
-            <label class="field-label" for="providerKeyInput">API Key (stored locally in browser)</label>
+            <label class="field-label" for="providerKeyInput">API key (saved locally in browser)</label>
             <div class="input-with-btn">
               <input class="field-input" id="providerKeyInput" type="password" placeholder="Paste API key (sk-..., etc.)" autocomplete="off" spellcheck="false">
               <button class="cli-btn" id="btnToggleKeyVis" type="button">Show</button>
