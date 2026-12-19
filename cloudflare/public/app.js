@@ -98,12 +98,28 @@ const state = {
   activeFilePath: null,
   activeFileTab: "edit",
   selectedModalProvider: "deepseek",
+  providerDrafts: {},
   slashMatches: [],
   slashIndex: 0,
   autoScroll: true,
   toastTimer: null,
   rafId: null,
+  resizeRaf: null,
+  scrollRaf: null,
+  jumpVisible: false,
   streamLive: null, // { text, reasoning, assistantEl, bodyEl, reasoningEl, reasoningBodyEl }
+  pendingFollowUp: null,
+  allowAllSession: false,
+  fileEditorDirty: false,
+  fileEditorOriginal: "",
+  authAvailable: true,
+  authUnavailable: false,
+  authReturnFocus: null,
+  booted: false,
+  initializing: false,
+  confirmResolver: null,
+  confirmInputMode: false,
+  storageWarned: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -192,7 +208,9 @@ function applyTheme(theme) {
   const btn = $("btnToggleTheme");
   if (btn) btn.textContent = normalized === "light" ? "Theme: Light" : "Theme: Dark";
   const topBtn = $("btnTopTheme");
-  if (topBtn) topBtn.textContent = normalized === "light" ? "☀" : "◐";
+  if (topBtn) topBtn.innerHTML = `<span aria-hidden="true">${normalized === "light" ? "☀" : "◐"}</span>`;
+  const mobThemeBtn = $("mobThemeBtn");
+  if (mobThemeBtn) mobThemeBtn.innerHTML = `<span class="icon-glyph" aria-hidden="true">${normalized === "light" ? "☀" : "◐"}</span>`;
 }
 
 function toggleTheme() {
@@ -463,12 +481,19 @@ function loadStoredMap(key) {
   }
 }
 
+function showStorageWarning() {
+  const banner = $("storageBanner");
+  if (banner) banner.classList.remove("hidden");
+  state.storageWarned = true;
+}
+
 function saveStoredJson(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
     return true;
   } catch (err) {
     console.warn("localStorage save failed:", key, err);
+    showStorageWarning();
     return false;
   }
 }
@@ -662,6 +687,30 @@ function renderAllControlsAndStatus() {
     dot.className = "key-dot missing";
   }
 
+  const mobProviderText = $("mobProviderText");
+  if (mobProviderText) mobProviderText.textContent = providerId;
+  const mobKeyDot = $("mobKeyDot");
+  if (mobKeyDot) mobKeyDot.className = dot.className;
+
+  // Composer readiness strip
+  const readiness = $("composerReadiness");
+  const readinessText = $("composerReadinessText");
+  const readinessBtn = $("composerReadinessBtn");
+  if (readiness && readinessText && readinessBtn) {
+    if (!localKey && !serverKey) {
+      readiness.classList.remove("hidden");
+      readinessText.textContent = `No API key configured for ${providerId} — Add a key to start`;
+      readinessBtn.classList.remove("hidden");
+      readinessBtn.textContent = "Add a key";
+    } else if (!localKey && serverKey) {
+      readiness.classList.remove("hidden");
+      readinessText.textContent = "Using Cloudflare demo key";
+      readinessBtn.classList.add("hidden");
+    } else {
+      readiness.classList.add("hidden");
+    }
+  }
+
   // Model selector sync
   populateModelSelect();
 
@@ -685,12 +734,13 @@ function renderAllControlsAndStatus() {
 
   $("ctxPctLabel").textContent = `${ctxPctRound}%`;
   const ctxFill = $("ctxBarFill");
-  ctxFill.style.width = `${metrics.contextPct.toFixed(1)}%`;
+  ctxFill.style.transform = `scaleX(${Math.max(0, Math.min(100, metrics.contextPct)) / 100})`;
   ctxFill.className = `gauge-fill ${metrics.contextPct >= 80 ? "warn" : "sage"}`;
   $("ctxTokensLabel").textContent = `${formatNumber(metrics.contextUsed)} / ${formatNumber(metrics.contextLimit)} tokens`;
 
   $("cachePctLabel").textContent = `${cachePctRound}%`;
-  $("cacheBarFill").style.width = `${metrics.cacheHitPct.toFixed(1)}%`;
+  const cacheFill = $("cacheBarFill");
+  if (cacheFill) cacheFill.style.transform = `scaleX(${Math.max(0, Math.min(100, metrics.cacheHitPct)) / 100})`;
 
   $("sbTotalTokens").textContent = formatNumber(metrics.totalTokens);
   $("sbCostUsd").textContent = formatUsd(metrics.costUsd);
@@ -845,7 +895,7 @@ function renderWorkspaceTree() {
     modBadge.textContent = `${dirtyCount} modified ${dirtyCount === 1 ? "file" : "files"}`;
     modBadge.classList.add("dirty");
   } else {
-    modBadge.textContent = "Clean workspace";
+    modBadge.textContent = "No template diffs";
     modBadge.classList.remove("dirty");
   }
 
@@ -864,8 +914,8 @@ function renderWorkspaceTree() {
       const fullDir = prefix ? `${prefix}/${dirName}` : dirName;
       const collapsed = state.collapsedDirs.has(fullDir);
       rows.push(
-        `<button class="tree-dir-btn" type="button" data-dir="${escapeHtml(fullDir)}" style="padding-left:${6 + depth * 12}px" role="treeitem" aria-expanded="${!collapsed}">` +
-          `<span class="tree-caret">${collapsed ? "▸" : "▾"}</span>` +
+        `<button class="tree-dir-btn" type="button" data-dir="${escapeHtml(fullDir)}" style="padding-left:${6 + depth * 12}px" aria-expanded="${!collapsed}">` +
+          `<span class="tree-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>` +
           `<span class="tree-name">${escapeHtml(dirName)}/</span>` +
           `</button>`,
       );
@@ -878,8 +928,8 @@ function renderWorkspaceTree() {
     for (const file of sortedFiles) {
       const dirty = file.modified || file.created;
       rows.push(
-        `<button class="tree-file-btn" type="button" data-file="${escapeHtml(file.path)}" style="padding-left:${18 + depth * 12}px" role="treeitem" title="${escapeHtml(file.path)}">` +
-          `<span class="tree-icon">${fileIconForPath(file.path)}</span>` +
+        `<button class="tree-file-btn" type="button" data-file="${escapeHtml(file.path)}" style="padding-left:${18 + depth * 12}px" title="${escapeHtml(file.path)}">` +
+          `<span class="tree-icon" aria-hidden="true">${fileIconForPath(file.path)}</span>` +
           `<span class="tree-name">${escapeHtml(file.name)}</span>` +
           (dirty ? `<span class="tree-mod-dot" title="Modified"></span>` : "") +
           `<span class="tree-size">${formatBytes(file.bytes)}</span>` +
@@ -912,11 +962,25 @@ function renderTemplateControls() {
     .join("");
 }
 
-function switchTemplate(templateId, skipConfirm = false) {
+async function switchTemplate(templateId, skipConfirm = false) {
   if (!state.engine) return;
-  const hasDirty = state.files.some((f) => f.modified || f.created);
-  if (!skipConfirm && hasDirty) {
-    const ok = window.confirm("Switching templates replaces the current virtual workspace files. Continue?");
+  const dirtyCount = state.files.filter((f) => f.modified || f.created).length;
+  if (!skipConfirm) {
+    const tplMeta = state.templates.find((t) => t.id === templateId) || FALLBACK_TEMPLATES.find((t) => t.id === templateId);
+    const tplName = tplMeta?.name || templateId;
+    const changedNote =
+      dirtyCount > 0
+        ? `${dirtyCount} changed ${dirtyCount === 1 ? "file" : "files"} will be lost.`
+        : "No template diffs are pending, but the current workspace will be replaced.";
+    const ok = await openConfirmDialog({
+      title: "Switch workspace template?",
+      message: `Switch to "${tplName}"? ${changedNote} Download a .zip backup first if you want to keep the current files.`,
+      confirmLabel: "Switch template",
+      cancelLabel: "Cancel",
+      danger: true,
+      secondaryLabel: "Download .zip first",
+      onSecondary: () => downloadWorkspaceZip(),
+    });
     if (!ok) {
       $("wsTemplateSelect").value = state.currentTemplateId;
       return;
@@ -939,16 +1003,16 @@ function switchTemplate(templateId, skipConfirm = false) {
 async function importBrowserFiles(fileList) {
   if (!state.engine || !fileList || fileList.length === 0) return;
   let imported = 0;
-  let skipped = 0;
+  const skipped = { ignoredDir: 0, tooLarge: 0, binary: 0, error: 0 };
 
   for (const file of Array.from(fileList)) {
     const relPath = (file.webkitRelativePath || file.name || "").replace(/^\/+/, "");
     if (!relPath || relPath.includes("node_modules/") || relPath.startsWith(".git/")) {
-      skipped++;
+      skipped.ignoredDir++;
       continue;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
-      skipped++;
+      skipped.tooLarge++;
       continue;
     }
     try {
@@ -964,7 +1028,7 @@ async function importBrowserFiles(fileList) {
         }
       }
       if (isBinary) {
-        skipped++;
+        skipped.binary++;
         continue;
       }
       const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
@@ -972,16 +1036,23 @@ async function importBrowserFiles(fileList) {
       imported++;
     } catch (err) {
       console.warn("Failed to import", relPath, err);
-      skipped++;
+      skipped.error++;
     }
   }
 
   refreshWorkspaceFiles();
   persistActiveSession();
+  const reasons = [];
+  if (skipped.tooLarge) reasons.push(`${skipped.tooLarge} >2MB`);
+  if (skipped.binary) reasons.push(`${skipped.binary} binary`);
+  if (skipped.ignoredDir) reasons.push(`${skipped.ignoredDir} node_modules/.git`);
+  if (skipped.error) reasons.push(`${skipped.error} unreadable`);
+  const skippedTotal = skipped.tooLarge + skipped.binary + skipped.ignoredDir + skipped.error;
+  const skipNote = skippedTotal ? ` · skipped ${skippedTotal} (${reasons.join(", ")})` : "";
   if (imported > 0) {
-    showToast(`Imported ${imported} ${imported === 1 ? "file" : "files"}${skipped ? ` (${skipped} skipped)` : ""}`);
+    showToast(`Imported ${imported} ${imported === 1 ? "file" : "files"}${skipNote}`);
   } else {
-    showToast("No text files imported", "warn");
+    showToast(`No text files imported${skipNote}`, "warn");
   }
 }
 
@@ -1065,6 +1136,8 @@ function openFileModal(path, initialTab = "edit") {
   }
 
   state.activeFilePath = path;
+  state.fileEditorOriginal = content;
+  state.fileEditorDirty = false;
   $("fileModalPath").textContent = path;
   $("fileEditorTextarea").value = content;
   updateFileModalStats();
@@ -1072,22 +1145,51 @@ function openFileModal(path, initialTab = "edit") {
   openModal("fileModal");
 }
 
+function renderFileModalTitle() {
+  const titleEl = $("fileModalPath");
+  if (!titleEl || !state.activeFilePath) return;
+  titleEl.textContent = state.fileEditorDirty ? `${state.activeFilePath} • unsaved` : state.activeFilePath;
+}
+
 function updateFileModalStats() {
   const val = $("fileEditorTextarea").value;
   const lines = val ? val.split("\n").length : 0;
   const bytes = new TextEncoder().encode(val).length;
+  state.fileEditorDirty = val !== state.fileEditorOriginal;
+  renderFileModalTitle();
   $("fileModalMeta").textContent = formatBytes(bytes);
   $("fileEditorStats").textContent = `${lines} ${lines === 1 ? "line" : "lines"} · ${formatBytes(bytes)}`;
 }
 
+async function attemptCloseFileModal(force = false) {
+  if (!force && state.fileEditorDirty) {
+    const ok = await openConfirmDialog({
+      title: "Discard unsaved changes?",
+      message: `You have unsaved edits to ${state.activeFilePath}. Close without saving?`,
+      confirmLabel: "Discard & Close",
+      cancelLabel: "Keep editing",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  state.fileEditorDirty = false;
+  closeModal("fileModal");
+}
+
 function setFileModalTab(tab) {
   state.activeFileTab = tab;
-  $("tabFileEdit").classList.toggle("active", tab === "edit");
-  $("tabFilePreview").classList.toggle("active", tab === "preview");
-  $("tabFileDiff").classList.toggle("active", tab === "diff");
-  $("tabFileEdit").setAttribute("aria-selected", String(tab === "edit"));
-  $("tabFilePreview").setAttribute("aria-selected", String(tab === "preview"));
-  $("tabFileDiff").setAttribute("aria-selected", String(tab === "diff"));
+  const tabMap = {
+    edit: $("tabFileEdit"),
+    preview: $("tabFilePreview"),
+    diff: $("tabFileDiff"),
+  };
+  for (const [key, btn] of Object.entries(tabMap)) {
+    if (!btn) continue;
+    const active = key === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+    btn.setAttribute("tabindex", active ? "0" : "-1");
+  }
 
   const editor = $("fileEditorTextarea");
   const preview = $("filePreviewCode");
@@ -1096,6 +1198,9 @@ function setFileModalTab(tab) {
   editor.classList.toggle("hidden", tab !== "edit");
   preview.classList.toggle("hidden", tab !== "preview");
   diffView.classList.toggle("hidden", tab !== "diff");
+  editor.setAttribute("aria-hidden", String(tab !== "edit"));
+  preview.setAttribute("aria-hidden", String(tab !== "preview"));
+  diffView.setAttribute("aria-hidden", String(tab !== "diff"));
 
   if (tab === "preview") {
     const lines = editor.value.replace(/\r\n/g, "\n").split("\n");
@@ -1119,7 +1224,11 @@ function setFileModalTab(tab) {
 function saveActiveFile() {
   if (!state.engine || !state.activeFilePath) return;
   try {
-    state.engine.write_file(state.activeFilePath, $("fileEditorTextarea").value);
+    const value = $("fileEditorTextarea").value;
+    state.engine.write_file(state.activeFilePath, value);
+    state.fileEditorOriginal = value;
+    state.fileEditorDirty = false;
+    renderFileModalTitle();
     refreshWorkspaceFiles();
     persistActiveSession();
     showToast(`Saved ${state.activeFilePath}`);
@@ -1131,12 +1240,20 @@ function saveActiveFile() {
   }
 }
 
-function deleteActiveFile() {
+async function deleteActiveFile() {
   if (!state.engine || !state.activeFilePath) return;
   const path = state.activeFilePath;
-  if (!window.confirm(`Delete ${path} from the virtual workspace?`)) return;
+  const ok = await openConfirmDialog({
+    title: "Delete file?",
+    message: `Delete ${path} from the virtual workspace? This cannot be undone.`,
+    confirmLabel: "Delete file",
+    cancelLabel: "Cancel",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     state.engine.delete_file(path);
+    state.fileEditorDirty = false;
     closeModal("fileModal");
     refreshWorkspaceFiles();
     persistActiveSession();
@@ -1296,6 +1413,9 @@ function ensureStreamLiveNodes() {
       reasoningSummaryEl: null,
       reasoningBodyEl: null,
       assistantEl: null,
+      lastRenderedLen: 0,
+      lastRenderAt: 0,
+      renderTimer: null,
     };
   }
   return state.streamLive;
@@ -1349,7 +1469,25 @@ function flushStreamRender(isFinal = false) {
       $("messages").appendChild(div);
       live.assistantEl = div;
     }
-    live.assistantEl.innerHTML = renderMarkdown(live.text) + (isFinal ? "" : '<span class="caret"></span>');
+    if (isFinal) {
+      live.assistantEl.innerHTML = renderMarkdown(live.text);
+      live.lastRenderedLen = live.text.length;
+      live.lastRenderAt = performance.now();
+    } else if (live.lastRenderedLen !== live.text.length) {
+      const now = performance.now();
+      const elapsed = now - (live.lastRenderAt || 0);
+      if (elapsed >= 150) {
+        live.assistantEl.innerHTML = renderMarkdown(live.text) + '<span class="caret"></span>';
+        live.lastRenderedLen = live.text.length;
+        live.lastRenderAt = now;
+      } else if (!live.renderTimer) {
+        live.renderTimer = setTimeout(() => {
+          if (!state.streamLive) return;
+          state.streamLive.renderTimer = null;
+          scheduleStreamRender();
+        }, Math.max(16, 150 - elapsed));
+      }
+    }
   }
 
   scrollToBottom();
@@ -1361,6 +1499,10 @@ function finalizeStreamLive() {
     state.rafId = null;
   }
   if (!state.streamLive) return;
+  if (state.streamLive.renderTimer) {
+    clearTimeout(state.streamLive.renderTimer);
+    state.streamLive.renderTimer = null;
+  }
   flushStreamRender(true);
   if (state.streamLive.text || state.streamLive.reasoning) {
     state.transcriptLog.push({
@@ -1376,6 +1518,7 @@ function finalizeStreamLive() {
 // Inline Tool Approval Flow
 // ---------------------------------------------------------------------------
 function shouldPromptApproval(toolName) {
+  if (state.allowAllSession) return false;
   const mode = state.config.permission_mode;
   if (mode === "yolo") return false;
   if (READ_ONLY_TOOLS.has(toolName)) return false;
@@ -1439,9 +1582,8 @@ function resolvePendingApproval(decision) {
   if (!pending) return;
 
   if (decision === "yolo") {
-    state.config.permission_mode = "yolo";
-    syncEngineConfig();
-    showToast("Switched permission mode to YOLO", "warn");
+    state.allowAllSession = true;
+    showToast("Allow All enabled for this session", "warn");
     pending.resolve(true);
   } else {
     pending.resolve(decision === "allow");
@@ -1454,22 +1596,63 @@ function resolvePendingApproval(decision) {
 function setAuthError(message = "") {
   const el = $("authError");
   if (!el) return;
+  const input = $("authPasswordInput");
   if (message) {
     el.textContent = message;
     el.hidden = false;
+    if (input) {
+      input.setAttribute("aria-invalid", "true");
+      input.setAttribute("aria-describedby", "authError");
+    }
   } else {
     el.textContent = "";
     el.hidden = true;
+    if (input) {
+      input.removeAttribute("aria-invalid");
+      input.removeAttribute("aria-describedby");
+    }
   }
+}
+
+function showAuthUnavailable(message) {
+  state.authAvailable = false;
+  state.authUnavailable = true;
+  const overlay = $("authOverlay");
+  if (!overlay) return;
+  if (overlay.hidden) state.authReturnFocus = document.activeElement;
+  overlay.hidden = false;
+  const signOut = $("signOutBtn");
+  if (signOut) signOut.hidden = true;
+  const msg = $("authUnavailableMsg");
+  if (msg) msg.textContent = message || "Unable to verify sign-in status. The server may be unreachable.";
+  const panel = $("authUnavailable");
+  if (panel) panel.classList.remove("hidden");
+  const form = $("authForm");
+  if (form) form.classList.add("hidden");
+  setAuthError("");
+  updateInertState();
+  const retry = $("authRetryBtn");
+  if (retry) setTimeout(() => { try { retry.focus(); } catch (_) {} }, 40);
+}
+
+function hideAuthUnavailable() {
+  state.authUnavailable = false;
+  const panel = $("authUnavailable");
+  if (panel) panel.classList.add("hidden");
+  const form = $("authForm");
+  if (form) form.classList.remove("hidden");
 }
 
 function openAuthOverlay(message = "") {
   const overlay = $("authOverlay");
   if (!overlay) return;
+  if (overlay.hidden) state.authReturnFocus = document.activeElement;
   overlay.hidden = false;
+  hideAuthUnavailable();
   const signOut = $("signOutBtn");
   if (signOut) signOut.hidden = true;
   setAuthError(message);
+  updateInertState();
   const input = $("authPasswordInput");
   if (input) {
     setTimeout(() => {
@@ -1482,7 +1665,10 @@ function openAuthOverlay(message = "") {
 
 function closeAuthOverlay() {
   const overlay = $("authOverlay");
-  if (overlay) overlay.hidden = true;
+  if (!overlay) return;
+  const wasOpen = !overlay.hidden;
+  overlay.hidden = true;
+  hideAuthUnavailable();
   setAuthError("");
   const input = $("authPasswordInput");
   if (input && input.type !== "password") input.type = "password";
@@ -1492,9 +1678,18 @@ function closeAuthOverlay() {
     toggle.setAttribute("aria-label", "Show password");
     toggle.setAttribute("aria-pressed", "false");
   }
+  updateInertState();
+  if (wasOpen) {
+    const ret = state.authReturnFocus;
+    state.authReturnFocus = null;
+    if (ret && document.contains(ret) && !ret.closest("[inert]")) {
+      try { ret.focus(); } catch (_) {}
+    }
+  }
 }
 
 function syncAuthUi() {
+  if (state.authUnavailable) return;
   if (state.authEnabled && !state.authenticated) {
     openAuthOverlay();
     return;
@@ -1511,14 +1706,26 @@ async function checkAuthStatus() {
       credentials: "same-origin",
       cache: "no-store",
     });
-    if (!resp.ok) return;
+    if (!resp.ok) {
+      showAuthUnavailable(`Could not verify sign-in status (HTTP ${resp.status}). Check the server and retry.`);
+      return false;
+    }
     const data = await resp.json().catch(() => null);
-    if (!data || typeof data !== "object") return;
+    if (!data || typeof data !== "object") {
+      showAuthUnavailable("Sign-in status response was invalid. Retry to check again.");
+      return false;
+    }
+    state.authAvailable = true;
+    state.authUnavailable = false;
     state.authEnabled = Boolean(data.auth_enabled);
     state.authenticated = data.authenticated !== false;
+    hideAuthUnavailable();
     syncAuthUi();
+    return true;
   } catch (err) {
     console.warn("Auth status check failed:", err);
+    showAuthUnavailable("Can't reach the server to verify sign-in status. Check your connection and retry.");
+    return false;
   }
 }
 
@@ -1554,10 +1761,14 @@ async function handleAuthLogin(e) {
       setAuthError("");
       state.authEnabled = data.auth_enabled !== false;
       state.authenticated = true;
+      state.authUnavailable = false;
       closeAuthOverlay();
       const signOut = $("signOutBtn");
       if (signOut) signOut.hidden = !(state.authEnabled && state.authenticated);
       showToast("Signed in");
+      if (!state.wasmReady) {
+        await initializeApp();
+      }
       await fetchHealth();
       renderAllControlsAndStatus();
       return;
@@ -1584,7 +1795,7 @@ async function handleAuthLogin(e) {
   }
 }
 
-async function handleSignOut() {
+async function handleSignOut({ clearBrowserData = false } = {}) {
   stopStreaming();
   try {
     await fetch("/api/auth/logout", {
@@ -1597,12 +1808,44 @@ async function handleSignOut() {
   state.authEnabled = true;
   state.authenticated = false;
   state.serverKeys = {};
+  if (clearBrowserData) {
+    for (const key of [
+      STORAGE_KEYS.apiKeys,
+      STORAGE_KEYS.baseUrls,
+      STORAGE_KEYS.sessions,
+      STORAGE_KEYS.activeSessionId,
+      STORAGE_KEYS.config,
+    ]) {
+      try { localStorage.removeItem(key); } catch (_) {}
+    }
+    state.localKeys = {};
+    state.customBaseUrls = {};
+    state.providerDrafts = {};
+    state.sessions = [];
+    state.activeSessionId = null;
+    state.transcriptLog = [];
+    state.checkpoints = [];
+    state.todos = [];
+    state.allowAllSession = false;
+    state.pendingFollowUp = null;
+    state.files = [];
+    if (state.engine) {
+      try {
+        state.engine.clear_history();
+        state.engine.load_template("empty");
+      } catch (_) {}
+      refreshWorkspaceFiles();
+    }
+    $("messages").innerHTML = "";
+    showWelcomeIfEmpty();
+  }
   const signOut = $("signOutBtn");
   if (signOut) signOut.hidden = true;
   const input = $("authPasswordInput");
   if (input) input.value = "";
   openAuthOverlay("");
   renderAllControlsAndStatus();
+  showToast(clearBrowserData ? "Signed out and cleared browser data" : "Signed out");
 }
 
 function toggleAuthPasswordVisibility() {
@@ -1653,13 +1896,16 @@ async function fetchHealth() {
   }
 }
 
-async function fetchModelsForProvider(providerId) {
+async function fetchModelsForProvider(providerId, overrides = {}) {
   const headers = { "Content-Type": "application/json" };
-  const key = getProviderKey(providerId);
+  const key = overrides.key != null ? String(overrides.key).trim() : getProviderKey(providerId);
   if (key) headers["X-Tern-Api-Key"] = key;
 
   const body = { provider: providerId };
-  const baseUrl = (state.customBaseUrls[providerId] || "").trim();
+  const baseUrl =
+    overrides.baseUrl != null
+      ? String(overrides.baseUrl).trim()
+      : (state.customBaseUrls[providerId] || "").trim();
   if (baseUrl) body.base_url = baseUrl;
 
   const resp = await fetch("/api/proxy/models", {
@@ -1775,39 +2021,62 @@ function processSseEvents(events) {
   }
 }
 
+function clearComposerInput(expectedText = null) {
+  const input = $("input");
+  if (input && (expectedText == null || input.value.trim() === String(expectedText).trim())) {
+    input.value = "";
+    autoResizeInput();
+  }
+  state.attachments = [];
+  renderAttachmentBar();
+  closeSlashMenu();
+}
+
 async function sendUserMessage(rawText) {
   if (!state.wasmReady || !state.engine) {
     showToast("WASM engine is not initialized yet.", "err");
     return;
   }
-  if (state.isStreaming) {
-    showToast("Wait for the current response or click Stop.", "warn");
-    return;
-  }
 
-  const text = rawText.trim();
+  const text = String(rawText ?? "").trim();
   const images = [...state.attachments];
   if (!text && images.length === 0) return;
 
+  if (state.isStreaming) {
+    if (text.startsWith("/") && images.length === 0) {
+      showToast("Finish or stop the current response before running a slash command.", "warn");
+      return;
+    }
+    if (state.pendingFollowUp) {
+      showToast("One follow-up is already queued — wait for it to send.", "warn");
+      return;
+    }
+    state.pendingFollowUp = { text, images };
+    setStreamingUI(true, "Queued 1 follow-up — will send when this turn ends");
+    showToast("Queued 1 follow-up");
+    return;
+  }
+
   if (text.startsWith("/") && images.length === 0) {
+    clearComposerInput(rawText);
     await handleSlashCommand(text);
     return;
   }
 
-  // Ensure an API key or server demo key is available
+  // Ensure an API key or server demo key is available before touching the draft
   const providerId = state.config.provider;
   if (!getProviderKey(providerId) && !hasServerKey(providerId)) {
     appendInfoEntry(
       `No API key configured for ${providerId}. Add your local BYOK key (stored only in your browser) or switch to a provider with a Cloudflare demo key.`,
       true,
     );
+    showToast(`No API key configured for ${providerId}`, "warn");
     openProviderModal(providerId);
     return;
   }
 
-  // Clear attachments & input
-  state.attachments = [];
-  renderAttachmentBar();
+  // Key is ready — now clear attachments & input
+  clearComposerInput(rawText);
 
   appendUserEntry(text, images, true);
 
@@ -1961,8 +2230,9 @@ async function runAgentStepLoop(initialStepRequest) {
 
         setStreamingUI(true, `Running tool: ${toolName}…`);
 
-        const needsAppr =
-          typeof call.needs_approval === "boolean"
+        const needsAppr = state.allowAllSession
+          ? false
+          : typeof call.needs_approval === "boolean"
             ? call.needs_approval || shouldPromptApproval(toolName)
             : shouldPromptApproval(toolName);
 
@@ -1985,7 +2255,10 @@ async function runAgentStepLoop(initialStepRequest) {
         );
 
         // If engine explicitly asks for approval even when client didn't preemptively ask
-        if (execRes.needs_approval || execRes.action === "needs_approval" || execRes.status === "needs_approval") {
+        if (
+          !state.allowAllSession &&
+          (execRes.needs_approval || execRes.action === "needs_approval" || execRes.status === "needs_approval")
+        ) {
           setStreamingUI(true, `Waiting for approval: ${toolName}…`);
           const ok = await requestUserApproval(toolName, argsObj, execRes.diff || call.preview_diff || "");
           if (!ok) {
@@ -2066,10 +2339,26 @@ async function runAgentStepLoop(initialStepRequest) {
     appendInfoEntry(`Unexpected error: ${err?.message || err}`, true, true);
   } finally {
     state.abortController = null;
-    setStreamingUI(false, "");
     refreshWorkspaceFiles();
     refreshEngineStatus();
     persistActiveSession();
+    const queued = state.pendingFollowUp;
+    state.pendingFollowUp = null;
+    if (queued) {
+      const input = $("input");
+      if (input && input.value.trim() === queued.text) {
+        input.value = "";
+        autoResizeInput();
+      }
+      state.attachments = queued.images || [];
+      renderAttachmentBar();
+      setStreamingUI(false, "Sending queued follow-up…");
+      setTimeout(() => {
+        sendUserMessage(queued.text);
+      }, 60);
+    } else {
+      setStreamingUI(false, "Response complete");
+    }
   }
 }
 
@@ -2080,12 +2369,23 @@ function getSlashList() {
   return state.slashCommands.length > 0 ? state.slashCommands : FALLBACK_SLASH_COMMANDS;
 }
 
+function closeSlashMenu() {
+  const menu = $("slashMenu");
+  if (menu) menu.classList.add("hidden");
+  const input = $("input");
+  if (input) {
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
+  state.slashMatches = [];
+}
+
 function updateSlashMenu() {
   const val = $("input").value;
   const menu = $("slashMenu");
+  const input = $("input");
   if (!val.startsWith("/") || val.includes("\n") || val.includes(" ")) {
-    menu.classList.add("hidden");
-    state.slashMatches = [];
+    closeSlashMenu();
     return;
   }
 
@@ -2096,8 +2396,7 @@ function updateSlashMenu() {
   });
 
   if (matches.length === 0) {
-    menu.classList.add("hidden");
-    state.slashMatches = [];
+    closeSlashMenu();
     return;
   }
 
@@ -2109,8 +2408,8 @@ function updateSlashMenu() {
       const name = cmd.name || cmd.command || "";
       const active = idx === state.slashIndex ? " active" : "";
       return (
-        `<div class="slash-row${active}" data-slash-idx="${idx}" role="option" aria-selected="${idx === state.slashIndex}">` +
-        `<span class="slash-marker">${idx === state.slashIndex ? "▸" : ""}</span>` +
+        `<div class="slash-row${active}" id="slash-opt-${idx}" data-slash-idx="${idx}" role="option" aria-selected="${idx === state.slashIndex}">` +
+        `<span class="slash-marker" aria-hidden="true">${idx === state.slashIndex ? "▸" : ""}</span>` +
         `<span class="slash-cmd">${escapeHtml(name)}</span>` +
         `<span class="slash-desc">${escapeHtml(cmd.description || "")}</span>` +
         `</div>`
@@ -2118,6 +2417,10 @@ function updateSlashMenu() {
     })
     .join("");
   menu.classList.remove("hidden");
+  if (input) {
+    input.setAttribute("aria-expanded", "true");
+    input.setAttribute("aria-activedescendant", `slash-opt-${state.slashIndex}`);
+  }
 }
 
 function acceptSlashSelection(executeImmediately = false) {
@@ -2125,8 +2428,7 @@ function acceptSlashSelection(executeImmediately = false) {
   if (!chosen) return false;
   const name = chosen.name || chosen.command || "";
   const input = $("input");
-  $("slashMenu").classList.add("hidden");
-  state.slashMatches = [];
+  closeSlashMenu();
 
   if (executeImmediately) {
     input.value = "";
@@ -2150,7 +2452,7 @@ async function handleSlashCommand(raw) {
       openHelpModal();
       return;
     case "/clear":
-      clearConversation();
+      await clearConversation();
       return;
     case "/compact":
       compactConversation();
@@ -2176,11 +2478,15 @@ async function handleSlashCommand(raw) {
     case "/mode":
     case "/permission":
       if (["ask", "auto-edit", "yolo"].includes(arg)) {
+        if (arg === "yolo" && state.config.permission_mode !== "yolo") {
+          const ok = await confirmEnableYolo();
+          if (!ok) return;
+        }
         state.config.permission_mode = arg;
         syncEngineConfig();
         appendInfoEntry(`Permission mode set to ${arg}`);
       } else {
-        cyclePermissionMode();
+        await cyclePermissionMode();
       }
       return;
     case "/theme":
@@ -2236,8 +2542,19 @@ async function handleSlashCommand(raw) {
   }
 }
 
-function clearConversation() {
+async function clearConversation() {
   if (!state.engine) return;
+  const metrics = extractStatusMetrics();
+  const turns = metrics.turns || state.transcriptLog.filter((e) => e.kind === "user").length;
+  const cpCount = state.checkpoints.length;
+  const ok = await openConfirmDialog({
+    title: "Clear conversation?",
+    message: `Clear ${turns} ${turns === 1 ? "turn" : "turns"} and ${cpCount} ${cpCount === 1 ? "checkpoint" : "checkpoints"} from this session? Workspace files stay intact.`,
+    confirmLabel: "Clear chat",
+    cancelLabel: "Cancel",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     state.engine.clear_history();
   } catch (err) {
@@ -2287,9 +2604,19 @@ function undoLastTurn() {
   }
 }
 
-function rewindToCheckpoint(checkpointId) {
+async function rewindToCheckpoint(checkpointId) {
   if (!state.engine) return;
   const idStr = String(checkpointId);
+  const cp = state.checkpoints.find((c) => String(c.id) === idStr);
+  const summary = cp?.summary || cp?.preview || "Turn snapshot";
+  const ok = await openConfirmDialog({
+    title: "Rewind to checkpoint?",
+    message: `Rewind to checkpoint ${idStr} (${summary})? Conversation messages and file changes after this checkpoint will be reverted.`,
+    confirmLabel: "Rewind",
+    cancelLabel: "Cancel",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     state.engine.rewind_to_checkpoint(idStr);
     rebuildTranscriptFromEngineHistory();
@@ -2394,7 +2721,10 @@ function saveSessionsStore() {
   if (state.activeSessionId) {
     try {
       localStorage.setItem(STORAGE_KEYS.activeSessionId, state.activeSessionId);
-    } catch (_) {}
+    } catch (err) {
+      console.warn("localStorage save failed:", STORAGE_KEYS.activeSessionId, err);
+      showStorageWarning();
+    }
   }
 }
 
@@ -2457,6 +2787,8 @@ function switchSession(sessionId) {
   }
 
   state.currentTemplateId = target.templateId || state.currentTemplateId;
+  state.allowAllSession = false;
+  state.pendingFollowUp = null;
   state.checkpoints = Array.isArray(target.checkpoints) ? [...target.checkpoints] : [];
 
   if (Array.isArray(target.transcriptLog) && target.transcriptLog.length > 0) {
@@ -2481,6 +2813,8 @@ function startFreshSession() {
   state.transcriptLog = [];
   state.checkpoints = [];
   state.todos = [];
+  state.allowAllSession = false;
+  state.pendingFollowUp = null;
   $("messages").innerHTML = "";
   showWelcomeIfEmpty();
   createNewSessionRecord("Untitled session");
@@ -2525,7 +2859,30 @@ function renderSessionsModalList() {
 // ---------------------------------------------------------------------------
 // Provider & BYOK API Key Modal
 // ---------------------------------------------------------------------------
+function saveProviderDraft(providerId) {
+  if (!providerId) return;
+  const keyInput = $("providerKeyInput");
+  const urlInput = $("providerBaseUrlInput");
+  if (!keyInput || !urlInput) return;
+  state.providerDrafts[providerId] = {
+    key: keyInput.value.trim(),
+    baseUrl: urlInput.value.trim(),
+  };
+}
+
+function getProviderDraft(providerId) {
+  if (state.providerDrafts[providerId]) return state.providerDrafts[providerId];
+  return {
+    key: getProviderKey(providerId),
+    baseUrl: state.customBaseUrls[providerId] || "",
+  };
+}
+
 function openProviderModal(providerId = state.config.provider) {
+  const modal = $("providerModal");
+  if (modal && !modal.classList.contains("hidden")) {
+    saveProviderDraft(state.selectedModalProvider);
+  }
   state.selectedModalProvider = providerId || state.config.provider;
   renderProviderModal();
   openModal("providerModal");
@@ -2573,10 +2930,11 @@ function renderProviderModal() {
     statusEl.className = "key-badge required";
   }
 
-  $("providerKeyInput").value = localKey;
+  const draft = getProviderDraft(selectedId);
+  $("providerKeyInput").value = draft.key || "";
   $("providerKeyInput").type = "password";
   $("btnToggleKeyVis").textContent = "Show";
-  $("providerBaseUrlInput").value = state.customBaseUrls[selectedId] || "";
+  $("providerBaseUrlInput").value = draft.baseUrl || "";
   $("providerTestStatus").textContent = "";
 }
 
@@ -2598,15 +2956,21 @@ function openDiffModal(tab = "diff") {
 }
 
 function setDiffModalTab(tab) {
-  $("tabModalDiff").classList.toggle("active", tab === "diff");
-  $("tabModalCheckpoints").classList.toggle("active", tab === "checkpoints");
-  $("tabModalDiff").setAttribute("aria-selected", String(tab === "diff"));
-  $("tabModalCheckpoints").setAttribute("aria-selected", String(tab === "checkpoints"));
+  const tabDiff = $("tabModalDiff");
+  const tabCp = $("tabModalCheckpoints");
+  tabDiff.classList.toggle("active", tab === "diff");
+  tabCp.classList.toggle("active", tab === "checkpoints");
+  tabDiff.setAttribute("aria-selected", String(tab === "diff"));
+  tabCp.setAttribute("aria-selected", String(tab === "checkpoints"));
+  tabDiff.setAttribute("tabindex", tab === "diff" ? "0" : "-1");
+  tabCp.setAttribute("tabindex", tab === "checkpoints" ? "0" : "-1");
 
   const diffEl = $("modalDiffContent");
   const cpEl = $("modalCheckpointsList");
   diffEl.classList.toggle("hidden", tab !== "diff");
   cpEl.classList.toggle("hidden", tab !== "checkpoints");
+  diffEl.setAttribute("aria-hidden", String(tab !== "diff"));
+  cpEl.setAttribute("aria-hidden", String(tab !== "checkpoints"));
 
   if (tab === "diff" && state.engine) {
     let fullDiff = "";
@@ -2717,35 +3081,204 @@ function openHelpModal() {
 }
 
 // ---------------------------------------------------------------------------
-// Modal & Drawer Helpers
+// Confirm / Prompt Dialog & Modal Helpers
 // ---------------------------------------------------------------------------
+const modalReturnFocus = new Map();
+const modalStack = [];
+
+function getFocusable(root) {
+  if (!root) return [];
+  return Array.from(
+    root.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((el) => !el.hidden && !el.closest(".hidden") && el.getClientRects().length > 0);
+}
+
+function updateInertState() {
+  const app = $("app");
+  const authOverlay = $("authOverlay");
+  const authOpen = Boolean(authOverlay && !authOverlay.hidden);
+  const topModal = modalStack[modalStack.length - 1] || null;
+  if (app) app.inert = Boolean(topModal) || authOpen;
+  document.querySelectorAll(".modal-backdrop").forEach((el) => {
+    const isOpen = !el.classList.contains("hidden");
+    el.inert = isOpen && (authOpen || el.id !== topModal);
+  });
+}
+
 function openModal(id) {
-  $(id)?.classList.remove("hidden");
+  const el = $(id);
+  if (!el) return;
+  modalReturnFocus.set(id, document.activeElement);
+  el.classList.remove("hidden");
+  const idx = modalStack.indexOf(id);
+  if (idx >= 0) modalStack.splice(idx, 1);
+  modalStack.push(id);
+  updateInertState();
+  const focusables = getFocusable(el);
+  const target = focusables[0] || el;
+  if (target && typeof target.focus === "function") {
+    try { target.focus(); } catch (_) {}
+  }
 }
 
 function closeModal(id) {
-  $(id)?.classList.add("hidden");
+  const el = $(id);
+  if (!el || el.classList.contains("hidden")) return;
+  el.classList.add("hidden");
+  const idx = modalStack.indexOf(id);
+  if (idx >= 0) modalStack.splice(idx, 1);
+  updateInertState();
+  const ret = modalReturnFocus.get(id);
+  modalReturnFocus.delete(id);
+  if (ret && document.contains(ret) && !ret.closest("[inert]")) {
+    try { ret.focus(); } catch (_) {}
+  } else if (modalStack.length > 0) {
+    const topEl = $(modalStack[modalStack.length - 1]);
+    const focusables = getFocusable(topEl);
+    if (focusables[0]) {
+      try { focusables[0].focus(); } catch (_) {}
+    }
+  }
+}
+
+function openConfirmDialog(options = {}) {
+  const {
+    title = "Confirm",
+    message = "",
+    confirmLabel = "Confirm",
+    cancelLabel = "Cancel",
+    danger = false,
+    secondaryLabel = null,
+    onSecondary = null,
+    secondaryResolves = false,
+    inputLabel = null,
+    inputValue = "",
+    inputPlaceholder = "",
+  } = options;
+  return new Promise((resolve) => {
+    if (state.confirmResolver) {
+      const prev = state.confirmResolver;
+      state.confirmResolver = null;
+      prev(null);
+    }
+    state.confirmResolver = resolve;
+    state.confirmInputMode = inputLabel != null;
+    $("confirmDialogTitle").textContent = title;
+    $("confirmDialogMessage").textContent = message || "";
+    const wrap = $("confirmInputWrap");
+    const input = $("confirmDialogInput");
+    if (state.confirmInputMode) {
+      wrap.classList.remove("hidden");
+      $("confirmDialogInputLabel").textContent = inputLabel;
+      input.value = inputValue || "";
+      input.placeholder = inputPlaceholder || "";
+    } else {
+      wrap.classList.add("hidden");
+      input.value = "";
+    }
+    const ok = $("confirmDialogOk");
+    ok.textContent = confirmLabel;
+    ok.className = `cli-btn ${danger ? "no" : "ok"}`;
+    $("confirmDialogCancel").textContent = cancelLabel;
+    const sec = $("confirmDialogSecondary");
+    if (secondaryLabel) {
+      sec.textContent = secondaryLabel;
+      sec.classList.remove("hidden");
+      sec.onclick = async () => {
+        try {
+          if (onSecondary) await onSecondary();
+        } catch (err) {
+          console.warn("Secondary confirm action failed:", err);
+        }
+        if (secondaryResolves) settleConfirmDialog("secondary");
+      };
+    } else {
+      sec.classList.add("hidden");
+      sec.onclick = null;
+    }
+    openModal("confirmDialog");
+    setTimeout(() => {
+      try {
+        if (state.confirmInputMode) {
+          input.focus();
+          input.select();
+        } else {
+          ok.focus();
+        }
+      } catch (_) {}
+    }, 20);
+  });
+}
+
+function openPromptDialog(options = {}) {
+  return openConfirmDialog({
+    title: options.title || "Enter value",
+    message: options.message || "",
+    confirmLabel: options.confirmLabel || "Save",
+    cancelLabel: options.cancelLabel || "Cancel",
+    inputLabel: options.inputLabel || "Value",
+    inputValue: options.inputValue || "",
+    inputPlaceholder: options.inputPlaceholder || "",
+  }).then((value) => (typeof value === "string" && value.trim() ? value.trim() : null));
+}
+
+function settleConfirmDialog(value) {
+  const resolve = state.confirmResolver;
+  state.confirmResolver = null;
+  const dialog = $("confirmDialog");
+  if (dialog && !dialog.classList.contains("hidden")) {
+    closeModal("confirmDialog");
+  }
+  if (resolve) resolve(value);
 }
 
 function closeAnyOpenModal() {
-  const ids = ["fileModal", "newFileModal", "providerModal", "sessionsModal", "diffModal", "statsModal", "helpModal"];
-  for (const id of ids) {
-    const el = $(id);
-    if (el && !el.classList.contains("hidden")) {
-      el.classList.add("hidden");
-      return true;
-    }
+  const authOverlay = $("authOverlay");
+  if (authOverlay && !authOverlay.hidden) return false;
+  const top = modalStack[modalStack.length - 1];
+  if (!top) return false;
+  if (top === "confirmDialog") {
+    settleConfirmDialog(null);
+    return true;
   }
-  return false;
+  if (top === "fileModal") {
+    attemptCloseFileModal();
+    return true;
+  }
+  closeModal(top);
+  return true;
 }
 
 function isMobileViewport() {
   return window.matchMedia("(max-width: 900px)").matches;
 }
 
+function syncDrawerAria() {
+  const app = $("app");
+  if (!app) return;
+  const mobile = isMobileViewport();
+  const filesOpen = mobile ? app.classList.contains("drawer-files") : !app.classList.contains("files-hidden");
+  const sidebarOpen = mobile ? app.classList.contains("drawer-sidebar") : !app.classList.contains("sidebar-hidden");
+  const paneFiles = $("paneFiles");
+  const paneSidebar = $("paneSidebar");
+  if (paneFiles) paneFiles.inert = mobile && !filesOpen;
+  if (paneSidebar) paneSidebar.inert = mobile && !sidebarOpen;
+  for (const id of ["btnToggleFiles", "mobFilesBtn"]) {
+    const el = $(id);
+    if (el) el.setAttribute("aria-expanded", String(filesOpen));
+  }
+  for (const id of ["btnToggleSidebar", "mobSidebarBtn"]) {
+    const el = $(id);
+    if (el) el.setAttribute("aria-expanded", String(sidebarOpen));
+  }
+}
+
 function closeMobileDrawers() {
   const app = $("app");
   app.classList.remove("drawer-files", "drawer-sidebar");
+  syncDrawerAria();
 }
 
 function toggleFilesPane() {
@@ -2757,6 +3290,7 @@ function toggleFilesPane() {
   } else {
     app.classList.toggle("files-hidden");
   }
+  syncDrawerAria();
 }
 
 function toggleSidebarPane() {
@@ -2768,12 +3302,28 @@ function toggleSidebarPane() {
   } else {
     app.classList.toggle("sidebar-hidden");
   }
+  syncDrawerAria();
 }
 
-function cyclePermissionMode() {
+function confirmEnableYolo() {
+  return openConfirmDialog({
+    title: "Enable YOLO mode?",
+    message: "With yolo enabled, file edits and destructive tools will run without approval prompts. Continue only if you trust the workspace and model.",
+    confirmLabel: "Enable YOLO",
+    cancelLabel: "Cancel",
+    danger: true,
+  });
+}
+
+async function cyclePermissionMode() {
   const order = ["ask", "auto-edit", "yolo"];
   const idx = order.indexOf(state.config.permission_mode);
-  state.config.permission_mode = order[(idx + 1) % order.length];
+  const next = order[(idx + 1) % order.length];
+  if (next === "yolo" && state.config.permission_mode !== "yolo") {
+    const ok = await confirmEnableYolo();
+    if (!ok) return;
+  }
+  state.config.permission_mode = next;
   syncEngineConfig();
   showToast(`Permission mode: ${state.config.permission_mode}`, state.config.permission_mode === "yolo" ? "warn" : "ok");
 }
@@ -2818,9 +3368,14 @@ function addImageFiles(files) {
 }
 
 function autoResizeInput() {
-  const ta = $("input");
-  ta.style.height = "auto";
-  ta.style.height = `${Math.min(ta.scrollHeight, window.innerHeight * 0.28)}px`;
+  if (state.resizeRaf != null) return;
+  state.resizeRaf = requestAnimationFrame(() => {
+    state.resizeRaf = null;
+    const ta = $("input");
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(ta.scrollHeight, window.innerHeight * 0.28)}px`;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2840,11 +3395,41 @@ function wireEvents() {
   // Theme toggles
   $("btnToggleTheme").addEventListener("click", toggleTheme);
   $("btnTopTheme").addEventListener("click", toggleTheme);
+  $("mobThemeBtn").addEventListener("click", toggleTheme);
+
+  // Mobile provider shortcut & storage recovery
+  $("mobProviderBtn").addEventListener("click", () => openProviderModal(state.config.provider));
+  $("btnStorageDownload").addEventListener("click", downloadWorkspaceZip);
+  $("composerReadinessBtn").addEventListener("click", () => openProviderModal(state.config.provider));
 
   // Local auth overlay & sign-out
   $("authForm").addEventListener("submit", handleAuthLogin);
   $("authToggleVisibility").addEventListener("click", toggleAuthPasswordVisibility);
-  $("signOutBtn").addEventListener("click", handleSignOut);
+  $("authRetryBtn").addEventListener("click", async () => {
+    const ok = await checkAuthStatus();
+    if (!ok) return;
+    if (!state.authEnabled || state.authenticated) {
+      closeAuthOverlay();
+      await initializeApp();
+    }
+  });
+  $("signOutBtn").addEventListener("click", async () => {
+    const choice = await openConfirmDialog({
+      title: "Sign out?",
+      message:
+        "Sign out of this browser. Choose whether to also clear local API keys, saved sessions, and workspace data from this browser (recommended on shared machines).",
+      confirmLabel: "Sign out & clear browser data",
+      cancelLabel: "Cancel",
+      danger: true,
+      secondaryLabel: "Sign out (keep data)",
+      secondaryResolves: true,
+    });
+    if (choice === true) {
+      await handleSignOut({ clearBrowserData: true });
+    } else if (choice === "secondary") {
+      await handleSignOut({ clearBrowserData: false });
+    }
+  });
 
   // Workspace Explorer toolbar & tree
   $("btnNewFile").addEventListener("click", () => {
@@ -2941,13 +3526,22 @@ function wireEvents() {
   // Transcript scroll & jump to latest
   const transcript = $("transcript");
   transcript.addEventListener("scroll", () => {
-    const dist = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
-    state.autoScroll = dist < 48;
-    $("jumpBtn").classList.toggle("show", !state.autoScroll && $("messages").children.length > 0);
+    if (state.scrollRaf != null) return;
+    state.scrollRaf = requestAnimationFrame(() => {
+      state.scrollRaf = null;
+      const dist = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
+      state.autoScroll = dist < 48;
+      const show = !state.autoScroll && $("messages").children.length > 0;
+      if (state.jumpVisible !== show) {
+        state.jumpVisible = show;
+        $("jumpBtn").classList.toggle("show", show);
+      }
+    });
   });
   $("jumpBtn").addEventListener("click", () => {
     state.autoScroll = true;
     scrollToBottom(true);
+    state.jumpVisible = false;
     $("jumpBtn").classList.remove("show");
   });
 
@@ -2992,7 +3586,7 @@ function wireEvents() {
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        $("slashMenu").classList.add("hidden");
+        closeSlashMenu();
         return;
       }
     }
@@ -3000,9 +3594,6 @@ function wireEvents() {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       const val = input.value;
-      input.value = "";
-      autoResizeInput();
-      $("slashMenu").classList.add("hidden");
       sendUserMessage(val);
     }
   });
@@ -3038,9 +3629,6 @@ function wireEvents() {
 
   $("btnSend").addEventListener("click", () => {
     const val = input.value;
-    input.value = "";
-    autoResizeInput();
-    $("slashMenu").classList.add("hidden");
     sendUserMessage(val);
   });
   $("btnStop").addEventListener("click", stopStreaming);
@@ -3058,8 +3646,16 @@ function wireEvents() {
     state.config.reasoning_effort = e.target.value;
     syncEngineConfig();
   });
-  $("selMode").addEventListener("change", (e) => {
-    state.config.permission_mode = e.target.value;
+  $("selMode").addEventListener("change", async (e) => {
+    const next = e.target.value;
+    if (next === "yolo" && state.config.permission_mode !== "yolo") {
+      const ok = await confirmEnableYolo();
+      if (!ok) {
+        e.target.value = state.config.permission_mode || "auto-edit";
+        return;
+      }
+    }
+    state.config.permission_mode = next;
     syncEngineConfig();
   });
   $("btnRefreshModels").addEventListener("click", async () => {
@@ -3078,7 +3674,20 @@ function wireEvents() {
   $("btnOpenProviders").addEventListener("click", () => openProviderModal(state.config.provider));
   $("topProviderPill").addEventListener("click", () => openProviderModal(state.config.provider));
   $("stModel").addEventListener("click", () => openProviderModal(state.config.provider));
-  $("stEffort").addEventListener("click", () => $("selEffort").focus());
+  $("stEffort").addEventListener("click", () => {
+    const app = $("app");
+    if (isMobileViewport()) {
+      if (!app.classList.contains("drawer-sidebar")) {
+        closeMobileDrawers();
+        app.classList.add("drawer-sidebar");
+        syncDrawerAria();
+      }
+    } else if (app.classList.contains("sidebar-hidden")) {
+      app.classList.remove("sidebar-hidden");
+      syncDrawerAria();
+    }
+    setTimeout(() => { try { $("selEffort").focus(); } catch (_) {} }, 30);
+  });
   $("stMode").addEventListener("click", cyclePermissionMode);
   $("stCtx").addEventListener("click", openStatsModal);
 
@@ -3109,8 +3718,8 @@ function wireEvents() {
       showToast("Copy failed", "warn");
     }
   });
-  $("btnFileClose").addEventListener("click", () => closeModal("fileModal"));
-  $("btnFileCloseX").addEventListener("click", () => closeModal("fileModal"));
+  $("btnFileClose").addEventListener("click", () => attemptCloseFileModal());
+  $("btnFileCloseX").addEventListener("click", () => attemptCloseFileModal());
 
   // Modal 2: New File
   $("btnCreateFile").addEventListener("click", () => {
@@ -3137,7 +3746,10 @@ function wireEvents() {
   $("providerGrid").addEventListener("click", (e) => {
     const card = e.target.closest("[data-pick-provider]");
     if (!card) return;
-    state.selectedModalProvider = card.dataset.pickProvider;
+    const nextId = card.dataset.pickProvider;
+    if (nextId === state.selectedModalProvider) return;
+    saveProviderDraft(state.selectedModalProvider);
+    state.selectedModalProvider = nextId;
     renderProviderModal();
   });
   $("btnToggleKeyVis").addEventListener("click", () => {
@@ -3146,25 +3758,11 @@ function wireEvents() {
     inp.type = showing ? "password" : "text";
     $("btnToggleKeyVis").textContent = showing ? "Show" : "Hide";
   });
-  $("btnSaveKey").addEventListener("click", () => {
-    const id = state.selectedModalProvider;
-    const key = $("providerKeyInput").value.trim();
-    const baseUrl = $("providerBaseUrlInput").value.trim();
-    if (key) state.localKeys[id] = key;
-    else delete state.localKeys[id];
-    if (baseUrl) state.customBaseUrls[id] = baseUrl;
-    else delete state.customBaseUrls[id];
-    saveStoredJson(STORAGE_KEYS.apiKeys, state.localKeys);
-    saveStoredJson(STORAGE_KEYS.baseUrls, state.customBaseUrls);
-    renderProviderModal();
-    if (id === state.config.provider) syncEngineConfig();
-    showToast(key ? `Saved local key for ${id}` : `Updated settings for ${id}`);
-  });
   $("btnClearKey").addEventListener("click", () => {
     const id = state.selectedModalProvider;
     delete state.localKeys[id];
     saveStoredJson(STORAGE_KEYS.apiKeys, state.localKeys);
-    $("providerKeyInput").value = "";
+    state.providerDrafts[id] = { key: "", baseUrl: $("providerBaseUrlInput").value.trim() };
     renderProviderModal();
     renderAllControlsAndStatus();
     showToast(`Cleared local key for ${id}`);
@@ -3173,38 +3771,38 @@ function wireEvents() {
     const id = state.selectedModalProvider;
     const key = $("providerKeyInput").value.trim();
     const baseUrl = $("providerBaseUrlInput").value.trim();
-    if (key) {
-      state.localKeys[id] = key;
-      saveStoredJson(STORAGE_KEYS.apiKeys, state.localKeys);
-    }
-    if (baseUrl) {
-      state.customBaseUrls[id] = baseUrl;
-      saveStoredJson(STORAGE_KEYS.baseUrls, state.customBaseUrls);
-    }
-    $("providerTestStatus").textContent = "Fetching models…";
+    state.providerDrafts[id] = { key, baseUrl };
+    const btn = $("btnTestProvider");
+    const statusEl = $("providerTestStatus");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "Fetching…";
+    statusEl.textContent = "Fetching…";
     try {
-      const models = await fetchModelsForProvider(id);
-      $("providerTestStatus").textContent = `✓ Found ${models.length} models`;
-      renderProviderModal();
+      const models = await fetchModelsForProvider(id, { key, baseUrl });
+      statusEl.textContent = `✓ Found ${models.length} models`;
     } catch (err) {
-      $("providerTestStatus").textContent = `✗ ${err.message}`;
+      statusEl.textContent = `✗ ${err.message}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Fetch Models";
     }
   });
   $("btnApplyProvider").addEventListener("click", () => {
     const id = state.selectedModalProvider;
     const key = $("providerKeyInput").value.trim();
     const baseUrl = $("providerBaseUrlInput").value.trim();
-    if (key) {
-      state.localKeys[id] = key;
-      saveStoredJson(STORAGE_KEYS.apiKeys, state.localKeys);
-    }
-    if (baseUrl) {
-      state.customBaseUrls[id] = baseUrl;
-      saveStoredJson(STORAGE_KEYS.baseUrls, state.customBaseUrls);
-    }
+    if (key) state.localKeys[id] = key;
+    else delete state.localKeys[id];
+    if (baseUrl) state.customBaseUrls[id] = baseUrl;
+    else delete state.customBaseUrls[id];
+    state.providerDrafts[id] = { key, baseUrl };
+    saveStoredJson(STORAGE_KEYS.apiKeys, state.localKeys);
+    saveStoredJson(STORAGE_KEYS.baseUrls, state.customBaseUrls);
     applySelectedProvider(id);
     closeModal("providerModal");
-    showToast(`Active provider: ${id}`);
+    renderAllControlsAndStatus();
+    showToast(key ? `Saved & using ${id}` : `Using ${id} (no local key)`);
   });
   $("btnProviderCloseX").addEventListener("click", () => closeModal("providerModal"));
 
@@ -3223,30 +3821,45 @@ function wireEvents() {
     if (ren) {
       const s = state.sessions.find((item) => item.id === ren.dataset.sessRename);
       if (!s) return;
-      const next = window.prompt("Rename session:", s.title);
-      if (next && next.trim()) {
-        s.title = next.trim();
+      openPromptDialog({
+        title: "Rename session",
+        message: "Give this saved session a new name.",
+        inputLabel: "Session name",
+        inputValue: s.title,
+        confirmLabel: "Rename",
+      }).then((next) => {
+        if (!next) return;
+        s.title = next;
         if (s.id === state.activeSessionId) $("activeSessionTitle").textContent = s.title;
         saveSessionsStore();
         renderSessionsModalList();
-      }
+      });
       return;
     }
     const del = e.target.closest("[data-sess-delete]");
     if (del) {
       const id = del.dataset.sessDelete;
-      if (!window.confirm("Delete this saved session?")) return;
-      state.sessions = state.sessions.filter((item) => item.id !== id);
-      saveSessionsStore();
-      if (id === state.activeSessionId) {
-        if (state.sessions.length > 0) {
-          switchSession(state.sessions[0].id);
+      const target = state.sessions.find((item) => item.id === id);
+      openConfirmDialog({
+        title: "Delete saved session?",
+        message: `Delete "${target?.title || "this session"}" from this browser? This cannot be undone.`,
+        confirmLabel: "Delete session",
+        cancelLabel: "Cancel",
+        danger: true,
+      }).then((ok) => {
+        if (!ok) return;
+        state.sessions = state.sessions.filter((item) => item.id !== id);
+        saveSessionsStore();
+        if (id === state.activeSessionId) {
+          if (state.sessions.length > 0) {
+            switchSession(state.sessions[0].id);
+          } else {
+            startFreshSession();
+          }
         } else {
-          startFreshSession();
+          renderSessionsModalList();
         }
-      } else {
-        renderSessionsModalList();
-      }
+      });
     }
   });
 
@@ -3279,15 +3892,91 @@ function wireEvents() {
   $("btnHelpClose").addEventListener("click", () => closeModal("helpModal"));
   $("btnHelpCloseX").addEventListener("click", () => closeModal("helpModal"));
 
-  // Backdrop click to dismiss any modal
+  // Shared confirm / prompt dialog buttons
+  $("confirmDialogOk").addEventListener("click", () => {
+    if (state.confirmInputMode) {
+      const value = $("confirmDialogInput").value.trim();
+      if (!value) {
+        $("confirmDialogInput").focus();
+        return;
+      }
+      settleConfirmDialog(value);
+    } else {
+      settleConfirmDialog(true);
+    }
+  });
+  $("confirmDialogCancel").addEventListener("click", () => settleConfirmDialog(null));
+  $("confirmDialogInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("confirmDialogOk").click();
+    }
+  });
+
+  // Modal tab keyboard navigation
+  const wireTablist = (modalId, tabIds, activate) => {
+    const modal = $(modalId);
+    const tablist = modal?.querySelector(".modal-tabs");
+    if (!tablist) return;
+    tablist.addEventListener("keydown", (e) => {
+      const idx = tabIds.indexOf(document.activeElement?.id);
+      if (idx < 0) return;
+      let nextIdx = idx;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabIds.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabIds.length) % tabIds.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabIds.length - 1;
+      else return;
+      e.preventDefault();
+      const tab = tabIds[nextIdx];
+      activate(tab);
+      $(tab)?.focus();
+    });
+  };
+  wireTablist("fileModal", ["tabFileEdit", "tabFilePreview", "tabFileDiff"], (tabId) => {
+    setFileModalTab(tabId === "tabFileEdit" ? "edit" : tabId === "tabFilePreview" ? "preview" : "diff");
+  });
+  wireTablist("diffModal", ["tabModalDiff", "tabModalCheckpoints"], (tabId) => {
+    setDiffModalTab(tabId === "tabModalDiff" ? "diff" : "checkpoints");
+  });
+
+  // Backdrop click to dismiss any modal (routed through cleanup)
   document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
     backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop) backdrop.classList.add("hidden");
+      if (e.target !== backdrop) return;
+      if (backdrop.id === "confirmDialog") settleConfirmDialog(null);
+      else if (backdrop.id === "fileModal") attemptCloseFileModal();
+      else closeModal(backdrop.id);
     });
   });
 
+  window.addEventListener("resize", syncDrawerAria);
+
   // Global keyboard shortcuts
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      const authOverlay = $("authOverlay");
+      const authOpen = Boolean(authOverlay && !authOverlay.hidden);
+      const topId = authOpen ? "authOverlay" : modalStack[modalStack.length - 1];
+      const dialog = topId ? $(topId) : null;
+      if (dialog) {
+        const focusables = getFocusable(dialog);
+        if (focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+            return;
+          }
+          if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+            e.preventDefault();
+            first.focus();
+            return;
+          }
+        }
+      }
+    }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
       if (e.key.toLowerCase() === "e") {
         e.preventDefault();
@@ -3314,20 +4003,52 @@ function wireEvents() {
 // ---------------------------------------------------------------------------
 // Boot Sequence
 // ---------------------------------------------------------------------------
-async function boot() {
-  applyTheme(getCurrentTheme());
-  state.localKeys = loadStoredMap(STORAGE_KEYS.apiKeys);
-  state.customBaseUrls = loadStoredMap(STORAGE_KEYS.baseUrls);
-  const savedConfig = loadStoredMap(STORAGE_KEYS.config);
-  state.config = { ...state.config, ...savedConfig };
-  state.sessions = loadSessionsStore();
+function setEngineReadyUi(ready) {
+  const input = $("input");
+  const send = $("btnSend");
+  const attach = $("btnAttachImage");
+  if (input) {
+    input.disabled = !ready;
+    input.placeholder = ready
+      ? "Ask tern to read, edit, or build in your virtual workspace… (type / for commands)"
+      : "Engine not ready…";
+    if (ready) input.removeAttribute("aria-disabled");
+    else input.setAttribute("aria-disabled", "true");
+  }
+  if (send) send.disabled = !ready;
+  if (attach) attach.disabled = !ready;
+}
 
-  wireEvents();
+function renderBootError(err) {
+  const main = document.querySelector("main.pane-main");
+  if (!main) return;
+  main.querySelector(".boot-error-panel")?.remove();
+  const panel = document.createElement("div");
+  panel.className = "boot-error-panel";
+  panel.setAttribute("role", "alert");
+  const detail = String(err && err.stack ? err.stack : err?.message || err || "Unknown error");
+  panel.innerHTML =
+    `<h2>tern couldn't start</h2>` +
+    `<p>The in-browser coding engine failed to load, so chat is paused. Check your connection and reload the page to try again.</p>` +
+    `<button type="button" class="cli-btn ok" id="bootReloadBtn">Reload</button>` +
+    `<details><summary>Technical details</summary><pre>${escapeHtml(detail)}</pre></details>`;
+  const transcript = $("transcript");
+  if (transcript && transcript.parentNode === main) main.insertBefore(panel, transcript);
+  else main.appendChild(panel);
+  const reloadBtn = panel.querySelector("#bootReloadBtn");
+  if (reloadBtn) reloadBtn.addEventListener("click", () => location.reload());
+  const rt = $("stRuntime");
+  if (rt) {
+    rt.textContent = "WASM unavailable";
+    rt.classList.add("err");
+  }
+  $("liveStatus").textContent = "Engine failed to load. Reload to try again.";
+  setEngineReadyUi(false);
+}
 
-  // Fetch Cloudflare Worker auth status & health / demo key availability in parallel
-  const authPromise = checkAuthStatus();
-  const healthPromise = fetchHealth();
-
+async function initializeApp() {
+  if (state.booted || state.initializing) return;
+  state.initializing = true;
   try {
     await init();
 
@@ -3369,6 +4090,7 @@ async function boot() {
     $("wVer").textContent = `v${state.version}`;
     $("mobVer").textContent = `v${state.version}`;
     $("stRuntime").textContent = `WASM v${state.version}`;
+    $("stRuntime").classList.remove("err");
     $("wRuntimeBadge").textContent = `Rust/WASM v${state.version}`;
 
     // Restore last active session or initialize a fresh starter template
@@ -3377,8 +4099,7 @@ async function boot() {
       savedActiveId = localStorage.getItem(STORAGE_KEYS.activeSessionId);
     } catch (_) {}
 
-    const activeSess =
-      state.sessions.find((s) => s.id === savedActiveId) || state.sessions[0] || null;
+    const activeSess = state.sessions.find((s) => s.id === savedActiveId) || state.sessions[0] || null;
 
     if (activeSess && activeSess.stateJson) {
       state.activeSessionId = activeSess.id;
@@ -3407,20 +4128,27 @@ async function boot() {
       createNewSessionRecord("Untitled session");
     }
 
-    await Promise.all([healthPromise, authPromise]);
+    await fetchHealth();
 
     // If saved provider has no key, default gracefully to one with a server demo key if available
     if (!getProviderKey(state.config.provider) && !hasServerKey(state.config.provider)) {
       const demoProvider = state.providers.find((p) => hasServerKey(p.id));
       if (demoProvider) {
         state.config.provider = demoProvider.id;
-        state.config.model = demoProvider.default_model || demoProvider.defaultModel || getActiveModelList(demoProvider.id)[0] || state.config.model;
+        state.config.model =
+          demoProvider.default_model ||
+          demoProvider.defaultModel ||
+          getActiveModelList(demoProvider.id)[0] ||
+          state.config.model;
       }
     }
 
     renderTemplateControls();
     refreshWorkspaceFiles();
     syncEngineConfig();
+    setEngineReadyUi(true);
+    syncDrawerAria();
+    state.booted = true;
   } catch (err) {
     console.error("WASM boot failed:", err);
     state.providers = FALLBACK_PROVIDERS;
@@ -3428,11 +4156,34 @@ async function boot() {
     state.slashCommands = FALLBACK_SLASH_COMMANDS;
     renderTemplateControls();
     renderAllControlsAndStatus();
-    const rt = $("stRuntime");
-    rt.textContent = "WASM unavailable";
-    rt.classList.add("err");
-    $("liveStatus").textContent =
-      "WASM module ./pkg/tern_wasm.js failed to load. Build tern-wasm with wasm-pack to enable the in-browser engine.";
+    renderBootError(err);
+  } finally {
+    state.initializing = false;
+  }
+}
+
+async function boot() {
+  applyTheme(getCurrentTheme());
+  state.localKeys = loadStoredMap(STORAGE_KEYS.apiKeys);
+  state.customBaseUrls = loadStoredMap(STORAGE_KEYS.baseUrls);
+  const savedConfig = loadStoredMap(STORAGE_KEYS.config);
+  state.config = { ...state.config, ...savedConfig };
+  state.sessions = loadSessionsStore();
+
+  wireEvents();
+  syncDrawerAria();
+  setEngineReadyUi(false);
+  const rt = $("stRuntime");
+  if (rt) rt.textContent = "Checking sign-in…";
+
+  // Defer loading the WASM module until auth succeeds (or auth is disabled)
+  const authOk = await checkAuthStatus();
+  if (authOk && (!state.authEnabled || state.authenticated)) {
+    await initializeApp();
+  } else if (authOk) {
+    if (rt) rt.textContent = "Sign in to start";
+  } else {
+    if (rt) rt.textContent = "Auth check failed";
   }
 }
 

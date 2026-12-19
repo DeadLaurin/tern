@@ -23,17 +23,31 @@
   <div id="app">
     <!-- Mobile compact header -->
     <header class="mobile-bar">
-      <button class="mob-menu-btn" id="mobFilesBtn" type="button" aria-label="Toggle workspace files" title="Workspace Files (Ctrl+E)">
+      <button class="mob-menu-btn" id="mobFilesBtn" type="button" aria-label="Toggle workspace files" aria-controls="paneFiles" aria-expanded="false" title="Workspace Files (Ctrl+E)">
         <span class="icon-glyph" aria-hidden="true">▤</span>
       </button>
       <div class="mob-center">
         <div class="mob-brand">tern<span class="mob-ver" id="mobVer"></span><span class="exp-pill">EXPERIMENTAL</span></div>
         <div class="mob-meta" id="mobMeta">0% · $0.000</div>
       </div>
-      <button class="mob-menu-btn" id="mobSidebarBtn" type="button" aria-label="Toggle session sidebar" title="Session &amp; Settings (Ctrl+B)">
-        <span class="icon-glyph" aria-hidden="true">☰</span>
-      </button>
+      <div class="mob-actions">
+        <button class="mob-menu-btn mob-provider-mini" id="mobProviderBtn" type="button" aria-label="Provider and API key settings" title="Provider &amp; API key">
+          <span class="key-dot" id="mobKeyDot"></span>
+          <span class="mob-provider-text" id="mobProviderText">deepseek</span>
+        </button>
+        <button class="mob-menu-btn" id="mobThemeBtn" type="button" aria-label="Toggle theme" title="Toggle theme">
+          <span class="icon-glyph" aria-hidden="true">◐</span>
+        </button>
+        <button class="mob-menu-btn" id="mobSidebarBtn" type="button" aria-label="Toggle session sidebar" aria-controls="paneSidebar" aria-expanded="false" title="Session &amp; Settings (Ctrl+B)">
+          <span class="icon-glyph" aria-hidden="true">☰</span>
+        </button>
+      </div>
     </header>
+
+    <div id="storageBanner" class="storage-banner hidden" role="alert">
+      <span>Browser storage full — changes won't survive reload.</span>
+      <button class="cli-btn small ok" id="btnStorageDownload" type="button">Download .zip</button>
+    </div>
 
     <div class="drawer-backdrop" id="drawerBackdrop"></div>
 
@@ -51,7 +65,7 @@
         <button class="ws-btn accent" id="btnNewFile" type="button" title="Create a new file">+ New</button>
         <button class="ws-btn" id="btnUploadFiles" type="button" title="Upload files into WASM VFS">Upload</button>
         <button class="ws-btn" id="btnUploadDir" type="button" title="Upload a folder into WASM VFS">Folder</button>
-        <button class="ws-btn sage" id="btnDownloadZip" type="button" title="Export workspace as tern-workspace.zip">↓ .zip</button>
+        <button class="ws-btn sage" id="btnDownloadZip" type="button" title="Export workspace as tern-workspace.zip">Export ZIP</button>
       </div>
 
       <div class="ws-template-row">
@@ -66,14 +80,14 @@
         <div class="ws-drop-overlay" aria-hidden="true">
           <div class="ws-drop-card">Drop files or folders into WASM VFS</div>
         </div>
-        <div class="file-tree" id="fileTree" role="tree" aria-label="Workspace files"></div>
+        <div class="file-tree" id="fileTree" aria-label="Workspace files"></div>
         <div class="ws-empty-hint hidden" id="wsEmptyHint">
           No files yet.<br>Drop files here, click <b>+ New</b>, or choose a starter template.
         </div>
       </div>
 
       <div class="ws-footer">
-        <span class="ws-mod-badge" id="wsModifiedBadge">Clean workspace</span>
+        <span class="ws-mod-badge" id="wsModifiedBadge">No template diffs</span>
         <button class="ws-link-btn" id="btnWsDiff" type="button" title="Inspect workspace diff">Diff</button>
       </div>
     </aside>
@@ -82,10 +96,11 @@
 
     <!-- CENTER PANE: Chat & Agent Stream -->
     <main class="pane-main">
+      <h1 class="sr-only">tern WASM Cloud Edition</h1>
       <div class="top-strip">
         <div class="top-strip-left">
-          <button class="strip-btn" id="btnToggleFiles" type="button" title="Toggle Workspace Explorer (Ctrl+E)">
-            <span>▤</span>
+          <button class="strip-btn" id="btnToggleFiles" type="button" title="Toggle Workspace Explorer (Ctrl+E)" aria-controls="paneFiles" aria-expanded="true">
+            <span aria-hidden="true">▤</span>
             <span class="strip-label">Files</span>
             <span class="strip-badge" id="topFileCount">0</span>
           </button>
@@ -99,15 +114,15 @@
             <span class="key-dot" id="topKeyDot"></span>
             <span id="topProviderText">deepseek</span>
           </button>
-          <button class="strip-btn subtle" id="btnTopTheme" type="button" title="Toggle dark / light theme" aria-label="Toggle theme">◐</button>
-          <button class="strip-btn" id="btnToggleSidebar" type="button" title="Toggle Session Sidebar (Ctrl+B)">
+          <button class="strip-btn subtle" id="btnTopTheme" type="button" title="Toggle dark / light theme" aria-label="Toggle theme"><span aria-hidden="true">◐</span></button>
+          <button class="strip-btn" id="btnToggleSidebar" type="button" title="Toggle Session Sidebar (Ctrl+B)" aria-controls="paneSidebar" aria-expanded="true">
             <span class="strip-label">Panel</span>
-            <span>◧</span>
+            <span aria-hidden="true">◧</span>
           </button>
         </div>
       </div>
 
-      <div id="transcript" role="log" aria-live="polite" aria-label="Conversation transcript">
+      <div id="transcript" role="log" aria-live="off" aria-label="Conversation transcript">
         <div class="welcome" id="welcome">
           <pre class="emblem" aria-hidden="true">▄▄▄▄                                 ▄
  ▀████▄                           ▄███
@@ -137,7 +152,7 @@
           </div>
 
           <div class="welcome-section">
-            <div class="welcome-section-label">TRY ASKING</div>
+            <div class="welcome-section-label">USE PROMPT</div>
             <div class="prompt-chips" id="wQuickPrompts">
               <button class="prompt-chip" type="button" data-prompt="Explore the workspace files and explain the architecture.">Explain this workspace</button>
               <button class="prompt-chip" type="button" data-prompt="Review the code for bugs, edge cases, or improvements and apply clean fixes.">Review &amp; improve code</button>
@@ -166,7 +181,7 @@
         <pre class="appr-diff hidden" id="apprDiff"></pre>
         <div class="appr-actions">
           <button class="cli-btn ok" id="btnApprAllow" type="button">Allow</button>
-          <button class="cli-btn warn" id="btnApprYolo" type="button">Allow All (YOLO)</button>
+          <button class="cli-btn warn" id="btnApprYolo" type="button">Allow All (this session)</button>
           <button class="cli-btn no" id="btnApprDeny" type="button">Deny</button>
         </div>
       </section>
@@ -179,6 +194,12 @@
       <!-- Attached Images Strip -->
       <div class="attach-bar hidden" id="attachBar"></div>
 
+      <!-- Composer readiness -->
+      <div id="composerReadiness" class="composer-readiness hidden">
+        <span id="composerReadinessText"></span>
+        <button class="cli-btn small ok hidden" id="composerReadinessBtn" type="button">Add a key</button>
+      </div>
+
       <!-- Composer -->
       <div class="composer-box" id="composerBox">
         <span class="composer-prompt" aria-hidden="true">›</span>
@@ -190,6 +211,11 @@
             autocomplete="off"
             spellcheck="false"
             aria-label="Message input"
+            role="combobox"
+            aria-expanded="false"
+            aria-controls="slashMenu"
+            aria-autocomplete="list"
+            aria-haspopup="listbox"
           ></textarea>
         </div>
         <input type="file" id="imageInput" accept="image/*" multiple class="hidden">
@@ -226,7 +252,7 @@
 
       <!-- Provider & API Key Card -->
       <section class="sb-section">
-        <div class="sb-head">PROVIDER &amp; KEYS</div>
+        <h2 class="sb-head">PROVIDER &amp; KEYS</h2>
         <div class="sb-provider-card">
           <div class="sb-provider-top">
             <span class="provider-pill" id="sbProviderPill">deepseek</span>
@@ -239,7 +265,7 @@
             <div class="sb-field">
               <div class="sb-field-head">
                 <label for="selModel">Model</label>
-                <button class="icon-btn tiny" id="btnRefreshModels" type="button" title="Fetch live model list from /api/proxy/models">↻</button>
+                <button class="icon-btn tiny" id="btnRefreshModels" type="button" title="Fetch live model list from /api/proxy/models" aria-label="Refresh model list">↻</button>
               </div>
               <select class="sb-select full" id="selModel" aria-label="Select model"></select>
               <input class="sb-input hidden" id="customModelInput" type="text" placeholder="Custom model ID…" aria-label="Custom model ID">
@@ -270,14 +296,14 @@
 
       <!-- Context & Cost Gauges -->
       <section class="sb-section">
-        <div class="sb-head">CONTEXT &amp; COST</div>
+        <h2 class="sb-head">CONTEXT &amp; COST</h2>
         <div class="gauge-block">
           <div class="gauge-row">
             <span class="sb-dim">Context</span>
             <span id="ctxPctLabel">0%</span>
           </div>
           <div class="gauge-track">
-            <div class="gauge-fill sage" id="ctxBarFill" style="width: 0%"></div>
+            <div class="gauge-fill sage" id="ctxBarFill" style="transform: scaleX(0)"></div>
           </div>
           <div class="gauge-sub" id="ctxTokensLabel">0 / 128k tokens</div>
         </div>
@@ -288,7 +314,7 @@
             <span id="cachePctLabel">0%</span>
           </div>
           <div class="gauge-track">
-            <div class="gauge-fill blue" id="cacheBarFill" style="width: 0%"></div>
+            <div class="gauge-fill blue" id="cacheBarFill" style="transform: scaleX(0)"></div>
           </div>
         </div>
 
@@ -308,14 +334,14 @@
         </div>
 
         <div class="sb-btn-row">
-          <button class="cli-btn small flex-1" id="btnOpenStats" type="button">📊 Stats</button>
+          <button class="cli-btn small flex-1" id="btnOpenStats" type="button">Stats</button>
           <button class="cli-btn small flex-1" id="btnCompact" type="button" title="Compact conversation context (/compact)">Compact</button>
         </div>
       </section>
 
       <!-- Live Todos Panel -->
       <section class="sb-section">
-        <div class="sb-head">TODOS <span class="pill-count small" id="todoCount">0</span></div>
+        <h2 class="sb-head">TODOS <span class="pill-count small" id="todoCount">0</span></h2>
         <div class="sb-list" id="todoList">
           <div class="sb-empty">No active tasks yet.</div>
         </div>
@@ -323,7 +349,7 @@
 
       <!-- Quick Actions -->
       <section class="sb-section">
-        <div class="sb-head">QUICK ACTIONS</div>
+        <h2 class="sb-head">QUICK ACTIONS</h2>
         <div class="quick-actions-grid">
           <button class="qa-btn" id="btnOpenDiff" type="button">Diff &amp; Rewind</button>
           <button class="qa-btn" id="btnUndoTurn" type="button">Undo Turn</button>
@@ -347,22 +373,22 @@
           <h2 id="fileModalPath">src/main.ts</h2>
           <span class="modal-meta" id="fileModalMeta">0 B</span>
         </div>
-        <div class="modal-tabs" role="tablist">
-          <button class="tab-btn active" id="tabFileEdit" type="button" role="tab" aria-selected="true">Edit</button>
-          <button class="tab-btn" id="tabFilePreview" type="button" role="tab" aria-selected="false">Preview</button>
-          <button class="tab-btn" id="tabFileDiff" type="button" role="tab" aria-selected="false">Diff</button>
+        <div class="modal-tabs" role="tablist" aria-label="File view tabs">
+          <button class="tab-btn active" id="tabFileEdit" type="button" role="tab" aria-selected="true" aria-controls="fileEditorTextarea" tabindex="0">Edit</button>
+          <button class="tab-btn" id="tabFilePreview" type="button" role="tab" aria-selected="false" aria-controls="filePreviewCode" tabindex="-1">Preview</button>
+          <button class="tab-btn" id="tabFileDiff" type="button" role="tab" aria-selected="false" aria-controls="fileDiffView" tabindex="-1">Diff</button>
         </div>
         <button class="icon-btn" id="btnFileCloseX" type="button" aria-label="Close file modal">✕</button>
       </div>
       <div class="modal-body file-modal-body">
-        <textarea id="fileEditorTextarea" class="code-editor" spellcheck="false" aria-label="File editor"></textarea>
-        <pre id="filePreviewCode" class="code-preview hidden"></pre>
-        <div id="fileDiffView" class="diff-viewer hidden"></div>
+        <textarea id="fileEditorTextarea" class="code-editor" spellcheck="false" aria-label="File editor" role="tabpanel" aria-labelledby="tabFileEdit"></textarea>
+        <pre id="filePreviewCode" class="code-preview hidden" role="tabpanel" aria-labelledby="tabFilePreview"></pre>
+        <div id="fileDiffView" class="diff-viewer hidden" role="tabpanel" aria-labelledby="tabFileDiff"></div>
       </div>
       <div class="modal-foot">
         <div class="modal-foot-left">
           <button class="cli-btn no" id="btnFileDelete" type="button">Delete</button>
-          <span class="modal-status-note" id="fileEditorStats">0 lines</span>
+          <span class="modal-status-note" id="fileEditorStats" role="status">0 lines</span>
         </div>
         <div class="modal-foot-right">
           <button class="cli-btn" id="btnFileCopy" type="button">Copy</button>
@@ -431,15 +457,14 @@
             <div class="input-with-btn">
               <input class="field-input" id="providerKeyInput" type="password" placeholder="Paste API key (sk-..., etc.)" autocomplete="off" spellcheck="false">
               <button class="cli-btn" id="btnToggleKeyVis" type="button">Show</button>
-              <button class="cli-btn ok" id="btnSaveKey" type="button">Save Key</button>
               <button class="cli-btn no" id="btnClearKey" type="button">Clear Key</button>
             </div>
           </div>
 
           <div class="cfg-actions-row">
-            <button class="cli-btn" id="btnTestProvider" type="button">↻ Fetch Models</button>
-            <span class="modal-status-note" id="providerTestStatus"></span>
-            <button class="cli-btn ok" id="btnApplyProvider" type="button">Use This Provider</button>
+            <button class="cli-btn" id="btnTestProvider" type="button">Fetch Models</button>
+            <span class="modal-status-note" id="providerTestStatus" role="status"></span>
+            <button class="cli-btn ok" id="btnApplyProvider" type="button">Save &amp; Use</button>
           </div>
         </div>
       </div>
@@ -474,15 +499,15 @@
     <div class="modal-card modal-wide">
       <div class="modal-head">
         <h2 id="diffModalTitle">Workspace Diff &amp; Checkpoints</h2>
-        <div class="modal-tabs" role="tablist">
-          <button class="tab-btn active" id="tabModalDiff" type="button" role="tab" aria-selected="true">Unified Diff</button>
-          <button class="tab-btn" id="tabModalCheckpoints" type="button" role="tab" aria-selected="false">Checkpoints</button>
+        <div class="modal-tabs" role="tablist" aria-label="Diff view tabs">
+          <button class="tab-btn active" id="tabModalDiff" type="button" role="tab" aria-selected="true" aria-controls="modalDiffContent" tabindex="0">Unified Diff</button>
+          <button class="tab-btn" id="tabModalCheckpoints" type="button" role="tab" aria-selected="false" aria-controls="modalCheckpointsList" tabindex="-1">Checkpoints</button>
         </div>
         <button class="icon-btn" id="btnDiffCloseX" type="button" aria-label="Close">✕</button>
       </div>
       <div class="modal-body diff-modal-body">
-        <div id="modalDiffContent" class="diff-viewer"></div>
-        <div id="modalCheckpointsList" class="checkpoints-list hidden"></div>
+        <div id="modalDiffContent" class="diff-viewer" role="tabpanel" aria-labelledby="tabModalDiff"></div>
+        <div id="modalCheckpointsList" class="checkpoints-list hidden" role="tabpanel" aria-labelledby="tabModalCheckpoints"></div>
       </div>
       <div class="modal-foot">
         <button class="cli-btn warn" id="btnModalUndo" type="button">↶ Undo Last Turn</button>
@@ -522,6 +547,15 @@
       </div>
       <div class="modal-body">
         <div class="help-section">
+          <div class="sb-head">QUICK GUIDE</div>
+          <ul class="help-guide-list">
+            <li><b>Keys:</b> Bring your own API key (saved only in this browser) or use a Cloudflare demo key when one is available.</li>
+            <li><b>Permissions:</b> <code>ask</code> prompts before edits, <code>auto-edit</code> applies safe edits, and <code>yolo</code> runs tools without approval prompts.</li>
+            <li><b>Workspace:</b> Files live in a virtual browser workspace — use <b>Export ZIP</b> regularly to back them up.</li>
+            <li><b>Sign out:</b> On shared machines, choose <b>Sign out &amp; clear browser data</b> to remove local keys and sessions.</li>
+          </ul>
+        </div>
+        <div class="help-section">
           <div class="sb-head">SLASH COMMANDS</div>
           <div class="help-cmd-list" id="helpCmdList"></div>
         </div>
@@ -544,6 +578,29 @@
     </div>
   </div>
 
+  <!-- Shared Confirm / Prompt Dialog -->
+  <div class="modal-backdrop hidden" id="confirmDialog" role="dialog" aria-modal="true" aria-labelledby="confirmDialogTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h2 id="confirmDialogTitle">Confirm</h2>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-message" id="confirmDialogMessage"></p>
+        <div class="confirm-input-wrap hidden" id="confirmInputWrap">
+          <label class="field-label" id="confirmDialogInputLabel" for="confirmDialogInput">Value</label>
+          <input class="field-input" id="confirmDialogInput" type="text" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="cli-btn" id="confirmDialogSecondary" type="button" hidden></button>
+        <div class="modal-foot-right">
+          <button class="cli-btn" id="confirmDialogCancel" type="button">Cancel</button>
+          <button class="cli-btn ok" id="confirmDialogOk" type="button">Confirm</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Coastal-Tern Local Auth Overlay -->
   <div id="authOverlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="authTitle" hidden>
     <div class="auth-card">
@@ -562,10 +619,14 @@
       </div>
       <h1 class="auth-title" id="authTitle">Sign in to tern</h1>
       <p class="auth-sub">This Cloudflare deployment is password-protected.</p>
+      <div id="authUnavailable" class="auth-unavailable hidden" role="status">
+        <p id="authUnavailableMsg">Unable to verify sign-in status. The server may be unreachable.</p>
+        <button id="authRetryBtn" class="cli-btn ok auth-submit" type="button">Retry</button>
+      </div>
       <form id="authForm" class="auth-form" novalidate>
         <label class="auth-label" for="authPasswordInput">Deployment password</label>
         <div class="auth-input-row">
-          <input id="authPasswordInput" class="auth-input" type="password" autocomplete="current-password" placeholder="Enter password…" spellcheck="false">
+          <input id="authPasswordInput" class="auth-input" type="password" autocomplete="current-password" placeholder="Enter password…" spellcheck="false" required aria-describedby="authError">
           <button id="authToggleVisibility" class="cli-btn auth-toggle" type="button" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
         <div id="authError" class="auth-error" role="alert" hidden></div>

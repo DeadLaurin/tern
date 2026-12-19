@@ -1,0 +1,254 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-19T13:35:00+01:00",
+  "title": "Design System: tern",
+  "extensions": {
+    "colorMeta": {
+      "sea-spray-cyan": {
+        "role": "primary",
+        "displayName": "Sea-Spray Cyan",
+        "canonical": "#7dcfff",
+        "tonalRamp": ["#0b2538", "#103b59", "#14537c", "#2174a8", "#429dd4", "#7dcfff", "#b3e4ff", "#e5f6ff"]
+      },
+      "tidal-teal": {
+        "role": "secondary",
+        "displayName": "Tidal Teal",
+        "canonical": "#5ec2b7",
+        "tonalRamp": ["#0a2926", "#0f423d", "#155e57", "#238077", "#3ca399", "#5ec2b7", "#9cdcd5", "#dff5f2"]
+      },
+      "seafoam-sage": {
+        "role": "tertiary",
+        "displayName": "Seafoam Sage",
+        "canonical": "#8bd59c",
+        "tonalRamp": ["#112b17", "#1a4524", "#246133", "#368548", "#59b06d", "#8bd59c", "#bce7c6", "#e8f8ec"]
+      },
+      "lighthouse-amber": {
+        "role": "tertiary",
+        "displayName": "Lighthouse Amber",
+        "canonical": "#f2c16b",
+        "tonalRamp": ["#33220a", "#523710", "#755018", "#a17026", "#cca042", "#f2c16b", "#f8dca6", "#fdf3df"]
+      },
+      "coral-reef": {
+        "role": "tertiary",
+        "displayName": "Coral Reef",
+        "canonical": "#f07a86",
+        "tonalRamp": ["#361116", "#591c24", "#802935", "#ab3d4c", "#d45968", "#f07a86", "#f7b2b9", "#fde5e8"]
+      },
+      "twilight-violet": {
+        "role": "tertiary",
+        "displayName": "Twilight Violet",
+        "canonical": "#a69bd4",
+        "tonalRamp": ["#1e1933", "#302852", "#463b75", "#61539c", "#8376bd", "#a69bd4", "#cbc4e8", "#eeecf9"]
+      },
+      "deep-pelagic": {
+        "role": "neutral",
+        "displayName": "Deep Pelagic",
+        "canonical": "#11151c",
+        "tonalRamp": ["#11151c", "#1b212c", "#2a3344", "#414e66", "#60708c", "#8b9ab3", "#bcc6d6", "#ebeff5"]
+      },
+      "harbor-slate": {
+        "role": "neutral",
+        "displayName": "Harbor Slate",
+        "canonical": "#171d27",
+        "tonalRamp": ["#141922", "#171d27", "#263040", "#3d4b63", "#5c6d8a", "#8696b0", "#b8c3d4", "#eaeff5"]
+      },
+      "hull-slate": {
+        "role": "neutral",
+        "displayName": "Hull Slate",
+        "canonical": "#1d2431",
+        "tonalRamp": ["#151b24", "#1d2431", "#2c374a", "#43536e", "#637594", "#8c9db8", "#bcc8d9", "#ecf0f6"]
+      },
+      "storm-border": {
+        "role": "neutral",
+        "displayName": "Storm Border",
+        "canonical": "#2c3647",
+        "tonalRamp": ["#191f29", "#2c3647", "#3f4d66", "#576885", "#7687a3", "#9ba9bf", "#c5cedb", "#edf0f5"]
+      },
+      "mist-white": {
+        "role": "neutral",
+        "displayName": "Mist White",
+        "canonical": "#e6ecf5",
+        "tonalRamp": ["#1c2026", "#313740", "#4b5461", "#6b7687", "#919cad", "#bcc5d4", "#e6ecf5", "#f5f8fc"]
+      },
+      "pebble-muted": {
+        "role": "neutral",
+        "displayName": "Pebble Muted",
+        "canonical": "#9eaabd",
+        "tonalRamp": ["#1c2026", "#303640", "#4a5361", "#687487", "#8491a6", "#9eaabd", "#c8d0db", "#eef1f5"]
+      },
+      "fog-dim": {
+        "role": "neutral",
+        "displayName": "Fog Dim",
+        "canonical": "#6e7a8e",
+        "tonalRamp": ["#1a1e24", "#2e3440", "#465061", "#6e7a8e", "#8793a6", "#a8b2c2", "#cdd4de", "#eff2f5"]
+      },
+      "sea-salt-bg": {
+        "role": "neutral",
+        "displayName": "Sea-Salt Background (Light)",
+        "canonical": "#f8f9fb",
+        "tonalRamp": ["#1e2126", "#363b42", "#525861", "#737a85", "#99a0ab", "#c4c9d1", "#e5e8ed", "#f8f9fb"]
+      },
+      "driftwood-surface": {
+        "role": "neutral",
+        "displayName": "Driftwood Surface (Light)",
+        "canonical": "#eef2f6",
+        "tonalRamp": ["#1b2026", "#313842", "#4d5663", "#6e7987", "#949fad", "#bec6d1", "#dce2ea", "#eef2f6"]
+      },
+      "shoal-surface": {
+        "role": "neutral",
+        "displayName": "Shoal Surface (Light)",
+        "canonical": "#e4eaf1",
+        "tonalRamp": ["#1a2026", "#2f3742", "#495463", "#697687", "#8f9cae", "#b8c3d1", "#d4dce6", "#e4eaf1"]
+      },
+      "chalk-border": {
+        "role": "neutral",
+        "displayName": "Chalk Border (Light)",
+        "canonical": "#cfd7e3",
+        "tonalRamp": ["#1a2026", "#2f3745", "#495466", "#68768c", "#8d9bb0", "#b2bdd0", "#cfd7e3", "#eef2f7"]
+      },
+      "ink-slate": {
+        "role": "neutral",
+        "displayName": "Ink Slate (Light)",
+        "canonical": "#16181d",
+        "tonalRamp": ["#16181d", "#282c36", "#3f4552", "#5c6373", "#7e8696", "#a6adba", "#cfd4de", "#f0f2f5"]
+      },
+      "deep-cyan-light": {
+        "role": "primary",
+        "displayName": "Deep Cyan (Light)",
+        "canonical": "#0e6599",
+        "tonalRamp": ["#072538", "#0a3f5e", "#0e6599", "#1d83bf", "#45a1d6", "#7cc2eb", "#b5dff7", "#e6f5fc"]
+      },
+      "deep-teal-light": {
+        "role": "secondary",
+        "displayName": "Deep Teal (Light)",
+        "canonical": "#0f766e",
+        "tonalRamp": ["#072b28", "#0a4a45", "#0f766e", "#1e998f", "#43b8ae", "#7cd4cc", "#b6e8e3", "#e6f7f5"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Landing page hero wordmark (docs/index.html h1)." },
+      "headline": { "displayName": "Headline", "purpose": "Modal dialog titles (.modal-head h2)." },
+      "title": { "displayName": "Title", "purpose": "Uppercase section eyebrows (docs/index.html h2)." },
+      "body": { "displayName": "Body (Workbench)", "purpose": "Default workbench text, transcript, composer, and inspector panels." },
+      "prose": { "displayName": "Prose (Docs)", "purpose": "Taglines and explanatory paragraphs on docs/index.html." },
+      "label": { "displayName": "Label", "purpose": "Pill counts, experimental badges, tool status, and bottom status bar." }
+    },
+    "shadows": [
+      { "name": "overlay-ambient-dark", "value": "0 18px 48px rgba(0, 0, 0, 0.48)", "purpose": "Modals, auth overlay cards, and open mobile drawers in dark mode." },
+      { "name": "overlay-ambient-light", "value": "0 18px 48px rgba(29, 41, 57, 0.16)", "purpose": "Modals, auth overlay cards, and open mobile drawers in light mode." },
+      { "name": "ring-accent", "value": "0 0 0 2px color-mix(in srgb, #7dcfff 22%, transparent)", "purpose": "Composer focus-within state ring." },
+      { "name": "glow-amber", "value": "0 0 0 2px color-mix(in srgb, #f2c16b 18%, transparent)", "purpose": "Composer active streaming state ring." },
+      { "name": "glow-red", "value": "0 0 0 2px color-mix(in srgb, #f07a86 20%, transparent)", "purpose": "Composer YOLO danger mode focus ring." }
+    ],
+    "motion": [
+      { "name": "transition-control", "value": "0.14s ease", "purpose": "Border, text, and background transitions on buttons and interactive rows." },
+      { "name": "transition-composer", "value": "0.16s ease", "purpose": "Composer border and focus/streaming ring transitions." },
+      { "name": "modal-pop-in", "value": "0.16s ease-out", "purpose": "Modal and auth card entrance (8px vertical rise + 0.985 scale)." },
+      { "name": "drawer-slide", "value": "0.2s cubic-bezier(0.22, 0.8, 0.3, 1)", "purpose": "Mobile left/right slide-over workspace drawers." },
+      { "name": "tool-spinner", "value": "0.7s linear infinite", "purpose": "Running tool call indicator rotation." }
+    ],
+    "breakpoints": [
+      { "name": "compact-rails", "value": "1120px" },
+      { "name": "mobile-drawers", "value": "900px" },
+      { "name": "narrow-phone", "value": "480px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "CLI Action Button",
+      "kind": "button",
+      "refersTo": "button-cli",
+      "description": "Default hairline-framed workbench action button.",
+      "html": "<button class=\"ds-cli-btn\" type=\"button\">Inspect Diff</button>",
+      "css": ".ds-cli-btn { font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); font-size: 12px; border: 1px solid var(--border, #2c3647); background: var(--bg, #11151c); color: var(--muted, #9eaabd); border-radius: 6px; padding: 4px 11px; cursor: pointer; transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease; } .ds-cli-btn:hover { border-color: var(--muted, #9eaabd); color: var(--text, #e6ecf5); } .ds-cli-btn:focus-visible { outline: 2px solid var(--accent, #7dcfff); outline-offset: 2px; } .ds-cli-btn:active { background: var(--surface, #171d27); }"
+    },
+    {
+      "name": "CLI Semantic Approve Button",
+      "kind": "button",
+      "refersTo": "button-cli-ok",
+      "description": "Affirmative approval button tinted with Seafoam Sage.",
+      "html": "<button class=\"ds-cli-btn-ok\" type=\"button\">Allow Once</button>",
+      "css": ".ds-cli-btn-ok { font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); font-size: 12px; border: 1px solid color-mix(in srgb, var(--sage, #8bd59c) 75%, var(--border, #2c3647)); background: var(--bg, #11151c); color: var(--sage, #8bd59c); border-radius: 6px; padding: 4px 11px; cursor: pointer; transition: background 0.14s ease; } .ds-cli-btn-ok:hover { background: color-mix(in srgb, var(--sage, #8bd59c) 12%, transparent); } .ds-cli-btn-ok:focus-visible { outline: 2px solid var(--accent, #7dcfff); outline-offset: 2px; } .ds-cli-btn-ok:active { background: color-mix(in srgb, var(--sage, #8bd59c) 20%, transparent); }"
+    },
+    {
+      "name": "Composer Send Button",
+      "kind": "button",
+      "refersTo": "composer-send",
+      "description": "Compact Sea-Spray Cyan send control inside the prompt composer.",
+      "html": "<button class=\"ds-composer-send\" type=\"button\">Send</button>",
+      "css": ".ds-composer-send { font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); font-size: 11.5px; padding: 2px 8px; border-radius: 5px; border: 1px solid color-mix(in srgb, var(--accent, #7dcfff) 55%, var(--border, #2c3647)); color: var(--accent, #7dcfff); background: color-mix(in srgb, var(--accent, #7dcfff) 8%, transparent); cursor: pointer; transition: border-color 0.14s ease, background 0.14s ease; } .ds-composer-send:hover { border-color: var(--accent, #7dcfff); background: color-mix(in srgb, var(--accent, #7dcfff) 16%, transparent); } .ds-composer-send:focus-visible { outline: 2px solid var(--accent, #7dcfff); outline-offset: 2px; } .ds-composer-send:active { background: color-mix(in srgb, var(--accent, #7dcfff) 22%, transparent); }"
+    },
+    {
+      "name": "Experimental Status Pill",
+      "kind": "chip",
+      "refersTo": "pill-experimental",
+      "description": "Amber-tinted uppercase pill marking experimental runtime surfaces.",
+      "html": "<span class=\"ds-exp-pill\">WASM Preview</span>",
+      "css": ".ds-exp-pill { font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); display: inline-flex; align-items: center; border-radius: 999px; padding: 1px 7px; font-size: 10px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; color: var(--amber, #f2c16b); border: 1px solid color-mix(in srgb, var(--amber, #f2c16b) 45%, var(--border, #2c3647)); background: color-mix(in srgb, var(--amber, #f2c16b) 10%, transparent); white-space: nowrap; }"
+    },
+    {
+      "name": "Form Input Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Harbor Slate monospace text input with Sea-Spray Cyan focus border.",
+      "html": "<input class=\"ds-field-input\" type=\"text\" value=\"deepseek-reasoner\" aria-label=\"Model ID\" />",
+      "css": ".ds-field-input { font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); font-size: 13px; width: 100%; background: var(--surface, #171d27); border: 1px solid var(--border, #2c3647); border-radius: 6px; padding: 7px 10px; color: var(--text, #e6ecf5); outline: none; transition: border-color 0.14s ease; } .ds-field-input:hover { border-color: var(--muted, #9eaabd); } .ds-field-input:focus-visible { border-color: var(--accent, #7dcfff); outline: 2px solid var(--accent, #7dcfff); outline-offset: 2px; }"
+    },
+    {
+      "name": "Segmented Modal Tabs",
+      "kind": "nav",
+      "refersTo": "tab-active",
+      "description": "Compact segmented tab switcher used in Stats and Provider modals.",
+      "html": "<div class=\"ds-modal-tabs\" role=\"tablist\"><button class=\"ds-tab-btn ds-tab-active\" role=\"tab\" aria-selected=\"true\">Session</button><button class=\"ds-tab-btn\" role=\"tab\" aria-selected=\"false\">Environment</button></div>",
+      "css": ".ds-modal-tabs { display: inline-flex; gap: 4px; background: var(--bg, #11151c); border: 1px solid var(--border, #2c3647); border-radius: 7px; padding: 2px; font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); } .ds-tab-btn { padding: 3px 10px; border-radius: 5px; font-size: 11.5px; color: var(--muted, #9eaabd); background: transparent; border: 0; cursor: pointer; } .ds-tab-btn:hover { color: var(--text, #e6ecf5); } .ds-tab-btn:focus-visible { outline: 2px solid var(--accent, #7dcfff); outline-offset: 2px; } .ds-tab-active { background: color-mix(in srgb, var(--accent, #7dcfff) 16%, transparent); color: var(--accent, #7dcfff); font-weight: 600; }"
+    },
+    {
+      "name": "Interactive Tool Call Card",
+      "kind": "card",
+      "refersTo": "tool-card",
+      "description": "Collapsible transcript record showing tool glyph, summary, and completion status.",
+      "html": "<div class=\"ds-tool-card\"><button class=\"ds-tool-head\" type=\"button\"><span class=\"ds-tool-glyph\">●</span><span class=\"ds-tool-name\">read_file</span><span class=\"ds-tool-summary\">cloudflare/src/worker.ts</span><span class=\"ds-tool-status\">12ms</span></button></div>",
+      "css": ".ds-tool-card { font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); font-size: 13px; border: 1px solid color-mix(in srgb, var(--border, #2c3647) 78%, transparent); border-radius: 7px; background: color-mix(in srgb, var(--surface, #171d27) 55%, transparent); overflow: hidden; } .ds-tool-head { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 10px; text-align: left; background: transparent; border: 0; cursor: pointer; transition: background 0.12s ease; } .ds-tool-head:hover { background: color-mix(in srgb, var(--accent, #7dcfff) 6%, transparent); } .ds-tool-head:focus-visible { outline: 2px solid var(--accent, #7dcfff); outline-offset: -2px; } .ds-tool-glyph, .ds-tool-name { color: var(--sage, #8bd59c); font-weight: 600; } .ds-tool-summary { color: var(--muted, #9eaabd); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ds-tool-status { color: var(--sage, #8bd59c); font-size: 11.5px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Coastal Instrument",
+    "overview": "`tern` is built like a calibrated maritime instrument rather than a marketing dashboard. Every web surface — the local `tern serve` workbench, the experimental Cloudflare/WASM browser edition, and the public installer page — shares an ocean-slate palette, hairline structural framing, and monospace discipline that keep diffs, tool calls, and telemetry immediately legible at rest and during streaming turns.\n\nThe system rejects heavy SaaS chrome: no neon glows, no gradient hero blobs, no decorative stock photography, and no oversized marketing cards. Color is rationed as signal — cyan marks active focus and prompt affordances, teal marks links and tool invocations, sage confirms completion, amber warns or marks active streaming, coral flags errors or destructive modes, and violet isolates model reasoning.",
+    "keyCharacteristics": [
+      "Dark-first ocean-slate canvas (`#11151c`) with a calibrated light theme (`[data-theme=\"light\"]`) declared inside `@layer tern-tokens` so user `theme.css` overrides always win cleanly.",
+      "Monospace-first operational density (`13.5px` base, `1.55` line height) across workbench surfaces, with system sans-serif reserved for editorial prose on `docs/index.html`.",
+      "Flat, hairline-framed panes (`1px solid var(--border)`) by default, reserving deep ambient elevation exclusively for modals, overlays, and slide-over mobile drawers.",
+      "Zero-dependency static HTML/CSS/JS implementation with native `color-mix()` tints instead of heavy theme frameworks."
+    ],
+    "rules": [
+      {
+        "name": "The Cascade Layer Rule",
+        "body": "All built-in Coastal-Tern tokens live inside `@layer tern-tokens` (above `@layer tern-wasm-base`), so unlayered user `~/.config/tern/theme.css` or `.tern/theme.css` overrides always win without `!important`.",
+        "section": "colors"
+      },
+      {
+        "name": "The Signal-Only Accent Rule",
+        "body": "Never flood large surfaces with saturated fills; keep semantic accents to borders, glyphs, text, and subtle `color-mix()` washes (`6%`–`22%` opacity) so status shifts remain unmistakable.",
+        "section": "colors"
+      },
+      {
+        "name": "The Flat Pane Rule",
+        "body": "Never add drop shadows to resting cards, tool blocks, sidebars, or buttons; reserve `--shadow` strictly for modal dialogs, auth overlays, and open mobile drawers.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do declare and reference Coastal-Tern CSS variables inside `@layer tern-tokens` so user `theme.css` overrides work automatically across light and dark modes.",
+      "Do use `color-mix(in srgb, var(--token) <pct>%, transparent)` for hover washes, focus rings, and state tints instead of hardcoding new hex values.",
+      "Do keep workbench interfaces monospace (`--mono`, `13.5px` base) with `1px` hairline borders and flat resting panes.",
+      "Do reserve `--shadow` strictly for modals, auth overlays, and open mobile drawers.",
+      "Do keep all web UIs zero-dependency static HTML/CSS/JS with visible `2px solid var(--accent)` `:focus-visible` outlines."
+    ],
+    "donts": [
+      "Don't introduce neon glows, gradient hero blobs, decorative stock photos, or oversized SaaS marketing cards.",
+      "Don't add React, Tailwind, or a JS bundler build step to `cloudflare/public/`, `crates/tern-serve/src/ui.html`, or `docs/index.html`.",
+      "Don't use saturated solid fills for routine secondary actions when a border + semantic text + `8%`–`12%` hover wash communicates the intent cleanly.",
+      "Don't drop mobile `#input` font size below `16px` at `<=900px` (prevents iOS viewport auto-zoom)."
+    ]
+  }
+}
