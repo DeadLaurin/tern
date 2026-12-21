@@ -27,7 +27,7 @@ A single-binary, pure-Rust coding agent (`3.71 ms` startup, `12.21 MiB` binary, 
 - **Surfaces in this repository:**
   - Native CLI / two-pane TUI (`crates/tern-tui`, `crates/tern-cli`)
   - Local `axum`/`tokio` web workbench (`crates/tern-serve/src/ui.html`, served on `127.0.0.1:7433`)
-  - Experimental browser-hosted Rust/WASM + Cloudflare Workers web edition (`cloudflare/public/`, `cloudflare/src/worker.ts`, `crates/tern-wasm`)
+  - Experimental browser-hosted Rust/WASM + Cloudflare Workers web edition (`cloudflare/public/`, `cloudflare/src/worker.ts`, `cloudflare/wasm/` — self-contained Cargo workspace)
   - Public website and install scripts (`docs/index.html`, `docs/USE_CASES.md`, `tern.disgusting.work`)
 - **Adjacent tools & workflows:** DeepSeek, Anthropic, OpenRouter, OpenAI, Gemini, xAI, Ollama/LM Studio, T3 Code / ACP hosts, Git/GitHub, Cloudflare Workers (`wrangler`), and browser `localStorage` + `.zip` archive workflows.
 

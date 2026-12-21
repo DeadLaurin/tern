@@ -7,11 +7,14 @@
 > - APIs, Worker routes, storage format, and auth behavior **may change before graduation** to `main`.
 > - See the [repository README](../README.md) or [`main`](https://github.com/DeadLaurin/tern/tree/main) for the stable native CLI / TUI / `tern serve` / ACP edition (`v1.0.1`).
 
-Browser-hosted deployment of **tern** powered by a Rust/WebAssembly agent core (`crates/tern-wasm`) and a zero-dependency Cloudflare Workers backend (`src/worker.ts`) with Static Assets.
+Browser-hosted deployment of **tern** powered by a Rust/WebAssembly agent core (`wasm/`, crate `tern-wasm`) and a zero-dependency Cloudflare Workers backend (`src/worker.ts`) with Static Assets.
+
+This edition is **self-contained under `cloudflare/`**: `cloudflare/Cargo.toml` is its own two-member Cargo workspace (for the WASM engine), independent of the native TUI/GUI workspace at the repository root. Nothing in the native `crates/tern-*` build depends on it.
 
 ## Architecture
 
 - **Browser (Rust/WASM + Static Assets)**: The UI and agent engine run locally in the browser from `public/` (with compiled WASM bindings in `public/pkg/`). The workspace is virtual (in-browser memory + `localStorage`), not the local filesystem.
+- **WASM engine (`wasm/`)**: Pure-Rust `tern-wasm` crate exposing `TernEngine` through `wasm-bindgen`. It owns its default CSS tokens (`wasm/src/theme.rs`) and compiles with no dependency on the native TUI/GUI workspace.
 - **Cloudflare Worker (`src/worker.ts`)**:
   - Serves static assets from `env.ASSETS` with SPA fallback and strict security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`).
   - `GET /api/health` — reports runtime status and which providers have server-side fallback keys configured (booleans only; never returns secrets). When auth is enabled and the caller is signed out, the `server_keys` object is redacted.
@@ -35,12 +38,17 @@ Browser-hosted deployment of **tern** powered by a Rust/WebAssembly agent core (
 
 ## Local Development
 
+Get the experimental branch and run the Cloudflare edition locally:
+
 ```bash
-cd cloudflare
+git clone -b exp/wasm-cloudflare https://github.com/DeadLaurin/tern.git
+cd tern/cloudflare
 npm install
 npm run build:wasm
 npm run dev
 ```
+
+`npm run dev` serves the browser UI at <http://localhost:8787>. `npm run build:wasm` builds the self-contained workspace at `cloudflare/Cargo.toml` and writes bindings to `public/pkg/`.
 
 For local server-side keys or auth configuration during development, create an untracked `.dev.vars` file (ignored by `.gitignore`). For example:
 
