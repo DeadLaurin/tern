@@ -2599,23 +2599,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tern-wasm"
-version = "1.0.1"
-dependencies = [
- "flate2",
- "globset",
- "hex",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tern-theme",
- "url",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "tern-web"
 version = "1.0.1"
 dependencies = [

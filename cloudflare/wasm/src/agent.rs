@@ -247,7 +247,7 @@ impl TernEngine {
 
     /// Returns tern's canonical CSS custom-property theme (`"dark"` or `"light"`).
     pub fn default_theme_css(base: &str) -> String {
-        tern_theme::default_css(base)
+        crate::theme::default_css(base)
     }
 
     /// Returns the crate version string.
@@ -1031,7 +1031,7 @@ impl TernEngine {
     }
 
     fn export_html(&self) -> String {
-        let theme_css = tern_theme::default_css(&self.config.theme);
+        let theme_css = crate::theme::default_css(&self.config.theme);
         let mut out = String::new();
         out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n");
         out.push_str(

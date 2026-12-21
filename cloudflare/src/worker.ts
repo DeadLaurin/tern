@@ -295,7 +295,7 @@ async function readJsonBody<T>(request: Request): Promise<{ ok: true; data: T } 
     if (truncated) {
       return { ok: false, response: errorResponse("Request body too large.", 413) };
     }
-    text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes);
   } catch {
     return { ok: false, response: errorResponse("Failed to read request body.", 400) };
   }
@@ -1268,7 +1268,7 @@ function handleAuthLogout(request: Request, _env: Env): Response {
 // Route handlers
 // ---------------------------------------------------------------------------
 
-function handleHealth(request: Request, env: Env, authenticated: boolean): Response {
+function handleHealth(env: Env, authenticated: boolean): Response {
   const enabled = isAuthEnabled(env);
   const hideKeys = enabled && !authenticated;
   const keyState = (provider: BuiltinProvider): boolean =>
@@ -1397,7 +1397,7 @@ async function handleProxyChat(request: Request, env: Env): Promise<Response> {
 
   if (!upstream.ok) {
     const { bytes } = await readStreamLimited(upstream.body, MAX_ERROR_BODY_BYTES);
-    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes).trim();
+    const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes).trim();
     const extra: Record<string, string> = {};
     const retryAfter = upstream.headers.get("retry-after");
     if (retryAfter) extra["Retry-After"] = retryAfter;
@@ -1504,7 +1504,7 @@ async function handleProxyModels(request: Request, env: Env): Promise<Response> 
   }
 
   const { bytes } = await readStreamLimited(upstream.body, MAX_MODELS_BODY_BYTES);
-  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes).trim();
+  const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes).trim();
 
   if (!upstream.ok) {
     if (text) {
@@ -1618,7 +1618,7 @@ async function handleProxyFetch(request: Request): Promise<Response> {
   }
 
   const { bytes, truncated: byteTruncated } = await readStreamLimited(upstream.body, MAX_FETCH_BYTES);
-  const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  const decoded = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes);
 
   const isHtml = mediaType === "text/html" || mediaType === "application/xhtml+xml";
   const processed = isHtml ? stripHtmlToText(decoded) : decoded;
@@ -1675,7 +1675,7 @@ const worker: ExportedHandler<Env> = {
         return errorResponse("Method not allowed.", 405, { Allow: "GET" });
       }
       const authenticated = await isAuthenticated(request, env);
-      return handleHealth(request, env, authenticated);
+      return handleHealth(env, authenticated);
     }
 
     if (pathname === "/api/auth/status") {

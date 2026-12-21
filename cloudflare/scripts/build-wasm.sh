@@ -3,10 +3,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLOUDFLARE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="$(cd "${CLOUDFLARE_DIR}/.." && pwd)"
 
 TARGET="wasm32-unknown-unknown"
-WASM_INPUT="${REPO_ROOT}/target/${TARGET}/release/tern_wasm.wasm"
+WASM_INPUT="${CLOUDFLARE_DIR}/target/${TARGET}/release/tern_wasm.wasm"
 OUT_DIR="${CLOUDFLARE_DIR}/public/pkg"
 WASM_OUT="${OUT_DIR}/tern_wasm_bg.wasm"
 
@@ -20,9 +19,9 @@ if ! command -v wasm-bindgen >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Building tern-wasm (${TARGET}, release)..."
+echo "==> Building tern-wasm (${TARGET}, release) in cloudflare/ workspace..."
 (
-  cd "${REPO_ROOT}"
+  cd "${CLOUDFLARE_DIR}"
   cargo build -p tern-wasm --target "${TARGET}" --release
 )
 

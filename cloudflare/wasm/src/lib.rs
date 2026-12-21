@@ -9,6 +9,7 @@
 
 pub mod agent;
 pub mod protocol;
+pub mod theme;
 pub mod tools;
 pub mod vfs;
 

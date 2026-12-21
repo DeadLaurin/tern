@@ -8,7 +8,6 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-tern-theme.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 globset.workspace = true
