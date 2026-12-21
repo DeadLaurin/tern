@@ -46,7 +46,7 @@ const FALLBACK_SLASH_COMMANDS = [
   { name: "/export", description: "Export transcript (/export md | html)" },
   { name: "/stats", description: "Open SVG token & cost telemetry modal" },
   { name: "/sessions", description: "Manage saved browser sessions" },
-  { name: "/files", description: "Toggle the Virtual Workspace Explorer rail" },
+  { name: "/files", description: "Toggle the workspace files rail" },
   { name: "/template", description: "Switch starter workspace template (/template <id>)" },
   { name: "/download", description: "Download virtual workspace as tern-workspace.zip" },
 ];
@@ -146,6 +146,10 @@ function escapeHtml(text) {
     .replace(/'/g, "&#39;");
 }
 
+function iconSvg(name, cls = "") {
+  return `<svg class="icon${cls ? ` ${cls}` : ""}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+}
+
 function formatBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
@@ -207,11 +211,12 @@ function applyTheme(theme) {
     } catch (_) {}
   }
   const btn = $("btnToggleTheme");
-  if (btn) btn.textContent = normalized === "light" ? "Theme: Light" : "Theme: Dark";
+  if (btn) btn.textContent = normalized === "light" ? "Theme: light" : "Theme: dark";
+  const themeIcon = iconSvg(normalized === "light" ? "sun" : "moon");
   const topBtn = $("btnTopTheme");
-  if (topBtn) topBtn.innerHTML = `<span aria-hidden="true">${normalized === "light" ? "☀" : "◐"}</span>`;
+  if (topBtn) topBtn.innerHTML = themeIcon;
   const mobThemeBtn = $("mobThemeBtn");
-  if (mobThemeBtn) mobThemeBtn.innerHTML = `<span class="icon-glyph" aria-hidden="true">${normalized === "light" ? "☀" : "◐"}</span>`;
+  if (mobThemeBtn) mobThemeBtn.innerHTML = themeIcon;
 }
 
 function toggleTheme() {
@@ -675,15 +680,15 @@ function renderAllControlsAndStatus() {
   const badge = $("keyStatusBadge");
   const dot = $("topKeyDot");
   if (localKey) {
-    badge.textContent = "Local key set";
+    badge.textContent = "Saved in browser";
     badge.className = "key-badge local";
     dot.className = "key-dot ok";
   } else if (serverKey) {
-    badge.textContent = "Cloudflare demo key";
+    badge.textContent = "Server demo key";
     badge.className = "key-badge demo";
     dot.className = "key-dot demo";
   } else {
-    badge.textContent = "Key required";
+    badge.textContent = "Key needed";
     badge.className = "key-badge required";
     dot.className = "key-dot missing";
   }
@@ -703,12 +708,12 @@ function renderAllControlsAndStatus() {
   if (readiness && readinessText && readinessBtn) {
     if (!localKey && !serverKey) {
       readiness.classList.remove("hidden");
-      readinessText.textContent = `No API key configured for ${providerId} — Add a key to start`;
+      readinessText.textContent = `No API key for ${providerId} — add a key to start`;
       readinessBtn.classList.remove("hidden");
-      readinessBtn.textContent = "Add a key";
+      readinessBtn.textContent = "Add key";
     } else if (!localKey && serverKey) {
       readiness.classList.remove("hidden");
-      readinessText.textContent = "Using Cloudflare demo key";
+      readinessText.textContent = "Using server demo key";
       readinessBtn.classList.add("hidden");
     } else {
       readiness.classList.add("hidden");
@@ -811,21 +816,20 @@ function renderTodos() {
   countEl.textContent = String(items.length);
 
   if (items.length === 0) {
-    listEl.innerHTML = `<div class="sb-empty">No active tasks yet.</div>`;
+    listEl.innerHTML = `<div class="sb-empty">No active tasks</div>`;
     return;
   }
 
   listEl.innerHTML = items
     .map((item) => {
       const st = String(item.status || "pending").toLowerCase();
-      const mark =
-        st === "completed" || st === "done"
-          ? "✓"
-          : st === "in_progress" || st === "running"
-            ? "◐"
-            : "○";
+      const done = st === "completed" || st === "done";
+      const running = st === "in_progress" || st === "running";
+      const mark = done
+        ? `<span class="todo-mark done">${iconSvg("check")}</span>`
+        : `<span class="todo-mark${running ? " running" : ""}" aria-hidden="true"></span>`;
       const text = item.content || item.text || item.title || "";
-      return `<div class="todo-item ${escapeHtml(st)}"><span class="todo-mark">${mark}</span><span>${escapeHtml(text)}</span></div>`;
+      return `<div class="todo-item ${escapeHtml(st)}">${mark}<span>${escapeHtml(text)}</span></div>`;
     })
     .join("");
 }
@@ -864,15 +868,8 @@ function refreshWorkspaceFiles() {
   renderWorkspaceTree();
 }
 
-function fileIconForPath(path) {
-  const ext = path.split(".").pop()?.toLowerCase() || "";
-  if (["ts", "tsx", "js", "jsx", "mjs"].includes(ext)) return "◈";
-  if (["rs"].includes(ext)) return "⚙";
-  if (["py"].includes(ext)) return "◇";
-  if (["json", "toml", "yaml", "yml"].includes(ext)) return "◫";
-  if (["html", "css", "svg"].includes(ext)) return "◎";
-  if (["md", "txt"].includes(ext)) return "≡";
-  return "·";
+function fileIconForPath() {
+  return iconSvg("file");
 }
 
 function buildTreeStructure(files) {
@@ -908,15 +905,15 @@ function renderWorkspaceTree() {
   );
 
   const tpl = state.templates.find((t) => t.id === state.currentTemplateId);
-  const tplLabel = tpl ? tpl.name : "Virtual VFS";
+  const tplLabel = tpl ? tpl.name : "Workspace";
   $("wWorkspaceBadge").textContent = `${count} ${count === 1 ? "file" : "files"} · ${tplLabel}`;
 
   const modBadge = $("wsModifiedBadge");
   if (dirtyCount > 0) {
-    modBadge.textContent = `${dirtyCount} modified ${dirtyCount === 1 ? "file" : "files"}`;
+    modBadge.textContent = `${dirtyCount} ${dirtyCount === 1 ? "file" : "files"} changed`;
     modBadge.classList.add("dirty");
   } else {
-    modBadge.textContent = "No template diffs";
+    modBadge.textContent = "No changes";
     modBadge.classList.remove("dirty");
   }
 
@@ -935,8 +932,8 @@ function renderWorkspaceTree() {
       const fullDir = prefix ? `${prefix}/${dirName}` : dirName;
       const collapsed = state.collapsedDirs.has(fullDir);
       rows.push(
-        `<button class="tree-dir-btn" type="button" data-dir="${escapeHtml(fullDir)}" style="padding-left:${6 + depth * 12}px" aria-expanded="${!collapsed}">` +
-          `<span class="tree-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>` +
+        `<button class="tree-dir-btn" type="button" data-dir="${escapeHtml(fullDir)}" style="padding-left:${8 + depth * 12}px" aria-expanded="${!collapsed}">` +
+          `<span class="tree-caret${collapsed ? " collapsed" : ""}" aria-hidden="true"></span>` +
           `<span class="tree-name">${escapeHtml(dirName)}/</span>` +
           `</button>`,
       );
@@ -949,7 +946,7 @@ function renderWorkspaceTree() {
     for (const file of sortedFiles) {
       const dirty = file.modified || file.created;
       rows.push(
-        `<button class="tree-file-btn" type="button" data-file="${escapeHtml(file.path)}" style="padding-left:${18 + depth * 12}px" title="${escapeHtml(file.path)}">` +
+        `<button class="tree-file-btn" type="button" data-file="${escapeHtml(file.path)}" style="padding-left:${24 + depth * 12}px" title="${escapeHtml(file.path)}">` +
           `<span class="tree-icon" aria-hidden="true">${fileIconForPath(file.path)}</span>` +
           `<span class="tree-name">${escapeHtml(file.name)}</span>` +
           (dirty ? `<span class="tree-mod-dot" title="Modified"></span>` : "") +
@@ -1384,10 +1381,10 @@ function createToolCard(name, summary, status = "running") {
   headBtn.type = "button";
   headBtn.className = "tool-head";
   headBtn.innerHTML =
-    `<span class="tool-glyph">⚙</span>` +
+    `${iconSvg("tool", "tool-glyph")}` +
     `<span class="tool-name">${escapeHtml(name)}</span>` +
     `<span class="tool-summary">${escapeHtml(summary)}</span>` +
-    `<span class="tool-status">${status === "running" ? '<span class="tool-spin"></span> running' : status === "error" ? "✗ error" : "✓"}</span>`;
+    `<span class="tool-status">${status === "running" ? '<span class="tool-spin"></span> running' : status === "error" ? "error" : "done"}</span>`;
 
   const body = document.createElement("div");
   body.className = "tool-body hidden";
@@ -1407,7 +1404,7 @@ function createToolCard(name, summary, status = "running") {
       card.className = `entry entry-tool ${isError ? "error" : "done"}`;
       const statusEl = headBtn.querySelector(".tool-status");
       if (statusEl) {
-        statusEl.textContent = isError ? "✗ error" : "✓";
+        statusEl.textContent = isError ? "error" : "done";
       }
       let bodyHtml = "";
       if (diff && diff.trim()) {
@@ -1586,8 +1583,8 @@ function requestUserApproval(toolName, argsObj, diffText = "") {
     state.approvalReturnFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const banner = $("approval");
-    const titleEl = $("apprTitle");
-    if (titleEl) titleEl.textContent = `⚠ Approval required · ${toolName}`;
+    const titleTextEl = $("apprTitleText");
+    if (titleTextEl) titleTextEl.textContent = `Approval required · ${toolName}`;
     $("apprDetail").textContent = summarizeToolArgs(toolName, argsObj) || JSON.stringify(argsObj || {});
     $("apprReason").textContent =
       state.config.permission_mode === "ask"
@@ -2112,7 +2109,7 @@ function clearComposerInput(expectedText = null) {
 
 async function sendUserMessage(rawText) {
   if (!state.wasmReady || !state.engine) {
-    showToast("WASM engine is not initialized yet.", "err");
+    showToast("Engine is not ready yet.", "err");
     return;
   }
 
@@ -2487,7 +2484,7 @@ function updateSlashMenu() {
       const active = idx === state.slashIndex ? " active" : "";
       return (
         `<div class="slash-row${active}" id="slash-opt-${idx}" data-slash-idx="${idx}" role="option" aria-selected="${idx === state.slashIndex}">` +
-        `<span class="slash-marker" aria-hidden="true">${idx === state.slashIndex ? "▸" : ""}</span>` +
+        `<span class="slash-marker" aria-hidden="true"></span>` +
         `<span class="slash-cmd">${escapeHtml(name)}</span>` +
         `<span class="slash-desc">${escapeHtml(cmd.description || "")}</span>` +
         `</div>`
@@ -3019,7 +3016,6 @@ function renderProviderModal() {
       `<div class="provider-badges">` +
       (hasLocal ? `<span class="mini-tag local">Saved</span>` : "") +
       (hasDemo ? `<span class="mini-tag demo">Demo ready</span>` : "") +
-      (!hasLocal && !hasDemo ? `<span class="mini-tag">Key needed</span>` : "") +
       `</div></button>`
     );
   };
@@ -3158,26 +3154,26 @@ function openStatsModal() {
 
   $("statsRings").innerHTML =
     `<div class="ring-card">${buildSvgRing(m.contextPct, m.contextPct >= 80 ? "--amber" : "--sage")}` +
-    `<div><div class="ring-title">Context Window</div><div class="ring-sub">${formatNumber(m.contextUsed)} / ${formatNumber(m.contextLimit)} tokens</div></div></div>` +
+    `<div><div class="ring-title">Context window</div><div class="ring-sub">${formatNumber(m.contextUsed)} / ${formatNumber(m.contextLimit)} tokens</div></div></div>` +
     `<div class="ring-card">${buildSvgRing(m.cacheHitPct, "--accent")}` +
-    `<div><div class="ring-title">Prompt Cache Hit</div><div class="ring-sub">${formatNumber(m.cachedTokens)} cached tokens</div></div></div>`;
+    `<div><div class="ring-title">Prompt cache hit</div><div class="ring-sub">${formatNumber(m.cachedTokens)} cached tokens</div></div></div>`;
 
   $("statsKpis").innerHTML =
-    `<div class="kpi-card"><div class="kpi-label">Total Tokens</div><div class="kpi-value">${formatNumber(m.totalTokens)}</div></div>` +
-    `<div class="kpi-card"><div class="kpi-label">Est. Cost</div><div class="kpi-value accent">${formatUsd(m.costUsd)}</div></div>` +
+    `<div class="kpi-card"><div class="kpi-label">Total tokens</div><div class="kpi-value">${formatNumber(m.totalTokens)}</div></div>` +
+    `<div class="kpi-card"><div class="kpi-label">Est. cost</div><div class="kpi-value accent">${formatUsd(m.costUsd)}</div></div>` +
     `<div class="kpi-card"><div class="kpi-label">Turns</div><div class="kpi-value sage">${m.turns}</div></div>` +
-    `<div class="kpi-card"><div class="kpi-label">Tool Calls</div><div class="kpi-value blue">${m.toolCalls}</div></div>`;
+    `<div class="kpi-card"><div class="kpi-label">Tool calls</div><div class="kpi-value blue">${m.toolCalls}</div></div>`;
 
   const maxTok = Math.max(1, m.promptTokens, m.cachedTokens, m.completionTokens, m.reasoningTokens);
   const bars = [
-    { label: "Prompt / Input", val: m.promptTokens, cls: "blue" },
-    { label: "Prompt Cache Hits", val: m.cachedTokens, cls: "reasoning" },
-    { label: "Completion / Output", val: m.completionTokens, cls: "sage" },
-    { label: "Reasoning Tokens", val: m.reasoningTokens, cls: "amber" },
+    { label: "Prompt input", val: m.promptTokens, cls: "blue" },
+    { label: "Prompt cache hits", val: m.cachedTokens, cls: "reasoning" },
+    { label: "Completion output", val: m.completionTokens, cls: "sage" },
+    { label: "Reasoning tokens", val: m.reasoningTokens, cls: "amber" },
   ];
 
   $("statsBreakdown").innerHTML =
-    `<div class="sb-head">TOKEN BREAKDOWN</div>` +
+    `<div class="sb-head">Token breakdown</div>` +
     bars
       .map((b) => {
         const w = b.val > 0 ? Math.max(2, (b.val / maxTok) * 100) : 0;
@@ -3469,7 +3465,7 @@ function renderAttachmentBar() {
       (att, idx) =>
         `<span class="attach-chip"><img src="${escapeHtml(att.dataUrl)}" alt="">` +
         `<span>${escapeHtml(att.name)}</span>` +
-        `<button type="button" data-rm-attach="${idx}" aria-label="Remove attachment">✕</button></span>`,
+        `<button type="button" data-rm-attach="${idx}" aria-label="Remove attachment">${iconSvg("x")}</button></span>`,
     )
     .join("");
 }
@@ -3635,11 +3631,27 @@ function wireEvents() {
     autoResizeInput();
     $("input").focus();
   });
-  $("btnWelcomeStart").addEventListener("click", () => {
+  $("btnWelcomeStart").addEventListener("click", async () => {
     const prompt = $("btnWelcomeStart").dataset.prompt || "";
-    $("input").value = prompt;
+    const inputEl = $("input");
+    const current = inputEl.value.trim();
+    if (current && current !== prompt) {
+      const ok = await openConfirmDialog({
+        title: "Replace draft?",
+        message: "Your current message will be replaced with the starter prompt.",
+        confirmLabel: "Replace",
+      });
+      if (!ok) return;
+    }
+    inputEl.value = prompt;
     autoResizeInput();
-    $("input").focus();
+    inputEl.focus();
+    const providerId = state.config.provider;
+    if (getProviderKey(providerId) || hasServerKey(providerId)) {
+      await sendUserMessage(prompt);
+    } else {
+      showToast("Add a key to run this prompt", "warn");
+    }
   });
 
   // Copy code button delegation inside transcript
@@ -3919,12 +3931,12 @@ function wireEvents() {
     statusEl.textContent = "Fetching…";
     try {
       const models = await fetchModelsForProvider(id, { key, baseUrl });
-      statusEl.textContent = `✓ Found ${models.length} models`;
+      statusEl.textContent = `Found ${models.length} models`;
     } catch (err) {
-      statusEl.textContent = `✗ ${err.message}`;
+      statusEl.textContent = `${err.message}`;
     } finally {
       btn.disabled = false;
-      btn.textContent = "Fetch Models";
+      btn.textContent = "Fetch models";
     }
   });
   $("btnApplyProvider").addEventListener("click", () => {
@@ -4181,7 +4193,7 @@ function setEngineReadyUi(ready) {
   if (input) {
     input.disabled = !ready;
     input.placeholder = ready
-      ? "Ask tern to read, edit, or build in your virtual workspace… (type / for commands)"
+      ? "Ask tern to read, edit, or build…"
       : "Engine not ready…";
     if (ready) input.removeAttribute("aria-disabled");
     else input.setAttribute("aria-disabled", "true");
@@ -4199,10 +4211,10 @@ function renderBootError(err) {
   panel.setAttribute("role", "alert");
   const detail = String(err && err.stack ? err.stack : err?.message || err || "Unknown error");
   panel.innerHTML =
-    `<h2>tern couldn't start</h2>` +
-    `<p>The in-browser coding engine failed to load, so chat is paused. Check your connection and reload the page to try again.</p>` +
-    `<button type="button" class="cli-btn ok" id="bootReloadBtn">Reload</button>` +
-    `<details><summary>Technical details</summary><pre>${escapeHtml(detail)}</pre></details>`;
+    `<h2 class="boot-error-title">tern couldn't start</h2>` +
+    `<p class="boot-error-msg">The in-browser coding engine failed to load, so chat is paused. Check your connection and reload the page to try again.</p>` +
+    `<div class="boot-error-actions"><button type="button" class="cli-btn ok" id="bootReloadBtn">Reload</button></div>` +
+    `<details><summary>Technical details</summary><pre class="boot-error-details">${escapeHtml(detail)}</pre></details>`;
   const transcript = $("transcript");
   if (transcript && transcript.parentNode === main) main.insertBefore(panel, transcript);
   else main.appendChild(panel);
@@ -4210,7 +4222,7 @@ function renderBootError(err) {
   if (reloadBtn) reloadBtn.addEventListener("click", () => location.reload());
   const rt = $("stRuntime");
   if (rt) {
-    rt.textContent = "WASM unavailable";
+    rt.textContent = "Engine unavailable";
     rt.classList.add("err");
   }
   $("liveStatus").textContent = "Engine failed to load. Reload to try again.";
@@ -4260,9 +4272,9 @@ async function initializeApp() {
 
     $("wVer").textContent = `v${state.version}`;
     $("mobVer").textContent = `v${state.version}`;
-    $("stRuntime").textContent = `WASM v${state.version}`;
+    $("stRuntime").textContent = `Browser v${state.version}`;
     $("stRuntime").classList.remove("err");
-    $("wRuntimeBadge").textContent = `Rust/WASM v${state.version}`;
+    $("wRuntimeBadge").textContent = `Browser engine v${state.version}`;
 
     // Restore last active session or initialize a fresh starter template
     let savedActiveId = null;

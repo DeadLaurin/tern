@@ -26,24 +26,24 @@ typography:
   display:
     fontFamily: "ui-monospace, \"SF Mono\", Menlo, Monaco, Consolas, \"Liberation Mono\", monospace"
     fontSize: "2rem"
-    fontWeight: 600
+    fontWeight: 500
     lineHeight: 1.2
     letterSpacing: "-0.03em"
   headline:
     fontFamily: "ui-monospace, \"SF Mono\", Menlo, Monaco, Consolas, \"Liberation Mono\", monospace"
-    fontSize: "0.96rem"
-    fontWeight: 600
+    fontSize: "1rem"
+    fontWeight: 500
     lineHeight: 1.4
     letterSpacing: "0em"
   title:
     fontFamily: "ui-monospace, \"SF Mono\", Menlo, Monaco, Consolas, \"Liberation Mono\", monospace"
-    fontSize: "0.8rem"
+    fontSize: "12px"
     fontWeight: 500
     lineHeight: 1.4
-    letterSpacing: "0.14em"
+    letterSpacing: "0em"
   body:
     fontFamily: "ui-monospace, \"SF Mono\", Menlo, Monaco, Consolas, \"Liberation Mono\", monospace"
-    fontSize: "13.5px"
+    fontSize: "13px"
     fontWeight: 400
     lineHeight: 1.55
     letterSpacing: "0em"
@@ -55,82 +55,81 @@ typography:
     letterSpacing: "0em"
   label:
     fontFamily: "ui-monospace, \"SF Mono\", Menlo, Monaco, Consolas, \"Liberation Mono\", monospace"
-    fontSize: "0.82em"
-    fontWeight: 600
-    lineHeight: 1.35
-    letterSpacing: "0.09em"
+    fontSize: "12px"
+    fontWeight: 500
+    lineHeight: 1.4
+    letterSpacing: "0em"
 rounded:
-  xs: "5px"
+  xs: "4px"
   sm: "6px"
-  tool: "7px"
+  tool: "8px"
   md: "8px"
-  composer: "9px"
+  composer: "10px"
   lg: "10px"
   xl: "12px"
-  pill: "999px"
 spacing:
   2xs: "4px"
-  xs: "6px"
-  sm: "8px"
-  md: "10px"
-  lg: "14px"
+  xs: "8px"
+  sm: "12px"
+  md: "16px"
+  lg: "20px"
   xl: "24px"
 components:
   button-cli:
-    backgroundColor: "{colors.deep-pelagic}"
+    backgroundColor: "transparent"
     textColor: "{colors.pebble-muted}"
-    rounded: "{rounded.sm}"
-    padding: "4px 11px"
+    rounded: "{rounded.md}"
+    padding: "6px 12px"
   button-cli-ok:
-    backgroundColor: "{colors.deep-pelagic}"
-    textColor: "{colors.seafoam-sage}"
-    rounded: "{rounded.sm}"
-    padding: "4px 11px"
+    backgroundColor: "{colors.sea-spray-cyan}"
+    textColor: "{colors.deep-pelagic}"
+    rounded: "{rounded.md}"
+    padding: "6px 12px"
   button-cli-warn:
-    backgroundColor: "{colors.deep-pelagic}"
+    backgroundColor: "transparent"
     textColor: "{colors.lighthouse-amber}"
-    rounded: "{rounded.sm}"
-    padding: "4px 11px"
+    rounded: "{rounded.md}"
+    padding: "6px 12px"
   button-cli-no:
-    backgroundColor: "{colors.deep-pelagic}"
+    backgroundColor: "transparent"
     textColor: "{colors.coral-reef}"
-    rounded: "{rounded.sm}"
-    padding: "4px 11px"
+    rounded: "{rounded.md}"
+    padding: "6px 12px"
   composer-send:
-    backgroundColor: "{colors.harbor-slate}"
-    textColor: "{colors.sea-spray-cyan}"
-    rounded: "{rounded.xs}"
-    padding: "2px 8px"
+    backgroundColor: "{colors.sea-spray-cyan}"
+    textColor: "{colors.deep-pelagic}"
+    rounded: "{rounded.sm}"
+    padding: "2px 10px"
   composer-stop:
-    backgroundColor: "{colors.harbor-slate}"
+    backgroundColor: "transparent"
     textColor: "{colors.lighthouse-amber}"
-    rounded: "{rounded.xs}"
-    padding: "2px 8px"
+    rounded: "{rounded.sm}"
+    padding: "2px 10px"
   pill-count:
-    backgroundColor: "{colors.harbor-slate}"
-    textColor: "{colors.pebble-muted}"
-    rounded: "{rounded.pill}"
-    padding: "0 6px"
+    backgroundColor: "transparent"
+    textColor: "{colors.fog-dim}"
+    rounded: "0"
+    padding: "0"
   pill-experimental:
-    backgroundColor: "{colors.harbor-slate}"
-    textColor: "{colors.lighthouse-amber}"
-    rounded: "{rounded.pill}"
-    padding: "1px 7px"
+    backgroundColor: "transparent"
+    textColor: "{colors.fog-dim}"
+    rounded: "0"
+    padding: "0"
   tool-card:
     backgroundColor: "{colors.harbor-slate}"
     textColor: "{colors.mist-white}"
     rounded: "{rounded.tool}"
-    padding: "6px 10px"
+    padding: "6px 12px"
   input-field:
     backgroundColor: "{colors.harbor-slate}"
     textColor: "{colors.mist-white}"
-    rounded: "{rounded.sm}"
-    padding: "7px 10px"
+    rounded: "{rounded.md}"
+    padding: "8px 10px"
   tab-active:
     backgroundColor: "{colors.hull-slate}"
-    textColor: "{colors.sea-spray-cyan}"
-    rounded: "{rounded.xs}"
-    padding: "3px 10px"
+    textColor: "{colors.mist-white}"
+    rounded: "{rounded.sm}"
+    padding: "4px 10px"
   modal-card:
     backgroundColor: "{colors.deep-pelagic}"
     textColor: "{colors.mist-white}"
@@ -146,11 +145,11 @@ components:
 
 `tern` is built like a calibrated maritime instrument rather than a marketing dashboard. Every web surface — the local `tern serve` workbench, the experimental Cloudflare/WASM browser edition, and the public installer page — shares an ocean-slate palette, hairline structural framing, and monospace discipline that keep diffs, tool calls, and telemetry immediately legible at rest and during streaming turns.
 
-The system rejects heavy SaaS chrome: no neon glows, no gradient hero blobs, no decorative stock photography, and no oversized marketing cards. Color is rationed as signal — cyan marks active focus and prompt affordances, teal marks links and tool invocations, sage confirms completion, amber warns or marks active streaming, coral flags errors or destructive modes, and violet isolates model reasoning.
+The system rejects heavy SaaS chrome: no neon glows, no gradient hero blobs, no decorative stock photography, and no oversized marketing cards. Chrome stays quiet: Sea-Spray Cyan is the single accent (primary actions, focus, selection, and the ASCII tern emblem), while sage, amber, coral, and violet carry semantic status or data meaning only. Tool names, section labels, and icons use neutral text roles instead of extra hues.
 
 **Key Characteristics:**
 - Dark-first ocean-slate canvas (`#11151c`) with a calibrated light theme (`[data-theme="light"]`) declared inside `@layer tern-tokens` so user `theme.css` overrides always win cleanly.
-- Monospace-first operational density (`13.5px` base, `1.55` line height) across workbench surfaces, with system sans-serif reserved for editorial prose on `docs/index.html`.
+- Monospace-first operational density (`13px` base, `1.55` line height) across workbench surfaces, with system sans-serif reserved for editorial prose on `docs/index.html`. Weights stay between 400 and 500, labels use sentence case with no tracking, and spacing follows a 4px grid.
 - Flat, hairline-framed panes (`1px solid var(--border)`) by default, reserving deep ambient elevation exclusively for modals, overlays, and slide-over mobile drawers.
 - Zero-dependency static HTML/CSS/JS implementation with native `color-mix()` tints instead of heavy theme frameworks.
 
@@ -159,20 +158,20 @@ The system rejects heavy SaaS chrome: no neon glows, no gradient hero blobs, no 
 A cool maritime dark palette anchored in deep pelagic slate, punctuated by high-legibility semantic signals and paired with a crisp coastal daylight mode.
 
 ### Primary
-- **Sea-Spray Cyan** (`#7dcfff`, `--accent`; light mode **Deep Cyan Light** `#0e6599`): Primary interactive focus ring, composer prompt glyph (`>`), active modal headings, active tab highlights, and primary send affordance.
+- **Sea-Spray Cyan** (`#7dcfff`, `--accent`; light mode **Deep Cyan Light** `#0e6599`): The single accent — filled primary actions (`.cli-btn.ok`, `.composer-mini.send`), focus rings, selection, composer prompt, and the ASCII tern emblem (the screen's one saturated moment).
 
 ### Secondary
-- **Tidal Teal** (`#5ec2b7`, `--blue` / `--teal`; light mode **Deep Teal Light** `#0f766e`): Inline links, tool-call glyphs and names, privacy/info banners, and secondary interactive accents.
+- **Tidal Teal** (`#5ec2b7`, `--blue` / `--teal`; light mode **Deep Teal Light** `#0f766e`): Data series and inline content links only; not section headings or tool chrome.
 
 ### Tertiary
-- **Seafoam Sage** (`#8bd59c`, `--sage`; light `#1e7a4c`): Completed tool calls, affirmative approval buttons (`.cli-btn.ok`), and positive diff additions.
-- **Lighthouse Amber** (`#f2c16b`, `--amber`; light `#8a4f08`): Running tool spinners, streaming composer border, experimental badges (`.exp-pill`), stop buttons, and caution states.
-- **Coral Reef** (`#f07a86`, `--red` / `--coral`; light `#c82829`): Failed tool calls, error outputs, YOLO/allow-all danger borders, destructive actions (`.cli-btn.no`, `.qa-btn.danger`), and negative diff deletions.
-- **Twilight Violet** (`#a69bd4`, `--reasoning`; light `#694ea3`): Collapsible model reasoning and thinking blocks.
+- **Seafoam Sage** (`#8bd59c`, `--sage`; light `#1e7a4c`): Success status only — completed tool status, saved key state, `auto-edit` mode, and diff additions.
+- **Lighthouse Amber** (`#f2c16b`, `--amber`; light `#8a4f08`): Running tool spinners, streaming composer border, missing-key state, experimental status text (`.exp-pill`), stop buttons, and caution states.
+- **Coral Reef** (`#f07a86`, `--red` / `--coral`; light `#c82829`): Errors, failed tool status, YOLO/destructive mode, destructive actions (`.cli-btn.no`, `.qa-btn.danger`), and negative diff deletions.
+- **Twilight Violet** (`#a69bd4`, `--reasoning`; light `#694ea3`): Token-chart data series only; reasoning blocks use neutral muted text and borders.
 
 ### Neutral
 - **Deep Pelagic** (`#11151c`, `--bg`; light **Sea-Salt** `#f8f9fb`): Primary application canvas, code/tool output wells, and modal bodies.
-- **Harbor Slate** (`#171d27`, `--surface`; light **Driftwood Surface** `#eef2f6`): Secondary pane fills, modal headers, input fields, code editors, and pills.
+- **Harbor Slate** (`#171d27`, `--surface`; light **Driftwood Surface** `#eef2f6`): Secondary pane fills, modal headers, input fields, and code editors.
 - **Hull Slate** (`#1d2431`, `--surface-2`; light **Shoal Surface** `#e4eaf1`): Elevated nested surfaces and active subtle fills inside the WASM workbench.
 - **Storm Border** (`#2c3647`, `--border`; light **Chalk Border** `#cfd7e3`): Crisp 1px structural dividers, pane separators, and component outlines.
 - **Mist White** (`#e6ecf5`, `--text`; light **Ink Slate** `#16181d`): Primary foreground copy and code.
@@ -190,19 +189,19 @@ A cool maritime dark palette anchored in deep pelagic slate, punctuated by high-
 **Marketing & Docs Prose Font (`docs/index.html`):** `system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif` (`--sans`), paired with monospace headings and install commands.
 
 ### Hierarchy
-- **Display** (600, `2rem`, `1.2` line-height, `-0.03em` tracking): Landing page hero wordmark (`docs/index.html` `h1`).
-- **Headline** (600, `0.96rem`, `1.4` line-height): Modal dialog titles (`.modal-head h2`) in Sea-Spray Cyan.
-- **Title** (500, `0.8rem`, `1.4` line-height, `0.14em` uppercase tracking): Section eyebrows (`docs/index.html` `h2`) in Fog Dim.
-- **Body** (400, `13.5px`, `1.55` line-height): Default workbench text, transcript messages, composer input, and inspector panels (`16px` on mobile `#input` to prevent iOS zoom).
+- **Display** (500, `2rem`, `1.2` line-height, `-0.03em` tracking): Landing page hero wordmark (`docs/index.html` `h1`).
+- **Headline** (500, `1rem`, `1.4` line-height): Modal dialog titles (`.modal-head h2`) in primary text.
+- **Title** (500, `12px`, `1.4` line-height, no tracking, sentence case): Section labels (`.sb-head`, `.sb-head-inline`) in muted text.
+- **Body** (400, `13px`, `1.55` line-height): Default workbench text, transcript messages, composer input, and inspector panels (`16px` on mobile `#input` to prevent iOS zoom).
 - **Prose** (400, `1.05rem`, `1.6` line-height, `52ch` max measure): Taglines and explanatory paragraphs on `docs/index.html`.
-- **Label** (600–700, `0.62em`–`0.85em`, up to `0.09em` tracking): Pill counts, `.exp-pill` badges, tool status indicators, and bottom status bar metadata.
+- **Label** (500, `12px`, no uppercase or tracking): Counts, status labels, tool meta, and bottom status bar metadata use quiet neutral text.
 
 ## Layout
 
 Workbench surfaces (`cloudflare/public/`, `crates/tern-serve/src/ui.html`) use a full-viewport (`100dvh`, `overflow: hidden`) 3-column collapsible shell separated by `1px` `.pane-divider` hairlines:
-- **Left rail (`.pane-files`):** `268px` fixed width (`240px` at `<=1120px`), collapsing into a `min(86vw, 310px)` slide-over drawer at `<=900px`.
+- **Left rail (`.pane-files`):** `272px` fixed width (`256px` at `<=1120px`), collapsing into a `min(86vw, 320px)` slide-over drawer at `<=900px`.
 - **Center pane (`.pane-main`):** Flexible fluid transcript, composer, and bottom status bar (`padding: 8px 12px` on mobile with `env(safe-area-inset-bottom)`).
-- **Right sidebar (`.pane-sidebar`):** `274px` at `<=1120px`, collapsing into a `min(86vw, 320px)` slide-over drawer at `<=900px`.
+- **Right sidebar (`.pane-sidebar`):** `280px` fixed width (`256px` at `<=1120px`), collapsing into a `min(86vw, 320px)` slide-over drawer at `<=900px`.
 - **Landing / Docs container (`docs/index.html`):** Centered single-column `.wrap` (`max-width: 740px`, `padding: 64px 24px 80px`) with `44px` section cadence and `1px solid var(--border)` top rules.
 - **Modal widths:** Three fixed ceilings — `.modal-sm` (`480px`), `.modal-md` (`640px`), and `.modal-wide` (`860px`), capped at `88vh` height.
 - **Breakpoints:** `1120px` (compact side rails), `900px` (mobile header bar + slide-over drawers + 2-column stats/shortcut grids), `480px` (single-column stats rings, compact emblem, hide secondary status items).
@@ -213,8 +212,8 @@ Default panes sit completely flat on the Deep Pelagic canvas, separated by `1px`
 
 **Shadow Vocabulary:**
 - **Overlay Ambient (`--shadow`):** `0 18px 48px rgba(0, 0, 0, 0.48)` in dark mode (`0 18px 48px rgba(29, 41, 57, 0.16)` in light mode) — applied only to `.modal-card`, `.auth-card`, and open mobile slide-over drawers.
-- **Focus & State Rings (`--ring-accent`, `--glow-amber`, `--glow-red`):** `0 0 0 2px color-mix(...)` — crisp 2px halo on `.composer-box` focus, active streaming, and YOLO danger mode.
-- **Backdrop Blur:** `blur(3px)` on `.modal-backdrop` (`rgba(8, 11, 16, 0.72)`) and `blur(10px) saturate(115%)` on `.auth-overlay`.
+- **Focus Ring:** `2px solid var(--accent)` with `2px` offset on `:focus-visible` and `.composer-box:focus-within`; no colored glow shadows.
+- **Backdrop Blur:** `blur(4px)` on `.auth-overlay`; modal backdrops are plain `--scrim`.
 
 ### Named Rules
 **The Flat Pane Rule.** Never add drop shadows to resting cards, tool blocks, sidebars, or buttons; reserve `--shadow` strictly for modal dialogs, auth overlays, and open mobile drawers.
@@ -222,55 +221,53 @@ Default panes sit completely flat on the Deep Pelagic canvas, separated by `1px`
 ## Shapes
 
 Compact, utilitarian corner radii scale proportionally with container size, always paired with `1px` crisp borders:
-- **Micro controls (`5px`):** `.composer-mini`, `.tab-btn`, mobile menu controls.
-- **Standard controls (`6px`):** `.cli-btn`, `.qa-btn`, `.icon-btn`, `.field-input`, `.field-textarea`, `docs/index.html` `.tab`.
-- **Nested cards (`7px`):** `.entry-tool`, `.modal-tabs`, `.code-editor`, `.code-preview`, `.privacy-banner`.
-- **Base token (`8px`, `--radius`):** Default reusable surface radius.
-- **Composer (`9px`):** `.composer-box`.
-- **Dialogs & command boxes (`10px`):** `.modal-card`, `docs/index.html` `.cmd-box`.
-- **Auth overlay card (`12px`):** `.auth-card`.
-- **Pills (`999px`):** `.pill-count`, `.exp-pill`.
+- **Keycaps & small tags (`4px`–`6px`):** `kbd`, `.tpl-pill`, `.ws-btn`, `.icon-btn`, `.exp-pill` (plain text).
+- **Standard controls (`8px`):** `.cli-btn`, `.qa-btn`, `.composer-mini`, `.field-input`, `.field-textarea`, `.entry-tool`, `.code-editor`, `.code-preview`.
+- **Cards & panels (`10px`):** `.sb-provider-card`, `.provider-card`, `.provider-config-panel`, `.welcome-more-body`, `.composer-box`, `.modal-tabs`, `.stats-breakdown`.
+- **Dialogs (`12px`):** `.modal-card`, `.auth-card`.
+- **Counts & status:** quiet mono text with no pill fill or 999px radius (`.pill-count`, `.key-badge`, `.mini-tag`).
 
 ## Components
 
 ### CLI & Action Buttons (`.cli-btn`, `.qa-btn`, `.composer-mini`)
-Tactile, border-framed monochrome controls that reveal semantic color on intent or hover rather than shouting with solid fills.
-- **Anatomy:** `1px solid var(--border)`, `6px` radius (`.cli-btn` `4px 11px`; `.qa-btn` `6px 8px`; `.composer-mini` `2px 8px`, `5px` radius), Deep Pelagic or transparent fill, Pebble Muted text.
-- **Variants & States:** Hover shifts border and text to Mist White or Sea-Spray Cyan with a `7%`–`12%` `color-mix()` wash. Semantic modifiers `.ok` (Seafoam Sage), `.warn` / `.stop` (Lighthouse Amber), `.no` / `.danger` (Coral Reef), and `.send` (Sea-Spray Cyan) tint both border and label. Keyboard focus uses `2px solid var(--accent)` with `2px` offset.
+Tactile, 8px controls with one clear primary action per view.
+- **Anatomy:** `1px solid var(--border)`, `8px` radius, transparent fill, Pebble Muted text. `.ok` is the filled Sea-Spray Cyan primary action (`color: var(--bg)`); `.warn` and `.no` stay border + semantic text.
+- **Variants & States:** Hover shifts border/text to primary or muted with a `6%`–`10%` `color-mix()` wash. Keyboard focus uses `2px solid var(--accent)` with `2px` offset.
 
-### Status & Count Pills (`.pill-count`, `.exp-pill`)
-Compact, full-pill (`999px`) telemetry indicators that stay quiet beside headings and file counts.
-- **Anatomy:** `.pill-count` uses `min-height: 20px` (`18px` `.small`), `0 6px` padding, Harbor Slate fill, `1px solid var(--border)`, Pebble Muted text (`11.5px`). `.exp-pill` uses `2px 8px` padding, uppercase `0.09em` tracking, Lighthouse Amber text with `45%` amber border and `10%` amber wash.
+### Status & Counts (`.pill-count`, `.key-badge`, `.mini-tag`, `.exp-pill`)
+Quiet mono text beside headings, file counts, and provider controls — no pill fills or tracked uppercase.
+- **Anatomy:** `.pill-count` uses `min-width: 0`, no border or background, Fog Dim `12px` text. `.exp-pill` is plain `12px` Fog Dim text. Status tags (`.key-badge`, `.mini-tag`) use semantic text color only (`sage` saved, `amber` needed, `muted` demo).
 
 ### Composer & Form Inputs (`.composer-box`, `.field-input`)
 Terminal-inspired input frames that communicate run state directly through border and ring color.
-- **Anatomy:** `.composer-box` (`9px` radius, `8px 11px` padding, `38%` Harbor Slate wash) pairs a bold Sea-Spray Cyan prompt glyph with an auto-growing transparent `#input` and right-aligned `.composer-mini` actions. `.field-input` (`6px` radius, `7px 10px` padding, Harbor Slate fill, `1px solid var(--border)`).
-- **States:** `:focus-within` shifts border to Sea-Spray Cyan with `2px var(--ring-accent)`; `.streaming` shifts to Lighthouse Amber with `--glow-amber`; `.yolo` shifts to Coral Reef with `--glow-red`.
+- **Anatomy:** `.composer-box` (`10px` radius, `8px 12px` padding, `55%` Harbor Slate wash) pairs a Sea-Spray Cyan prompt glyph with an auto-growing transparent `#input` and right-aligned `.composer-mini` actions. `.field-input` (`8px` radius, `8px 10px` padding, Harbor Slate fill, `1px solid var(--border)`).
+- **States:** `:focus-within` shifts border to Sea-Spray Cyan with a `2px` outline; `.streaming` shifts the border to Lighthouse Amber; `.yolo` shifts to Coral Reef. No glow shadows.
 
 ### Interactive Tool Call Cards (`.entry-tool`)
 Collapsible, low-noise execution records that surface live status at a glance and expand into scrollable monospace output.
-- **Anatomy:** `7px` radius, `1px` `78%` Storm Border, `55%` Harbor Slate wash. Header button (`.tool-head`, `6px 10px` padding) arranges glyph, bold tool name, truncated summary, and right-aligned status. Expanded `.tool-body` sits on Deep Pelagic (`8px 10px`, `max-height: 300px`, `1px` top divider).
-- **States:** Default uses Tidal Teal glyph/name; `.running` turns Lighthouse Amber with a `10px` rotating `.tool-spin` ring (`0.7s linear infinite`); `.done` turns Seafoam Sage; `.error` turns Coral Reef with a `45%` red border and red output text.
+- **Anatomy:** `8px` radius, `1px` Storm Border, `45%` Harbor Slate wash. Header button (`.tool-head`, `6px 12px` padding) arranges a 16px line icon, tool name, truncated summary, and right-aligned status. Expanded `.tool-body` sits on Deep Pelagic (`8px 12px`, `max-height: 300px`, `1px` top divider).
+- **States:** Default glyph uses muted text and the name uses primary text; `.running` turns the status Lighthouse Amber with a `10px` rotating `.tool-spin` ring (`0.7s linear infinite`); `.done` shows sage `done`; `.error` turns status Coral Reef with a `45%` red border and red output text.
 
 ### Navigation & Segmented Tabs (`.modal-tabs`, `.tab-btn`, `docs` `.tab`)
 Tightly grouped monospace mode switchers with zero underline clutter.
-- **Anatomy:** `.modal-tabs` wraps `.tab-btn` items (`3px 10px`, `5px` radius) inside a `7px`-radius Deep Pelagic track (`2px` padding, `1px solid var(--border)`). Active `.tab-btn.active` takes a `16%` Sea-Spray Cyan wash, Sea-Spray Cyan text, and `600` weight.
+- **Anatomy:** `.modal-tabs` wraps `.tab-btn` items (`4px 10px`, `6px` radius) inside an `8px`-radius Deep Pelagic track (`4px` padding, `1px solid var(--border)`). Active `.tab-btn.active` takes a `12%` Sea-Spray Cyan wash, primary text, and `500` weight.
 
 ### Modals & Auth Overlay (`.modal-card`, `.auth-card`)
 Focused, elevated instrument panels with crisp header/body/footer bands and subtle backdrop blur.
-- **Anatomy:** `.modal-card` (`10px` radius, Deep Pelagic fill, `1px solid var(--border)`, `--shadow`) splits into a Harbor Slate `.modal-head` (`11px 14px`), scrollable `.modal-body` (`14px`), and tinted `.modal-foot` (`10px 14px`). Enters with `pop-in` (`0.16s ease-out`, `8px` vertical rise + `0.985` scale).
+- **Anatomy:** `.modal-card` (`12px` radius, Deep Pelagic fill, `1px solid var(--border)`, `--shadow`) splits into a Harbor Slate `.modal-head` (`12px 16px`), scrollable `.modal-body` (`16px`), and tinted `.modal-foot` (`12px 16px`). Enters with `pop-in` (`160ms var(--ease)`, `8px` vertical rise + `0.985` scale).
 
 ## Do's and Don'ts
 
 ### Do:
 - **Do** declare and reference Coastal-Tern CSS variables inside `@layer tern-tokens` so user `theme.css` overrides work automatically across light and dark modes.
 - **Do** use `color-mix(in srgb, var(--token) <pct>%, transparent)` for hover washes, focus rings, and state tints instead of hardcoding new hex values.
-- **Do** keep workbench interfaces monospace (`--mono`, `13.5px` base) with `1px` hairline borders and flat resting panes.
+- **Do** keep workbench interfaces monospace (`--mono`, `13px` base) with `1px` hairline borders, flat resting panes, sentence-case labels, and a 4px spacing grid.
 - **Do** reserve `--shadow` strictly for modals, auth overlays, and open mobile drawers.
-- **Do** keep all web UIs zero-dependency static HTML/CSS/JS with visible `2px solid var(--accent)` `:focus-visible` outlines.
+- **Do** use one inline SVG line-icon set (16px, 1.5 stroke, `currentColor`) and visible `2px solid var(--accent)` `:focus-visible` outlines.
+- **Do** keep all web UIs zero-dependency static HTML/CSS/JS.
 
 ### Don't:
 - **Don't** introduce neon glows, gradient hero blobs, decorative stock photos, or oversized SaaS marketing cards.
 - **Don't** add React, Tailwind, or a JS bundler build step to `cloudflare/public/`, `crates/tern-serve/src/ui.html`, or `docs/index.html`.
-- **Don't** use saturated solid fills for routine secondary actions when a border + semantic text + `8%`–`12%` hover wash communicates the intent cleanly.
+- **Don't** use saturated solid fills for routine secondary actions; reserve the Sea-Spray Cyan fill for the primary action (`.cli-btn.ok`, `.composer-mini.send`).
 - **Don't** drop mobile `#input` font size below `16px` at `<=900px` (prevents iOS viewport auto-zoom).
